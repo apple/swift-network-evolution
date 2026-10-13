@@ -2233,7 +2233,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 frame.finalize(success: true)
                 return
             }
-            let continueProcessing = handleInboundPacket(
+            let result = handleInboundPacket(
                 frame: &frame,
                 pathID: pathID,
                 ecnFlags: frame.ecnFlag,
@@ -2260,14 +2260,17 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 return
             }
 
-            if !continueProcessing {
+            switch result {
+            case .stop:
                 frame.finalize(success: true)
                 return
+            case .processed:
+                // Update the receive timestamp used later in keep-alive timer
+                // expiry and idle time. Do it only for valid packets
+                lastPacketReceivedTimestamp = self.now
+            case .skipped:
+                break
             }
-
-            // Update the receive timestamp used later in keep-alive timer
-            // expiry and idle time. Do it only for valid packets
-            lastPacketReceivedTimestamp = self.now
             // If we parsed at least one packet and there are still
             // more, consider all packets of this batch coalesced.
             if frame.unclaimedLength > 0 && !coalesced {
@@ -2288,6 +2291,17 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         body(&ack, &stats, &protector)
     }
 
+    /// What `handleInboundPacket` did with the packet at the start of the frame.
+    private enum InboundPacketResult {
+        /// The packet was processed. The packets coalesced after it follow.
+        case processed
+        /// The packet could not be opened and was stepped over unprocessed. The packets
+        /// coalesced after it still follow (RFC 9000 Section 12.2).
+        case skipped
+        /// The rest of the datagram is not processed.
+        case stop
+    }
+
     private func handleInboundPacket(
         frame: inout Frame,
         pathID: MultiplexingPathIdentifier,
@@ -2298,9 +2312,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         undersizedForInitial: Bool,
         packetParser: inout PacketParser,
         in eventContext: inout NetworkContext.EventContext
-    ) -> Bool {
+    ) -> InboundPacketResult {
         var ceMarked = false
         var continueProcessing = false
+        var skippedPacket = false
         // Set when a short header packet was found to match the path, and counted for the bandwidth-delay product
         var shortHeaderMatchesPath = false
 
@@ -2311,6 +2326,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 ack: &ack,
                 protector: &protector,
                 stats: &stats,
+                skippedPacket: &skippedPacket,
                 in: &eventContext
             )
             guard let parsedPacket else {
@@ -2395,7 +2411,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             } else {
                 log.info("Unable to parse packet (decryption keys may not be ready)")
             }
-            return false
+            // RFC 9000 Section 12.2: the packets coalesced after one that cannot be processed are
+            // still processed.
+            return skippedPacket ? .skipped : .stop
         }
         defer {
             // Make sure to always clean up any unprocessed frames when exiting
@@ -2407,20 +2425,20 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         switch consume parsedPacket {
         case .versionNegotiation(let vn):
             handleInboundVersionNegotiation(vn, in: &eventContext)
-            return true
+            return .processed
         case .retry(let retry):
             handleInboundRetry(retry, in: &eventContext)
-            return true
+            return .processed
         case .failedDecryption(let statelessResetToken):
             failedDecryption(statelessResetToken, in: &eventContext)
-            return false
+            return .stop
         case .protected(let protectedPacket):
             packet = protectedPacket
             // Now that we had a chance to log the frames, release the memory.
             packet.shorthandFrames?.removeAll()
         }
         if !continueProcessing {
-            return true
+            return .processed
         }
         let packetLength = packet.totalLength
         let packetReceivedTime = self.now
@@ -2449,13 +2467,13 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 closeFrameType = quicFrame.frameType
                 close(with: .protocolViolation, "invalid frame type during the handshake", in: &eventContext)
                 QUICFrame.discard(quicFrame)
-                return false
+                return .stop
             } else if packetKeystate == .earlyData, !quicFrame.isAllowedIn0RTT {
                 log.error("Invalid frame type in 0-RTT: \(quicFrame.frameType)")
                 closeFrameType = quicFrame.frameType
                 close(with: .protocolViolation, "invalid frame type in 0-RTT", in: &eventContext)
                 QUICFrame.discard(quicFrame)
-                return false
+                return .stop
             }
             if quicFrame.isAckEliciting {
                 isAckEliciting = true
@@ -2468,7 +2486,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 isNonProbing = true
             }
             if !processFrame(quicFrame, packetNumberSpace: packet.numberSpace, pathID: pathID, in: &eventContext) {
-                if state.isTerminal { return false }
+                if state.isTerminal { return .stop }
                 break
             }
             if state.isTerminal {
@@ -2481,7 +2499,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 // frame after a CONNECTION_CLOSE). Return rather than break:
                 // close() may have cleared currentPath, so the path validation
                 // and migration below would start probing on a closed connection.
-                return false
+                return .stop
             }
         }
 
@@ -2533,7 +2551,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             sendFrames(on: pathID, in: &eventContext)
         }
 
-        return true
+        return .processed
     }
 
     private func handleInboundVersionNegotiation(

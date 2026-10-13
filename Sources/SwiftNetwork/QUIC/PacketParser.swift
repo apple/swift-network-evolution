@@ -249,6 +249,7 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
         ack: inout Ack,
         protector: inout Protector,
         stats: inout Statistics,
+        skippedPacket: inout Bool,
         in eventContext: inout NetworkContext.EventContext
     ) -> ProtectedParseResult {
         // The header was already claimed by parse(), so what is left
@@ -283,6 +284,12 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
         }
         packet.tagLength = tagSize
         guard openHeader(connection: connection, packet: &packet, frame: &frame, protector: &protector) else {
+            // A long header carries the packet's length in the clear, so the packet can be
+            // stepped over without its keys to reach whatever is coalesced after it.
+            let packetLength = Int(packet.headerLength) + Int(packet.payloadLength)
+            if packet.longHeader, packetLength < frame.unclaimedLength, frame.claim(fromStart: packetLength) {
+                skippedPacket = true
+            }
             return .dropped
         }
 
@@ -421,6 +428,9 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
         return true
     }
 
+    /// Returns nil when the packet cannot be processed. `skippedPacket` is set when that packet was
+    /// stepped over and `frame` still holds the packets coalesced after it, which the caller must go
+    /// on to process (RFC 9000 Section 12.2).
     @inline(always)
     mutating func parse(
         frame: inout Frame,
@@ -428,6 +438,7 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
         ack: inout Ack,
         protector: inout Protector,
         stats: inout Statistics,
+        skippedPacket: inout Bool,
         in eventContext: inout NetworkContext.EventContext
     ) -> ParsedPacket? {
         if _slowPath(frame.unclaimedLength < Constants.minimumPacketSize) {
@@ -486,6 +497,7 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
             ack: &ack,
             protector: &protector,
             stats: &stats,
+            skippedPacket: &skippedPacket,
             in: &eventContext
         ) {
         case .parsed:
