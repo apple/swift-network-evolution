@@ -2555,7 +2555,7 @@ extension NetworkChannel where ApplicationProtocol: StreamProtocol {
         completion: (@Sendable (Result<Void, NetworkError>) -> Void)? = nil
     ) {
         context.async {
-            let writeRequest = WriteRequest(
+            let writeRequest = unsafe WriteRequest(
                 buffer: buffer,
                 owner: owner,
                 isComplete: isComplete,
@@ -2687,7 +2687,7 @@ extension NetworkChannel where ApplicationProtocol: DatagramProtocol {
         completion: (@Sendable (Result<Void, NetworkError>) -> Void)? = nil
     ) {
         context.async {
-            let writeRequest = WriteRequest(
+            let writeRequest = unsafe WriteRequest(
                 buffer: buffer,
                 owner: owner,
                 isComplete: isComplete,

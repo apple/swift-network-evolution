@@ -34,7 +34,7 @@ enum SafeAccess {
             return nil
         }
         if Int(bitPattern: buffer.baseAddress) & (MemoryLayout<T>.alignment - 1) == 0 {
-            return buffer.baseAddress!.load(as: T.self)
+            return unsafe buffer.baseAddress!.load(as: T.self)
         }
         return nil
     }

@@ -42,7 +42,7 @@ extension System {
         memsize = 0xffff_ffff + 1
         #elseif !NETWORK_STANDALONE
         var len = Int.bitWidth
-        if sysctlbyname("hw.memsize", &memsize, &len, nil, 0) < 0 {
+        if unsafe sysctlbyname("hw.memsize", &memsize, &len, nil, 0) < 0 {
             Logger.proto.error("sysctlbyname(hw.memsize) failed, assuming 4GB")
             memsize = 0xffff_ffff + 1
         }
@@ -83,7 +83,7 @@ public struct QUICConnectionUtilities {
         var parsedScidLength: UInt8 = 0
         var retryToken: [UInt8] = []
         var retryPacket = false
-        let result = Deserializer.deserialize(buffer.bytes) { read throws(DeserializationError) in
+        let result = unsafe Deserializer.deserialize(buffer.bytes) { read throws(DeserializationError) in
             try read.uint8(&firstOctet)
         }
 
@@ -106,7 +106,7 @@ public struct QUICConnectionUtilities {
             default:
                 break
             }
-            let result = Deserializer.deserialize(buffer.bytes) { read throws(DeserializationError) in
+            let result = unsafe Deserializer.deserialize(buffer.bytes) { read throws(DeserializationError) in
                 try read.uint8(&firstOctet)
                 try read.uint32NetworkByteOrder(&rawVersion)
                 try read.uint8(&parsedDcidLength)
@@ -156,7 +156,7 @@ public struct QUICConnectionUtilities {
                 return nil
             }
 
-            let result = Deserializer.deserialize(buffer.bytes) { read throws(DeserializationError) in
+            let result = unsafe Deserializer.deserialize(buffer.bytes) { read throws(DeserializationError) in
                 try read.uint8(&firstOctet)
                 try read.connectionID(&dcidStorage, length: Int(dcidLength))
             }

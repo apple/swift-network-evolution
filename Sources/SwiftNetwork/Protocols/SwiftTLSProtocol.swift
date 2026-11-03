@@ -1308,7 +1308,7 @@ public struct SwiftTLSProtocol: NetworkProtocol {
                         totalReceivedBytes += bytes.count
                         handle.log.debug("processing \(bytes.count) bytes of incoming data")
                         try bytes.withUnsafeMutableBytes { buffer throws(SwiftTLSError) in
-                            try tlsManager.processNetworkData(networkDataIn: buffer)
+                            unsafe try tlsManager.processNetworkData(networkDataIn: buffer)
                         }
                     }
                 } catch {

@@ -46,6 +46,19 @@ public protocol PerProtocolOptions: Equatable {
     #endif
 }
 
+#if !NETWORK_EMBEDDED
+/// The identity of a protocol instance that C owns, passed around so that it can be compared with the handle recorded on
+/// a set of options. It is never dereferenced here.
+@safe
+internal struct LegacyProtocolHandle {
+    fileprivate let pointer: UnsafeRawPointer
+
+    init(_ pointer: UnsafeRawPointer) {
+        unsafe self.pointer = pointer
+    }
+}
+#endif
+
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 public class AbstractProtocolOptions: PerProtocolOptions, Hashable {
@@ -69,6 +82,7 @@ public class AbstractProtocolOptions: PerProtocolOptions, Hashable {
         var logIDString: String? = nil
     }
 
+    @safe
     internal enum AssociatedProtocolInstance {
         case instance(_ instance: InstanceIdentifier)
         #if !NETWORK_EMBEDDED
@@ -141,10 +155,10 @@ public class AbstractProtocolOptions: PerProtocolOptions, Hashable {
 
     #if !NETWORK_EMBEDDED
     public func matches(protocolHandle handle: UnsafeRawPointer) -> Bool {
-        guard let protocolHandle = self.protocolHandle else {
+        guard let protocolHandle = unsafe self.protocolHandle else {
             return false
         }
-        return protocolHandle == handle
+        return unsafe protocolHandle == handle
     }
 
     public var protocolHandle: UnsafeRawPointer? {
@@ -153,13 +167,13 @@ public class AbstractProtocolOptions: PerProtocolOptions, Hashable {
             case .instance(_):
                 return nil
             case .legacyHandle(let handle):
-                return handle
+                return unsafe handle
             case .none:
                 return nil
             }
         }
         set {
-            self.modifyLiveState { $0.associatedProtocolInstance = newValue.map { .legacyHandle($0) } }
+            self.modifyLiveState { $0.associatedProtocolInstance = unsafe newValue.map { unsafe .legacyHandle($0) } }
         }
     }
 
@@ -169,7 +183,7 @@ public class AbstractProtocolOptions: PerProtocolOptions, Hashable {
     ) {
         self.modifyLiveState { liveState in
             guard case .legacyHandle(let existingHandle) = liveState.associatedProtocolInstance,
-                existingHandle == handle
+                unsafe existingHandle == handle
             else {
                 // Ignore
                 return
@@ -180,6 +194,14 @@ public class AbstractProtocolOptions: PerProtocolOptions, Hashable {
 
     public func inheritInstance(from existing: AbstractProtocolOptions) {
         fatalError("Unimplemented")
+    }
+
+    internal func matches(legacyHandle handle: LegacyProtocolHandle) -> Bool {
+        unsafe self.matches(protocolHandle: handle.pointer)
+    }
+
+    internal func setProtocolInstance(_ instance: InstanceIdentifier, forLegacyHandle handle: LegacyProtocolHandle) {
+        unsafe self.setProtocolInstance(instance, for: handle.pointer)
     }
     #endif
 

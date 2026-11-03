@@ -238,15 +238,50 @@ public struct TCPProtocol: NetworkProtocol {
         }
     }
 
+    @safe
     public class TCPMetadata: PerProtocolMetadata {
+        /// The socket operations that the upper layer reaches through the standard TCP option callbacks.
+        ///
+        /// The C callbacks and the opaque handle they operate on are bound together once, in the unsafe initializer,
+        /// so that everything stored and called afterwards is an ordinary Swift closure.
         struct TCPOptionCallbacks: Equatable {
-            let get_receive_buffer_size: (@convention(c) (UnsafeMutableRawPointer?) -> UInt32)?
-            let get_send_buffer_size: (@convention(c) (UnsafeMutableRawPointer?) -> UInt32)?
-            let reset_keepalives: (@convention(c) (UnsafeMutableRawPointer?, Bool, UInt32, UInt32, UInt32) -> Int32)?
-            let set_no_delay: (@convention(c) (UnsafeMutableRawPointer?, Bool) -> Int32)?
-            let set_no_push: (@convention(c) (UnsafeMutableRawPointer?, Bool) -> Int32)?
-            let set_no_wake_from_sleep: (@convention(c) (UnsafeMutableRawPointer?, Bool) -> Int32)?
-            let set_max_pacing_rate: (@convention(c) (UnsafeMutableRawPointer?, UInt64) -> Int32)?
+            let getReceiveBufferSize: (() -> UInt32)?
+            let getSendBufferSize: (() -> UInt32)?
+            let resetKeepalives: ((_ enable: Bool, _ count: UInt32, _ idleTime: UInt32, _ interval: UInt32) -> Int32)?
+            let setNoDelay: ((_ noDelay: Bool) -> Int32)?
+            let setNoPush: ((_ noPush: Bool) -> Int32)?
+            let setNoWakeFromSleep: ((_ noWakeFromSleep: Bool) -> Int32)?
+            let setMaxPacingRate: ((_ maxPacingRate: UInt64) -> Int32)?
+
+            /// Binds each callback to `handle`. The callbacks must be safe to call with `handle` until the
+            /// callbacks are discarded.
+            @unsafe
+            init(
+                handle: UnsafeMutableRawPointer?,
+                get_receive_buffer_size: (@convention(c) (UnsafeMutableRawPointer?) -> UInt32)?,
+                get_send_buffer_size: (@convention(c) (UnsafeMutableRawPointer?) -> UInt32)?,
+                reset_keepalives: (@convention(c) (UnsafeMutableRawPointer?, Bool, UInt32, UInt32, UInt32) -> Int32)?,
+                set_no_delay: (@convention(c) (UnsafeMutableRawPointer?, Bool) -> Int32)?,
+                set_no_push: (@convention(c) (UnsafeMutableRawPointer?, Bool) -> Int32)?,
+                set_no_wake_from_sleep: (@convention(c) (UnsafeMutableRawPointer?, Bool) -> Int32)?,
+                set_max_pacing_rate: (@convention(c) (UnsafeMutableRawPointer?, UInt64) -> Int32)?
+            ) {
+                self.getReceiveBufferSize = unsafe get_receive_buffer_size.map { callback in { unsafe callback(handle) }
+                }
+                self.getSendBufferSize = unsafe get_send_buffer_size.map { callback in { unsafe callback(handle) } }
+                self.resetKeepalives = unsafe reset_keepalives.map { callback in
+                    { enable, count, idleTime, interval in unsafe callback(handle, enable, count, idleTime, interval) }
+                }
+                self.setNoDelay = unsafe set_no_delay.map { callback in { noDelay in unsafe callback(handle, noDelay) }
+                }
+                self.setNoPush = unsafe set_no_push.map { callback in { noPush in unsafe callback(handle, noPush) } }
+                self.setNoWakeFromSleep = unsafe set_no_wake_from_sleep.map { callback in
+                    { noWakeFromSleep in unsafe callback(handle, noWakeFromSleep) }
+                }
+                self.setMaxPacingRate = unsafe set_max_pacing_rate.map { callback in
+                    { maxPacingRate in unsafe callback(handle, maxPacingRate) }
+                }
+            }
 
             static func == (
                 lhs: TCPProtocol.TCPMetadata.TCPOptionCallbacks,
@@ -260,7 +295,6 @@ public struct TCPProtocol: NetworkProtocol {
 
         let mutex = NetworkMutex(())
         var callbacks: TCPOptionCallbacks?
-        var handle: UnsafeMutableRawPointer?
 
         public init() {}
 
@@ -271,109 +305,60 @@ public struct TCPProtocol: NetworkProtocol {
         }
 
         public func getReceiveBufferSize() -> UInt32 {
-            guard let tcpCallbacks = self.callbacks,
-                let tcpHandle = self.handle,
-                let get_receive_buffer_size = tcpCallbacks.get_receive_buffer_size
-            else {
+            guard let getReceiveBufferSize = self.callbacks?.getReceiveBufferSize else {
                 Logger.proto.error("TCPMetadata callbacks not setup for getReceiveBufferSize")
                 return 0
             }
-            var receiveBuffersize: UInt32 = 0
-            mutex.withLock { _ in
-                receiveBuffersize = get_receive_buffer_size(tcpHandle)
-            }
-            return receiveBuffersize
+            return mutex.withLock { _ in getReceiveBufferSize() }
         }
 
         public func getSendBufferSize() -> UInt32 {
-            guard let tcpCallbacks = self.callbacks,
-                let tcpHandle = self.handle,
-                let get_send_buffer_size = tcpCallbacks.get_send_buffer_size
-            else {
+            guard let getSendBufferSize = self.callbacks?.getSendBufferSize else {
                 Logger.proto.error("TCPMetadata callbacks not setup for getSendBufferSize")
                 return 0
             }
-            var sendBuffersize: UInt32 = 0
-            mutex.withLock { _ in
-                sendBuffersize = get_send_buffer_size(tcpHandle)
-            }
-            return sendBuffersize
+            return mutex.withLock { _ in getSendBufferSize() }
         }
 
         public func resetKeepalives(enableKeepalives: Bool, count: UInt32, idleTime: UInt32, interval: UInt32) -> Int32
         {
-            guard let tcpCallbacks = self.callbacks,
-                let tcpHandle = self.handle,
-                let reset_keepalives = tcpCallbacks.reset_keepalives
-            else {
+            guard let resetKeepalives = self.callbacks?.resetKeepalives else {
                 Logger.proto.error("TCPMetadata callbacks not setup for resetKeepalives")
                 return 0
             }
-            var ret: Int32 = 0
-            mutex.withLock { _ in
-                ret = reset_keepalives(tcpHandle, enableKeepalives, count, idleTime, interval)
-            }
-            return ret
+            return mutex.withLock { _ in resetKeepalives(enableKeepalives, count, idleTime, interval) }
         }
 
         public func setNoDelay(noDelay: Bool) -> Int32 {
-            guard let tcpCallbacks = self.callbacks,
-                let tcpHandle = self.handle,
-                let set_no_delay = tcpCallbacks.set_no_delay
-            else {
+            guard let setNoDelay = self.callbacks?.setNoDelay else {
                 Logger.proto.error("TCPMetadata callbacks not setup for setNoDelay")
                 return 0
             }
-            var ret: Int32 = 0
-            mutex.withLock { _ in
-                ret = set_no_delay(tcpHandle, noDelay)
-            }
-            return ret
+            return mutex.withLock { _ in setNoDelay(noDelay) }
         }
 
         public func setNoPush(noPush: Bool) -> Int32 {
-            guard let tcpCallbacks = self.callbacks,
-                let tcpHandle = self.handle,
-                let set_no_push = tcpCallbacks.set_no_push
-            else {
+            guard let setNoPush = self.callbacks?.setNoPush else {
                 Logger.proto.error("TCPMetadata callbacks not setup for setNoPush")
                 return 0
             }
-            var ret: Int32 = 0
-            mutex.withLock { _ in
-                ret = set_no_push(tcpHandle, noPush)
-            }
-            return ret
+            return mutex.withLock { _ in setNoPush(noPush) }
         }
 
         public func setNoWakeFromSleep(noWakeFromSleep: Bool) -> Int32 {
-            guard let tcpCallbacks = self.callbacks,
-                let tcpHandle = self.handle,
-                let set_no_wake_from_sleep = tcpCallbacks.set_no_wake_from_sleep
-            else {
+            guard let setNoWakeFromSleep = self.callbacks?.setNoWakeFromSleep else {
                 Logger.proto.error("TCPMetadata callbacks not setup for setNoWakeFromSleep")
                 return 0
             }
-            var ret: Int32 = 0
-            mutex.withLock { _ in
-                ret = set_no_wake_from_sleep(tcpHandle, noWakeFromSleep)
-            }
-            return ret
+            return mutex.withLock { _ in setNoWakeFromSleep(noWakeFromSleep) }
         }
 
         public func setMaxPacingRate(maxPacingRate: UInt64) -> Int32 {
-            guard let tcpCallbacks = self.callbacks,
-                let tcpHandle = self.handle,
-                let set_max_pacing_rate = tcpCallbacks.set_max_pacing_rate
-            else {
+            guard let setMaxPacingRate = self.callbacks?.setMaxPacingRate else {
                 Logger.proto.error("TCPMetadata callbacks not setup for setMaxPacingRate")
                 return 0
             }
-            var ret: Int32 = 0
-            mutex.withLock { _ in
-                ret = set_max_pacing_rate(tcpHandle, maxPacingRate)
-            }
-            return ret
+            return mutex.withLock { _ in setMaxPacingRate(maxPacingRate) }
         }
     }
 

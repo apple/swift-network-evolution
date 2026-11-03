@@ -46,7 +46,7 @@ struct NetlinkAddress: IPAddress, Hashable, CustomDebugStringConvertible {
             let nl = bytes.withUnsafeBytes { $0.load(as: sockaddr_nl.self) }
             self.init(nl)
             #else
-            let sock = bytes.withUnsafeBytes { $0.load(as: sockaddr.self) }
+            let sock = bytes.withUnsafeBytes { unsafe $0.load(as: sockaddr.self) }
             self.init(sock)
             #endif
         } else {
@@ -91,12 +91,12 @@ struct NetlinkAddress: IPAddress, Hashable, CustomDebugStringConvertible {
     public static func == (lhs: NetlinkAddress, rhs: NetlinkAddress) -> Bool {
         var l = lhs
         var r = rhs
-        return memcmp(&l, &r, MemoryLayout.size(ofValue: l)) == 0
+        return unsafe memcmp(&l, &r, MemoryLayout.size(ofValue: l)) == 0
     }
 
     public func hash(into hasher: inout Hasher) {
         withUnsafeBytes(of: self.address) {
-            hasher.combine(bytes: $0)
+            unsafe hasher.combine(bytes: $0)
         }
     }
 

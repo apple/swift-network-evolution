@@ -78,8 +78,8 @@ typealias ProtectorIV = [12 of UInt8]
 extension ProtectorIV {
     init(_ key: SymmetricKey) {
         precondition(key.bitCount == 96)
-        self = key.withUnsafeBytes { buf in
-            buf.loadUnaligned(as: ProtectorIV.self)
+        self = unsafe key.withUnsafeBytes { buf in
+            unsafe buf.loadUnaligned(as: ProtectorIV.self)
         }
     }
 }
@@ -163,6 +163,7 @@ enum TLSCipherSuite: CaseIterable {
 ///
 /// Creating a cryptor costs several allocations, which `CCCrypt` would pay on every packet. ECB carries no state from
 /// one block to the next, so a single cryptor can encrypt every sample its key protects.
+@safe
 struct HeaderProtectionCryptor: ~Copyable {
     private let cryptor: CCCryptorRef?
 
@@ -170,12 +171,12 @@ struct HeaderProtectionCryptor: ~Copyable {
     @available(Network 0.1.0, *)
     init(key: SymmetricKey?) {
         guard let key else {
-            self.cryptor = nil
+            unsafe self.cryptor = nil
             return
         }
         var cryptor: CCCryptorRef?
-        let status = key.withUnsafeBytes { keyBuffer in
-            CCCryptorCreate(
+        let status = unsafe key.withUnsafeBytes { keyBuffer in
+            unsafe CCCryptorCreate(
                 CCOperation(kCCEncrypt),
                 CCAlgorithm(kCCAlgorithmAES),
                 CCOptions(kCCOptionECBMode),
@@ -185,22 +186,22 @@ struct HeaderProtectionCryptor: ~Copyable {
                 &cryptor
             )
         }
-        self.cryptor = status == kCCSuccess ? cryptor : nil
+        unsafe self.cryptor = status == kCCSuccess ? cryptor : nil
     }
 
     deinit {
-        if let cryptor {
-            CCCryptorRelease(cryptor)
+        if let cryptor = unsafe cryptor {
+            unsafe CCCryptorRelease(cryptor)
         }
     }
 
     /// Encrypts the 16-byte block at `input` into `output`.
     func encryptBlock(_ input: UnsafeRawPointer, into output: UnsafeMutableRawPointer) -> CCCryptorStatus {
-        guard let cryptor else {
+        guard let cryptor = unsafe cryptor else {
             return CCCryptorStatus(kCCParamError)
         }
         var bytesEncrypted = 0
-        let status = CCCryptorUpdate(
+        let status = unsafe CCCryptorUpdate(
             cryptor,
             input,
             kCCBlockSizeAES128,
@@ -410,13 +411,13 @@ struct SecFramerAESGCM: ~Copyable, SecFramerProtocol {
             throw QUICError.protector(SecFramerError.sealingFailed)
         }
         do {
-            let buffer = buffer.withUnsafeMutableBytes { $0 }
-            let payload = UnsafeMutableRawBufferPointer(rebasing: buffer[packet.payloadRange])
-            var payloadSpan = payload.mutableBytes
-            let headerSpan = UnsafeMutableRawBufferPointer(rebasing: buffer[packet.headerRange])
+            let buffer = buffer.withUnsafeMutableBytes { unsafe $0 }
+            let payload = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[packet.payloadRange])
+            var payloadSpan = unsafe payload.mutableBytes
+            let headerSpan = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[packet.headerRange])
                 .bytes
-            let tag = UnsafeMutableRawBufferPointer(rebasing: buffer[packet.tagRange])
-            var tagSpan = OutputRawSpan(buffer: tag, initializedCount: 0)
+            let tag = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[packet.tagRange])
+            var tagSpan = unsafe OutputRawSpan(buffer: tag, initializedCount: 0)
             let nonce = try AES.GCM.Nonce(copying: nonce.span.bytes)
             try AES.GCM.sealInPlace(
                 &payloadSpan,
@@ -425,7 +426,7 @@ struct SecFramerAESGCM: ~Copyable, SecFramerProtocol {
                 authenticating: headerSpan,
                 tag: &tagSpan
             )
-            _ = tagSpan.finalize(for: tag)
+            _ = unsafe tagSpan.finalize(for: tag)
         } catch {
             throw QUICError.protector(SecFramerError.sealingFailed)
         }
@@ -450,9 +451,9 @@ struct SecFramerAESGCM: ~Copyable, SecFramerProtocol {
         }
 
         #if canImport(CommonCrypto)
-        let packetBuffer = buffer.withUnsafeMutableBytes { $0 }
+        let packetBuffer = buffer.withUnsafeMutableBytes { unsafe $0 }
         let result = mask.withUnsafeMutableBytes { maskBuffer in
-            keys.headerProtectionCryptor.encryptBlock(
+            unsafe keys.headerProtectionCryptor.encryptBlock(
                 packetBuffer.baseAddress! + packet.sampleRange.lowerBound,
                 into: maskBuffer.baseAddress!
             )
@@ -510,13 +511,13 @@ struct SecFramerAESGCM: ~Copyable, SecFramerProtocol {
             throw QUICError.protector(SecFramerError.openFailed)
         }
         do {
-            let buffer = buffer.withUnsafeMutableBytes { $0 }
-            let header = UnsafeMutableRawBufferPointer(rebasing: buffer[packet.headerRange])
-            let payload = UnsafeMutableRawBufferPointer(rebasing: buffer[packet.payloadRange])
-            var payloadSpan = payload.mutableBytes
-            let tag = UnsafeMutableRawBufferPointer(rebasing: buffer[packet.tagRange])
+            let buffer = buffer.withUnsafeMutableBytes { unsafe $0 }
+            let header = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[packet.headerRange])
+            let payload = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[packet.payloadRange])
+            var payloadSpan = unsafe payload.mutableBytes
+            let tag = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[packet.tagRange])
             let nonce = try AES.GCM.Nonce(copying: nonce.span.bytes)
-            try AES.GCM
+            unsafe try AES.GCM
                 .openInPlace(
                     &payloadSpan,
                     using: keys.key,
@@ -581,12 +582,12 @@ struct SecFramerChaChaPoly: ~Copyable, SecFramerProtocol {
         }
         do {
             try buffer.withUnsafeMutableBytes { buffer in
-                let payload = UnsafeMutableRawBufferPointer(rebasing: buffer[packet.payloadRange])
-                var payloadSpan = payload.mutableBytes
-                let headerSpan = UnsafeMutableRawBufferPointer(rebasing: buffer[packet.headerRange])
+                let payload = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[packet.payloadRange])
+                var payloadSpan = unsafe payload.mutableBytes
+                let headerSpan = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[packet.headerRange])
                     .bytes
-                let tag = UnsafeMutableRawBufferPointer(rebasing: buffer[packet.tagRange])
-                var tagSpan = OutputRawSpan(buffer: tag, initializedCount: 0)
+                let tag = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[packet.tagRange])
+                var tagSpan = unsafe OutputRawSpan(buffer: tag, initializedCount: 0)
                 let nonce = try ChaChaPoly.Nonce(copying: nonce.span.bytes)
                 try ChaChaPoly
                     .sealInPlace(
@@ -596,7 +597,7 @@ struct SecFramerChaChaPoly: ~Copyable, SecFramerProtocol {
                         authenticating: headerSpan,
                         tag: &tagSpan
                     )
-                _ = tagSpan.finalize(for: tag)
+                _ = unsafe tagSpan.finalize(for: tag)
             }
         } catch {
             throw QUICError.protector(SecFramerError.sealingFailed)
@@ -622,13 +623,13 @@ struct SecFramerChaChaPoly: ~Copyable, SecFramerProtocol {
 
         #if canImport(CryptoExtras)
         do {
-            let buffer = buffer.withUnsafeMutableBytes { $0 }
-            let counter = try Insecure.ChaCha20CTR.Counter(
+            let buffer = buffer.withUnsafeMutableBytes { unsafe $0 }
+            let counter = unsafe try Insecure.ChaCha20CTR.Counter(
                 data: Array(
                     buffer[packet.sampleRange.lowerBound..<packet.sampleRange.lowerBound + 4]
                 )
             )
-            let nonce = try Insecure.ChaCha20CTR.Nonce(
+            let nonce = unsafe try Insecure.ChaCha20CTR.Nonce(
                 data: Array(
                     buffer[packet.sampleRange.lowerBound + 4..<packet.sampleRange.upperBound]
                 )
@@ -644,7 +645,7 @@ struct SecFramerChaChaPoly: ~Copyable, SecFramerProtocol {
                 )
             )
             mask.withUnsafeMutableBytes { dst in
-                dst.copyBytes(from: maskOutput)
+                unsafe dst.copyBytes(from: maskOutput)
             }
         } catch {
             throw QUICError.protector(.headerProtectionFailed)
@@ -674,13 +675,13 @@ struct SecFramerChaChaPoly: ~Copyable, SecFramerProtocol {
         }
         #if !NETWORK_EMBEDDED
         do {
-            let buffer = buffer.withUnsafeMutableBytes { $0 }
-            let header = UnsafeMutableRawBufferPointer(rebasing: buffer[packet.headerRange]).bytes
-            let payload = UnsafeMutableRawBufferPointer(rebasing: buffer[packet.payloadRange])
-            var payloadSpan = payload.mutableBytes
-            let tag = UnsafeMutableRawBufferPointer(rebasing: buffer[packet.tagRange])
+            let buffer = buffer.withUnsafeMutableBytes { unsafe $0 }
+            let header = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[packet.headerRange]).bytes
+            let payload = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[packet.payloadRange])
+            var payloadSpan = unsafe payload.mutableBytes
+            let tag = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[packet.tagRange])
             let nonce = try ChaChaPoly.Nonce(copying: nonce.span.bytes)
-            try ChaChaPoly.openInPlace(
+            unsafe try ChaChaPoly.openInPlace(
                 &payloadSpan,
                 using: keys.key,
                 nonce: nonce,
@@ -787,7 +788,7 @@ struct Protector: ~Copyable, PrefixedLoggable {
         result[index] = 0
 
         return result.span.withUnsafeBytes { bytes in
-            body(UnsafeRawBufferPointer(rebasing: bytes[..<totalLength]))
+            unsafe body(UnsafeRawBufferPointer(rebasing: bytes[..<totalLength]))
         }
     }
 
@@ -796,8 +797,8 @@ struct Protector: ~Copyable, PrefixedLoggable {
         label: String,
         outputSecretLength: Int
     ) -> SymmetricKey {
-        withEncodedLabel(label, secretLength: outputSecretLength) { encodedLabel in
-            HKDF<SHA256>.expand(
+        unsafe withEncodedLabel(label, secretLength: outputSecretLength) { encodedLabel in
+            unsafe HKDF<SHA256>.expand(
                 pseudoRandomKey: inputSecret,
                 info: encodedLabel,
                 outputByteCount: outputSecretLength
@@ -810,8 +811,8 @@ struct Protector: ~Copyable, PrefixedLoggable {
         label: String,
         outputSecretLength: Int
     ) -> SymmetricKey {
-        withEncodedLabel(label, secretLength: outputSecretLength) { encodedLabel in
-            HKDF<SHA384>.expand(
+        unsafe withEncodedLabel(label, secretLength: outputSecretLength) { encodedLabel in
+            unsafe HKDF<SHA384>.expand(
                 pseudoRandomKey: inputSecret,
                 info: encodedLabel,
                 outputByteCount: outputSecretLength
@@ -1509,7 +1510,7 @@ struct Protector: ~Copyable, PrefixedLoggable {
         var tag = [UInt8](repeating: 0, count: 16)
         var tagSpan = tag.mutableSpan
         try tagSpan.withUnsafeMutableBytes { (tagBuffer) throws(QUICError) in
-            var tagOutputSpan = OutputRawSpan(buffer: tagBuffer, initializedCount: 0)
+            var tagOutputSpan = unsafe OutputRawSpan(buffer: tagBuffer, initializedCount: 0)
             var ciphertext = MutableRawSpan()
             do throws(CryptoKitMetaError) {
                 let nonce = try AES.GCM.Nonce(copying: retryNonceArray.span.bytes)
@@ -1520,7 +1521,7 @@ struct Protector: ~Copyable, PrefixedLoggable {
                     authenticating: retryPseudo,
                     tag: &tagOutputSpan
                 )
-                _ = tagOutputSpan.finalize(for: tagBuffer)
+                _ = unsafe tagOutputSpan.finalize(for: tagBuffer)
             } catch {
                 Logger.proto.error("Failed to seal retry box: \(error)")
                 throw QUICError.protector(SecFramerError.sealingFailed)
@@ -1603,7 +1604,7 @@ struct Protector: ~Copyable, PrefixedLoggable {
 extension RawSpan {
     @usableFromInline
     subscript(index: Int) -> UInt8 {
-        unsafeLoad(fromByteOffset: index, as: UInt8.self)
+        unsafe unsafeLoad(fromByteOffset: index, as: UInt8.self)
     }
 }
 
@@ -1611,7 +1612,7 @@ extension RawSpan {
 @available(macOS 10.14.4, iOS 12.2, tvOS 12.2, watchOS 5.2, *)
 extension MutableRawSpan {
     subscript(index: Int) -> UInt8 {
-        get { unsafeLoad(fromByteOffset: index, as: UInt8.self) }
+        get { unsafe unsafeLoad(fromByteOffset: index, as: UInt8.self) }
         set { storeBytes(of: newValue, toByteOffset: index, as: UInt8.self) }
     }
 }
@@ -1623,9 +1624,9 @@ extension Array where Element == UInt8 {
     ///
     /// The span must contain exactly `count` bytes.
     init(copying bytes: RawSpan) {
-        self.init(unsafeUninitializedCapacity: bytes.byteCount) { buffer, initializedCount in
+        unsafe self.init(unsafeUninitializedCapacity: bytes.byteCount) { buffer, initializedCount in
             for i in 0..<bytes.byteCount {
-                buffer[i] = bytes[i]
+                unsafe buffer[i] = bytes[i]
             }
             initializedCount += bytes.byteCount
         }

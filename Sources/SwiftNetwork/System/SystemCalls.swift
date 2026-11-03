@@ -32,26 +32,26 @@ import Darwin
 
 #if !NETWORK_STANDALONE || NETWORK_DRIVERKIT
 #if !NETWORK_DRIVERKIT
-let sysIoctl: @convention(c) (CInt, CUnsignedLong, UnsafeMutableRawPointer) -> CInt = ioctl
+let sysIoctl: @convention(c) (CInt, CUnsignedLong, UnsafeMutableRawPointer) -> CInt = unsafe ioctl
 #endif
 let sysSocket: @convention(c) (CInt, CInt, CInt) -> CInt = socket
 #if !NETWORK_DRIVERKIT
 let sysFcntl: @Sendable @convention(c) (CInt, CInt, CInt) -> CInt = { fcntl($0, $1, $2) }
 #endif
-let sysConnect = connect
+let sysConnect = unsafe connect
 #if canImport(Darwin)
-let sysConnectx = connectx
+let sysConnectx = unsafe connectx
 #endif  // canImport(Darwin)
-let sysWrite = write
-let sysRead = read
-let sysBind = bind
+let sysWrite = unsafe write
+let sysRead = unsafe read
+let sysBind = unsafe bind
 #if canImport(Android)
 let sysRecvMsg: @convention(c) (CInt, UnsafeMutablePointer<msghdr>, CInt) -> ssize_t = recvmsg
 let sysSendMsg: @convention(c) (CInt, UnsafePointer<msghdr>, CInt) -> ssize_t = sendmsg
 #else
-let sysRecvMsg: @convention(c) (CInt, UnsafeMutablePointer<msghdr>?, CInt) -> ssize_t = recvmsg
-let sysSendMsg: @convention(c) (CInt, UnsafePointer<msghdr>?, CInt) -> ssize_t = sendmsg
-let sysIfNameToIndex: @convention(c) (UnsafePointer<CChar>?) -> CUnsignedInt = if_nametoindex
+let sysRecvMsg: @convention(c) (CInt, UnsafeMutablePointer<msghdr>?, CInt) -> ssize_t = unsafe recvmsg
+let sysSendMsg: @convention(c) (CInt, UnsafePointer<msghdr>?, CInt) -> ssize_t = unsafe sendmsg
+let sysIfNameToIndex: @convention(c) (UnsafePointer<CChar>?) -> CUnsignedInt = unsafe if_nametoindex
 #endif
 #endif
 
@@ -63,7 +63,7 @@ let sysIfIndexToName: @convention(c) (CInt, UnsafeMutablePointer<CChar>?) -> Uns
 // No need for this alias on Android
 #elseif !NETWORK_STANDALONE || NETWORK_DRIVERKIT
 let sysIfIndexToName: @convention(c) (UInt32, UnsafeMutablePointer<CChar>?) -> UnsafeMutablePointer<CChar>? =
-    if_indextoname
+    unsafe if_indextoname
 #endif
 
 /// A result for an IO operation that was done on a non-blocking resource.
@@ -164,8 +164,8 @@ extension System {
             #else
             errno = 0
             #endif
-            if let res = try body() {
-                return res
+            if let res = unsafe try body() {
+                return unsafe res
             } else {
                 #if NETWORK_DRIVERKIT
                 let err = get_errno()
@@ -191,14 +191,14 @@ extension System {
         size: size_t
     ) throws(NetworkError) -> IOResult<ssize_t> {
         try System.syscallForbiddingEINVAL {
-            sysRead(descriptor, pointer, size)
+            unsafe sysRead(descriptor, pointer, size)
         }
     }
 
     @inline(never)
     static func write(descriptor: CInt, pointer: UnsafeRawPointer, size: Int) throws(NetworkError) -> Int {
         try syscall(blocking: true) {
-            sysWrite(descriptor, pointer, size)
+            unsafe sysWrite(descriptor, pointer, size)
         }.result
     }
 
@@ -206,7 +206,7 @@ extension System {
     static func connect(descriptor: CInt, addr: UnsafePointer<sockaddr>, size: socklen_t) throws(NetworkError) -> Bool {
         do {
             _ = try syscall(blocking: false) {
-                sysConnect(descriptor, addr, size)
+                unsafe sysConnect(descriptor, addr, size)
             }
             return true
         } catch {
@@ -226,13 +226,13 @@ extension System {
     @inline(never)
     static func connectx(descriptor: CInt, addr: UnsafePointer<sockaddr>, size: socklen_t) throws(NetworkError) -> Bool
     {
-        var endpoints = sa_endpoints_t()
-        endpoints.sae_dstaddr = addr
-        endpoints.sae_dstaddrlen = size
+        var endpoints = unsafe sa_endpoints_t()
+        unsafe endpoints.sae_dstaddr = addr
+        unsafe endpoints.sae_dstaddrlen = size
         do {
             try withUnsafePointer(to: &endpoints) { endpointsPtr in
                 _ = try syscall(blocking: false) {
-                    sysConnectx(descriptor, endpointsPtr, sae_associd_t(SAE_ASSOCID_ANY), 0, nil, 0, nil, nil)
+                    unsafe sysConnectx(descriptor, endpointsPtr, sae_associd_t(SAE_ASSOCID_ANY), 0, nil, 0, nil, nil)
                 }
             }
             return true
@@ -253,7 +253,7 @@ extension System {
     static func bind(descriptor: CInt, ptr: UnsafePointer<sockaddr>, bytes: Int) throws(NetworkError) -> Bool {
         do {
             _ = try syscall(blocking: false) {
-                sysBind(descriptor, ptr, socklen_t(bytes))
+                unsafe sysBind(descriptor, ptr, socklen_t(bytes))
             }
             return true
         } catch {
@@ -304,7 +304,7 @@ extension System {
     /// Cross platform ioctl interface
     static func ioctl(fd: CInt, request: CUnsignedLong, ptr: UnsafeMutableRawPointer) throws(NetworkError) {
         _ = try System.syscall(blocking: false) {
-            sysIoctl(fd, numericCast(request), ptr)
+            unsafe sysIoctl(fd, numericCast(request), ptr)
         }
     }
     #endif
@@ -315,7 +315,7 @@ extension System {
         flags: CInt
     ) throws(NetworkError) -> IOResult<ssize_t> {
         try syscall(blocking: true) {
-            sysRecvMsg(descriptor, msgHdr, flags)
+            unsafe sysRecvMsg(descriptor, msgHdr, flags)
         }
     }
 
@@ -325,7 +325,7 @@ extension System {
         flags: CInt
     ) throws(NetworkError) -> IOResult<ssize_t> {
         try syscall(blocking: true) {
-            sysSendMsg(descriptor, msgHdr, flags)
+            unsafe sysSendMsg(descriptor, msgHdr, flags)
         }
     }
     #endif  // #if !NETWORK_EMBEDDED

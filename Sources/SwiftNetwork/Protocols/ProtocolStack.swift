@@ -107,12 +107,12 @@ public final class ProtocolStack: Hashable {
             }
         }
         #if !NETWORK_EMBEDDED
-        func matches(protocolHandle handle: UnsafeRawPointer) -> Bool {
+        func matches(legacyHandle handle: LegacyProtocolHandle) -> Bool {
             switch self {
             case .none: return false
-            case .quic(let options): return options.matches(protocolHandle: handle)
-            case .swiftTLS(let options): return options.matches(protocolHandle: handle)
-            case .custom(let options): return options.matches(protocolHandle: handle)
+            case .quic(let options): return options.matches(legacyHandle: handle)
+            case .swiftTLS(let options): return options.matches(legacyHandle: handle)
+            case .custom(let options): return options.matches(legacyHandle: handle)
             }
         }
         var options: AbstractProtocolOptions? {
@@ -217,11 +217,11 @@ public final class ProtocolStack: Hashable {
             }
         }
         #if !NETWORK_EMBEDDED
-        func matches(protocolHandle handle: UnsafeRawPointer) -> Bool {
+        func matches(legacyHandle handle: LegacyProtocolHandle) -> Bool {
             switch self {
             case .defaultIP: return false
-            case .ip(let options): return options.matches(protocolHandle: handle)
-            case .custom(let options): return options.matches(protocolHandle: handle)
+            case .ip(let options): return options.matches(legacyHandle: handle)
+            case .custom(let options): return options.matches(legacyHandle: handle)
             }
         }
         var options: AbstractProtocolOptions {
@@ -353,15 +353,15 @@ public final class ProtocolStack: Hashable {
             }
         }
         #if !NETWORK_EMBEDDED
-        func matches(protocolHandle handle: UnsafeRawPointer) -> Bool {
+        func matches(legacyHandle handle: LegacyProtocolHandle) -> Bool {
             switch self {
             case .none: return false
-            case .udp(let options): return options.matches(protocolHandle: handle)
-            case .tcp(let options): return options.matches(protocolHandle: handle)
-            case .quic(let options): return options.matches(protocolHandle: handle)
-            case .quicConnection(let options): return options.matches(protocolHandle: handle)
-            case .customIP(let options): return options.matches(protocolHandle: handle)
-            case .custom(let options): return options.matches(protocolHandle: handle)
+            case .udp(let options): return options.matches(legacyHandle: handle)
+            case .tcp(let options): return options.matches(legacyHandle: handle)
+            case .quic(let options): return options.matches(legacyHandle: handle)
+            case .quicConnection(let options): return options.matches(legacyHandle: handle)
+            case .customIP(let options): return options.matches(legacyHandle: handle)
+            case .custom(let options): return options.matches(legacyHandle: handle)
             }
         }
         var options: AbstractProtocolOptions? {
@@ -475,11 +475,11 @@ public final class ProtocolStack: Hashable {
             }
         }
         #if !NETWORK_EMBEDDED
-        func matches(protocolHandle handle: UnsafeRawPointer) -> Bool {
+        func matches(legacyHandle handle: LegacyProtocolHandle) -> Bool {
             switch self {
             case .none: return false
-            case .customLink(let options): return options.matches(protocolHandle: handle)
-            case .custom(let options): return options.matches(protocolHandle: handle)
+            case .customLink(let options): return options.matches(legacyHandle: handle)
+            case .custom(let options): return options.matches(legacyHandle: handle)
             }
         }
         var options: AbstractProtocolOptions? {
@@ -864,8 +864,14 @@ public final class ProtocolStack: Hashable {
     }
 
     internal func protocolOptionsWithLevel(for handle: UnsafeRawPointer) -> (AbstractProtocolOptions, ProtocolLevel)? {
+        protocolOptionsWithLevel(forLegacyHandle: unsafe LegacyProtocolHandle(handle))
+    }
+
+    private func protocolOptionsWithLevel(
+        forLegacyHandle handle: LegacyProtocolHandle
+    ) -> (AbstractProtocolOptions, ProtocolLevel)? {
         for applicationProtocol in self.persistentApplication {
-            if applicationProtocol.matches(protocolHandle: handle),
+            if applicationProtocol.matches(legacyHandle: handle),
                 let options = applicationProtocol.options
             {
                 return (options, .application)
@@ -873,7 +879,7 @@ public final class ProtocolStack: Hashable {
         }
 
         for applicationProtocol in self.application {
-            if applicationProtocol.matches(protocolHandle: handle),
+            if applicationProtocol.matches(legacyHandle: handle),
                 let options = applicationProtocol.options
             {
                 return (options, .application)
@@ -881,27 +887,27 @@ public final class ProtocolStack: Hashable {
         }
 
         if let transportProtocol = self.transport,
-            transportProtocol.matches(protocolHandle: handle),
+            transportProtocol.matches(legacyHandle: handle),
             let options = transportProtocol.options
         {
             return (options, ProtocolLevel.transport)
         }
 
         if let transportProtocol = self.secondaryTransport,
-            transportProtocol.matches(protocolHandle: handle),
+            transportProtocol.matches(legacyHandle: handle),
             let options = transportProtocol.options
         {
             return (options, .transport)
         }
 
         if let internetProtocol = self.internet,
-            internetProtocol.matches(protocolHandle: handle)
+            internetProtocol.matches(legacyHandle: handle)
         {
             return (internetProtocol.options, .internet)
         }
 
         if let linkProtocol = self.link,
-            linkProtocol.matches(protocolHandle: handle),
+            linkProtocol.matches(legacyHandle: handle),
             let options = linkProtocol.options
         {
             return (options, .link)
@@ -972,31 +978,35 @@ public final class ProtocolStack: Hashable {
     }
 
     internal func protocolOptions(for handle: UnsafeRawPointer) -> AbstractProtocolOptions? {
+        protocolOptions(forLegacyHandle: unsafe LegacyProtocolHandle(handle))
+    }
+
+    private func protocolOptions(forLegacyHandle handle: LegacyProtocolHandle) -> AbstractProtocolOptions? {
         for applicationProtocol in self.persistentApplication {
-            if applicationProtocol.matches(protocolHandle: handle) {
+            if applicationProtocol.matches(legacyHandle: handle) {
                 return applicationProtocol.options
             }
         }
 
         for applicationProtocol in self.application {
-            if applicationProtocol.matches(protocolHandle: handle) {
+            if applicationProtocol.matches(legacyHandle: handle) {
                 return applicationProtocol.options
             }
         }
 
-        if let transportProtocol = self.transport, transportProtocol.matches(protocolHandle: handle) {
+        if let transportProtocol = self.transport, transportProtocol.matches(legacyHandle: handle) {
             return transportProtocol.options
         }
 
-        if let transportProtocol = self.secondaryTransport, transportProtocol.matches(protocolHandle: handle) {
+        if let transportProtocol = self.secondaryTransport, transportProtocol.matches(legacyHandle: handle) {
             return transportProtocol.options
         }
 
-        if let internetProtocol = self.internet, internetProtocol.matches(protocolHandle: handle) {
+        if let internetProtocol = self.internet, internetProtocol.matches(legacyHandle: handle) {
             return internetProtocol.options
         }
 
-        if let linkProtocol = self.link, linkProtocol.matches(protocolHandle: handle) {
+        if let linkProtocol = self.link, linkProtocol.matches(legacyHandle: handle) {
             return linkProtocol.options
         }
         return nil
@@ -1006,18 +1016,22 @@ public final class ProtocolStack: Hashable {
         _ instance: InstanceIdentifier,
         for handle: UnsafeRawPointer
     ) {
+        setProtocolInstance(instance, forLegacyHandle: unsafe LegacyProtocolHandle(handle))
+    }
+
+    private func setProtocolInstance(_ instance: InstanceIdentifier, forLegacyHandle handle: LegacyProtocolHandle) {
         for applicationProtocol in self.persistentApplication {
-            applicationProtocol.options?.setProtocolInstance(instance, for: handle)
+            applicationProtocol.options?.setProtocolInstance(instance, forLegacyHandle: handle)
         }
 
         for applicationProtocol in self.application {
-            applicationProtocol.options?.setProtocolInstance(instance, for: handle)
+            applicationProtocol.options?.setProtocolInstance(instance, forLegacyHandle: handle)
         }
 
-        self.transport?.options?.setProtocolInstance(instance, for: handle)
-        self.secondaryTransport?.options?.setProtocolInstance(instance, for: handle)
-        self.internet?.options.setProtocolInstance(instance, for: handle)
-        self.link?.options?.setProtocolInstance(instance, for: handle)
+        self.transport?.options?.setProtocolInstance(instance, forLegacyHandle: handle)
+        self.secondaryTransport?.options?.setProtocolInstance(instance, forLegacyHandle: handle)
+        self.internet?.options.setProtocolInstance(instance, forLegacyHandle: handle)
+        self.link?.options?.setProtocolInstance(instance, forLegacyHandle: handle)
     }
     #endif
 

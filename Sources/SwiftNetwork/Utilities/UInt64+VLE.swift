@@ -87,16 +87,16 @@ extension UInt64 {
         switch length {
         case 1:
             value = self
-            withUnsafeBytes(of: UInt8(value)) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt8(value)) { unsafe buffer.append(contentsOf: $0) }
         case 2:
             value = (1 << 14 | self)
-            withUnsafeBytes(of: UInt16(value).bigEndian) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt16(value).bigEndian) { unsafe buffer.append(contentsOf: $0) }
         case 4:
             value = (1 << 31 | self)
-            withUnsafeBytes(of: UInt32(value).bigEndian) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt32(value).bigEndian) { unsafe buffer.append(contentsOf: $0) }
         default:
             value = (3 << 62 | self)
-            withUnsafeBytes(of: UInt64(value).bigEndian) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt64(value).bigEndian) { unsafe buffer.append(contentsOf: $0) }
         }
     }
 
@@ -150,25 +150,25 @@ extension UInt64 {
         switch length {
         case 1:
             let expectedValue = UInt8(self)
-            let readValue = buffer.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt8.self)
+            let readValue = unsafe buffer.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt8.self)
             guard expectedValue == readValue else {
                 throw VariableLengthEncodingError.invalidValue
             }
         case 2:
             let expectedValue = UInt16(1 << 14 | self).bigEndian
-            let readValue = buffer.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt16.self)
+            let readValue = unsafe buffer.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt16.self)
             guard expectedValue == readValue else {
                 throw VariableLengthEncodingError.invalidValue
             }
         case 4:
             let expectedValue = UInt32(1 << 31 | self).bigEndian
-            let readValue = buffer.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt32.self)
+            let readValue = unsafe buffer.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt32.self)
             guard expectedValue == readValue else {
                 throw VariableLengthEncodingError.invalidValue
             }
         default:
             let expectedValue = UInt64(3 << 62 | self).bigEndian
-            let readValue = buffer.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt64.self)
+            let readValue = unsafe buffer.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt64.self)
             guard expectedValue == readValue else {
                 throw VariableLengthEncodingError.invalidValue
             }

@@ -153,7 +153,7 @@ public struct FrameArraySpanFactory: ~Copyable, ~Escapable, DeserializerSpanFact
         // Advance to the next span
         spanIndex += 1
 
-        return _overrideLifetime(frameArray.bytes(at: currentIndex), borrowing: self)
+        return unsafe _overrideLifetime(frameArray.bytes(at: currentIndex), borrowing: self)
     }
 }
 

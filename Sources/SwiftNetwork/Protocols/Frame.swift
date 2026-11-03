@@ -32,7 +32,9 @@ internal import os
 
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
+@safe
 public struct Frame: ~Copyable {
+    @safe
     public enum Buffer: ~Copyable {
         case empty
         case bytes  // Stored in _bytes, a UniqueArray
@@ -82,7 +84,7 @@ public struct Frame: ~Copyable {
     }
 
     public init(customBuffer: UnsafeMutableRawBufferPointer, owner: AnyObject) {
-        self.buffer = .customOwner(buffer: customBuffer, owner: owner)
+        self.buffer = unsafe .customOwner(buffer: customBuffer, owner: owner)
         self.effectiveBufferLength = self.bufferLength
     }
 
@@ -90,7 +92,7 @@ public struct Frame: ~Copyable {
         buffer: UnsafeMutableRawBufferPointer,
         finalizer: @escaping (UnsafeMutableRawBufferPointer) -> Void
     ) {
-        self.buffer = .customFinalizer(buffer: buffer, finalizer: finalizer)
+        self.buffer = unsafe .customFinalizer(buffer: buffer, finalizer: finalizer)
         self.effectiveBufferLength = self.bufferLength
     }
 
@@ -110,7 +112,7 @@ public struct Frame: ~Copyable {
 
     init(copyBuffer: UnsafeRawBufferPointer) {
         self._bytes = .init(minimumCapacity: copyBuffer.count)
-        self._bytes.append(copying: copyBuffer)
+        unsafe self._bytes.append(copying: copyBuffer)
         self.buffer = .bytes
         self.effectiveBufferLength = self.bufferLength
     }
@@ -161,11 +163,11 @@ public struct Frame: ~Copyable {
             case .bytes:
                 return _bytes.span.extracting(startOffset..<(effectiveBufferLength - endOffset))
             default:
-                guard let unsafeUnclaimedBuffer else {
+                guard let unsafeUnclaimedBuffer = unsafe unsafeUnclaimedBuffer else {
                     return nil
                 }
-                let unsafeUnclaimedBytes = unsafeUnclaimedBuffer.bindMemory(to: UInt8.self)
-                return _overrideLifetime(unsafeUnclaimedBytes.span, borrowing: self)
+                let unsafeUnclaimedBytes = unsafe unsafeUnclaimedBuffer.bindMemory(to: UInt8.self)
+                return unsafe _overrideLifetime(unsafeUnclaimedBytes.span, borrowing: self)
             }
         }
     }
@@ -180,10 +182,10 @@ public struct Frame: ~Copyable {
             case .bytes:
                 return _bytes.span.extracting(startOffset..<(effectiveBufferLength - endOffset)).bytes
             default:
-                guard let unsafeUnclaimedBuffer else {
+                guard let unsafeUnclaimedBuffer = unsafe unsafeUnclaimedBuffer else {
                     return nil
                 }
-                return _overrideLifetime(unsafeUnclaimedBuffer.bytes, borrowing: self)
+                return unsafe _overrideLifetime(unsafeUnclaimedBuffer.bytes, borrowing: self)
             }
         }
     }
@@ -202,11 +204,11 @@ public struct Frame: ~Copyable {
             default:
                 break
             }
-            guard let unsafeUnclaimedBuffer else {
+            guard let unsafeUnclaimedBuffer = unsafe unsafeUnclaimedBuffer else {
                 return nil
             }
-            let unsafeUnclaimedBytes = unsafeUnclaimedBuffer.bindMemory(to: UInt8.self)
-            return _overrideLifetime(unsafeUnclaimedBytes.mutableSpan, mutating: &self)
+            let unsafeUnclaimedBytes = unsafe unsafeUnclaimedBuffer.bindMemory(to: UInt8.self)
+            return unsafe _overrideLifetime(unsafeUnclaimedBytes.mutableSpan, mutating: &self)
         }
     }
 
@@ -218,10 +220,10 @@ public struct Frame: ~Copyable {
         case .bytes:
             return _bytes.span.bytes
         default:
-            guard let unsafeBuffer else {
+            guard let unsafeBuffer = unsafe unsafeBuffer else {
                 return nil
             }
-            return _overrideLifetime(unsafeBuffer.bytes, borrowing: self)
+            return unsafe _overrideLifetime(unsafeBuffer.bytes, borrowing: self)
         }
     }
 
@@ -230,7 +232,7 @@ public struct Frame: ~Copyable {
         case .bytes:
             return _bytes.count
         default:
-            guard let unsafeBuffer else {
+            guard let unsafeBuffer = unsafe unsafeBuffer else {
                 return 0
             }
             return unsafeBuffer.count
@@ -246,12 +248,12 @@ public struct Frame: ~Copyable {
         case .bytes:
             return nil
         case .customOwner(let buffer, _):
-            return UnsafeMutableRawBufferPointer(
+            return unsafe UnsafeMutableRawBufferPointer(
                 start: buffer.baseAddress!.advanced(by: startOffset),
                 count: unclaimedLength
             )
         case .customFinalizer(let buffer, _):
-            return UnsafeMutableRawBufferPointer(
+            return unsafe UnsafeMutableRawBufferPointer(
                 start: buffer.baseAddress!.advanced(by: startOffset),
                 count: unclaimedLength
             )
@@ -267,9 +269,9 @@ public struct Frame: ~Copyable {
         case .bytes:
             return nil
         case .customOwner(let buffer, _):
-            return buffer
+            return unsafe buffer
         case .customFinalizer(let buffer, _):
-            return buffer
+            return unsafe buffer
         }
     }
 
@@ -363,23 +365,28 @@ public struct Frame: ~Copyable {
             case .bytes:
                 accessBytes = true
             default:
-                unsafeBuffer = self.unsafeBuffer
+                unsafe unsafeBuffer = self.unsafeBuffer
             }
 
             if accessBytes {
                 var mutableSpan = _bytes.mutableSpan
-                unsafeBuffer = mutableSpan.withUnsafeMutableBytes {
-                    $0
+                unsafe unsafeBuffer = mutableSpan.withUnsafeMutableBytes {
+                    unsafe $0
                 }
             }
 
-            guard let unsafeBuffer else {
+            guard let unsafeBuffer = unsafe unsafeBuffer else {
                 return
             }
 
             // Move end bytes by unclaimedLength to meet the start bytes
-            let startBuffer = UnsafeRawPointer(unsafeBuffer.baseAddress!).advanced(by: startOffset + unclaimedLength)
-            unsafeBuffer.baseAddress?.advanced(by: startOffset).copyMemory(from: startBuffer, byteCount: endOffset)
+            let startBuffer = unsafe UnsafeRawPointer(unsafeBuffer.baseAddress!).advanced(
+                by: startOffset + unclaimedLength
+            )
+            unsafe unsafeBuffer.baseAddress?.advanced(by: startOffset).copyMemory(
+                from: startBuffer,
+                byteCount: endOffset
+            )
         }
 
         // Reset effective length
@@ -411,9 +418,9 @@ public struct Frame: ~Copyable {
             break
         }
 
-        if let unsafeUnclaimedBuffer {
+        if let unsafeUnclaimedBuffer = unsafe unsafeUnclaimedBuffer {
             _bytes = .init(minimumCapacity: unsafeUnclaimedBuffer.count)
-            _bytes.append(copying: unsafeUnclaimedBuffer)
+            unsafe _bytes.append(copying: unsafeUnclaimedBuffer)
         }
         finalizeBufferOnly(success: true)
         buffer = .bytes
@@ -471,7 +478,7 @@ public struct Frame: ~Copyable {
         case .customOwner:
             break
         case .customFinalizer(let buffer, let finalizer):
-            finalizer(buffer)
+            unsafe finalizer(buffer)
         }
         self.buffer = .empty
     }
@@ -981,7 +988,7 @@ extension Frame {
 
         destinationBytes.withUnsafeMutableBytes { destinationBaseAddress in
             sourceBytes.withUnsafeBytes { sourceBaseAddress in
-                destinationBaseAddress.baseAddress!.advanced(by: destinationOffset).copyMemory(
+                unsafe destinationBaseAddress.baseAddress!.advanced(by: destinationOffset).copyMemory(
                     from: sourceBaseAddress.baseAddress!.advanced(by: requestedOffset),
                     byteCount: requestLength
                 )

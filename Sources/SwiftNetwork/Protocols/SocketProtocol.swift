@@ -271,13 +271,13 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
             let readBuffer = buffer.baseAddress!
             var receivedAny = false
             repeat {
-                guard let result = try? socket?.readIOResult(buffer: readBuffer, size: maximumOutputSize) else {
+                guard let result = unsafe try? socket?.readIOResult(buffer: readBuffer, size: maximumOutputSize) else {
                     break
                 }
                 guard case .processed(let bytesRead) = result else {
                     break
                 }
-                let frame = Frame(copyBuffer: UnsafeRawBufferPointer(start: readBuffer, count: bytesRead))
+                let frame = unsafe Frame(copyBuffer: UnsafeRawBufferPointer(start: readBuffer, count: bytesRead))
                 incomingFrames.add(frame: frame)
                 receivedAny = true
             } while true
@@ -413,13 +413,13 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
         // Writing a zero-length datagram is a valid operation.
         if length == 0 {
             var empty: UInt8 = 0
-            return (try? socket.write(buffer: &empty, size: 0)) ?? -1
+            return unsafe (try? socket.write(buffer: &empty, size: 0)) ?? -1
         }
         guard let bytes = frame.bytes else { return -1 }
         var result: Int = -1
         bytes.withUnsafeBytes { rawBytes in
             guard let baseAddress = rawBytes.baseAddress else { return }
-            result = (try? socket.write(buffer: baseAddress, size: length)) ?? -1
+            result = unsafe (try? socket.write(buffer: baseAddress, size: length)) ?? -1
         }
         return result
     }
@@ -429,6 +429,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
 
 @_spi(Essentials)
 @available(Network 0.1.0, *)
+@safe
 public final class SocketStreamProtocol: BottomStreamProtocol {
     public typealias UpperProtocol = BaseInboundStreamLinkage
     public typealias LinkageType = BaseOutboundStreamLinkage
@@ -469,7 +470,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
     // TCPMetadata wired up so the upper layer can query and modify socket
     // state via the standard TCP option callbacks.
     private var protocolMetadata: ProtocolMetadata<TCPProtocol>? = nil
-    private var socketHandle: UnsafeMutableRawPointer? = nil
+    private var socketHandle: RetainedSocketHandle? = nil
 
     init(context: NetworkContext) {
         self.context = context
@@ -777,7 +778,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
             repeat {
                 let result: IOResult<Int>?
                 do {
-                    result = try socket?.readIOResult(buffer: readBuffer, size: readSize)
+                    result = unsafe try socket?.readIOResult(buffer: readBuffer, size: readSize)
                 } catch let error as NetworkError {
                     fatalError = error
                     break
@@ -792,7 +793,9 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
                         // Stream EOF — mark the next frame as connectionComplete.
                         reachedEOF = true
                     } else {
-                        let frame = Frame(copyBuffer: UnsafeRawBufferPointer(start: readBuffer, count: bytesRead))
+                        let frame = unsafe Frame(
+                            copyBuffer: UnsafeRawBufferPointer(start: readBuffer, count: bytesRead)
+                        )
                         incomingFrames.add(frame: frame)
                         receivedAny = true
                     }
@@ -1046,7 +1049,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
                 return
             }
             do {
-                result = try socket.write(buffer: baseAddress, size: length)
+                result = unsafe try socket.write(buffer: baseAddress, size: length)
             } catch let error as NetworkError {
                 switch error.domainSpecificError {
                 case .some(let (_, code)):
@@ -1251,12 +1254,12 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
     // that map to public socket APIs are populated.
     private func setupProtocolMetadata(socket: SystemSocket) {
         let box = SocketHandleBox(socket: socket)
-        let handle = UnsafeMutableRawPointer(Unmanaged.passRetained(box).toOpaque())
+        let handle = RetainedSocketHandle(retaining: box)
         socketHandle = handle
 
         let metadata = TCPProtocol.TCPMetadata()
-        metadata.handle = handle
-        metadata.callbacks = TCPProtocol.TCPMetadata.TCPOptionCallbacks(
+        metadata.callbacks = unsafe TCPProtocol.TCPMetadata.TCPOptionCallbacks(
+            handle: unsafe handle.pointer,
             get_receive_buffer_size: socketGetReceiveBufferSize,
             get_send_buffer_size: socketGetSendBufferSize,
             reset_keepalives: socketResetKeepalives,
@@ -1274,12 +1277,11 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
 
     private func releaseSocketHandle() {
         if let perMetadata = protocolMetadata?.perProtocolMetadata {
-            perMetadata.handle = nil
             perMetadata.callbacks = nil
         }
         protocolMetadata = nil
         if let handle = socketHandle {
-            Unmanaged<SocketHandleBox>.fromOpaque(handle).release()
+            handle.release()
             socketHandle = nil
         }
     }
@@ -1294,19 +1296,40 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
 private final class SocketHandleBox {
     let socket: SystemSocket
     init(socket: SystemSocket) { self.socket = socket }
+
+    /// The box that `handle` stands for, without taking ownership of it.
+    ///
+    /// `handle` must be nil or a pointer from a `RetainedSocketHandle` that has not yet been released.
+    static func borrowing(_ handle: UnsafeMutableRawPointer?) -> SocketHandleBox? {
+        guard let handle = unsafe handle else { return nil }
+        return unsafe Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    }
+}
+
+/// An opaque pointer to a `SocketHandleBox` that owns one retain on it, until `release()`.
+@available(Network 0.1.0, *)
+@safe
+private struct RetainedSocketHandle {
+    fileprivate let pointer: UnsafeMutableRawPointer
+
+    init(retaining box: SocketHandleBox) {
+        unsafe self.pointer = UnsafeMutableRawPointer(Unmanaged.passRetained(box).toOpaque())
+    }
+
+    func release() {
+        unsafe Unmanaged<SocketHandleBox>.fromOpaque(pointer).release()
+    }
 }
 
 @available(Network 0.1.0, *)
 private let socketGetReceiveBufferSize: @convention(c) (UnsafeMutableRawPointer?) -> UInt32 = { handle in
-    guard let handle else { return 0 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return 0 }
     return UInt32(max(0, Int(box.socket.getReceiveBufferSize())))
 }
 
 @available(Network 0.1.0, *)
 private let socketGetSendBufferSize: @convention(c) (UnsafeMutableRawPointer?) -> UInt32 = { handle in
-    guard let handle else { return 0 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return 0 }
     return UInt32(max(0, Int(box.socket.getSendBufferSize())))
 }
 
@@ -1317,8 +1340,7 @@ private let socketResetKeepalives: @convention(c) (UnsafeMutableRawPointer?, Boo
     count,
     idleTime,
     interval in
-    guard let handle else { return -1 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return -1 }
     do {
         try box.socket.setKeepalive(enabled: enabled, idleTime: idleTime, interval: interval, count: count)
         return 0
@@ -1329,8 +1351,7 @@ private let socketResetKeepalives: @convention(c) (UnsafeMutableRawPointer?, Boo
 
 @available(Network 0.1.0, *)
 private let socketSetNoDelay: @convention(c) (UnsafeMutableRawPointer?, Bool) -> Int32 = { handle, enabled in
-    guard let handle else { return -1 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return -1 }
     do {
         try box.socket.setNoDelay(enabled)
         return 0
@@ -1341,8 +1362,7 @@ private let socketSetNoDelay: @convention(c) (UnsafeMutableRawPointer?, Bool) ->
 
 @available(Network 0.1.0, *)
 private let socketSetNoPush: @convention(c) (UnsafeMutableRawPointer?, Bool) -> Int32 = { handle, enabled in
-    guard let handle else { return -1 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return -1 }
     #if canImport(Darwin)
     do {
         try box.socket.setNoPush(enabled)
@@ -1358,8 +1378,7 @@ private let socketSetNoPush: @convention(c) (UnsafeMutableRawPointer?, Bool) -> 
 
 @available(Network 0.1.0, *)
 private let socketSetMaxPacingRate: @convention(c) (UnsafeMutableRawPointer?, UInt64) -> Int32 = { handle, rate in
-    guard let handle else { return -1 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return -1 }
     #if canImport(Glibc)
     do {
         try box.socket.setSocketOption(

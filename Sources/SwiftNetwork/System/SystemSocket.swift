@@ -132,9 +132,9 @@ class SystemSocket {
             Logger.system.error("File descriptor is bad, cannot connect socket")
             throw NetworkError.posix(EINVAL)
         }
-        return try address.withSockAddr(port: port) { (ptr, size) in
+        return unsafe try address.withSockAddr(port: port) { (ptr, size) in
             #if canImport(Darwin)
-            return try System.connectx(descriptor: self.sockfd, addr: ptr, size: socklen_t(size))
+            return unsafe try System.connectx(descriptor: self.sockfd, addr: ptr, size: socklen_t(size))
             #else
             return try System.connect(descriptor: self.sockfd, addr: ptr, size: socklen_t(size))
             #endif
@@ -149,8 +149,8 @@ class SystemSocket {
             Logger.system.error("File descriptor is bad, cannot bind socket")
             throw NetworkError.posix(EINVAL)
         }
-        let _ = try address.withSockAddr(port: port) { (ptr, size) in
-            try System.bind(descriptor: self.sockfd, ptr: ptr, bytes: size)
+        let _ = unsafe try address.withSockAddr(port: port) { (ptr, size) in
+            unsafe try System.bind(descriptor: self.sockfd, ptr: ptr, bytes: size)
         }
     }
 
@@ -162,8 +162,8 @@ class SystemSocket {
             Logger.system.error("File descriptor is bad, cannot connect socket")
             throw NetworkError.posix(EINVAL)
         }
-        return try address.withSockAddr { (ptr, size) in
-            try System.connect(descriptor: self.sockfd, addr: ptr, size: socklen_t(size))
+        return unsafe try address.withSockAddr { (ptr, size) in
+            unsafe try System.connect(descriptor: self.sockfd, addr: ptr, size: socklen_t(size))
         }
     }
 
@@ -175,8 +175,8 @@ class SystemSocket {
             Logger.system.error("File descriptor is bad, cannot bind socket")
             throw NetworkError.posix(EINVAL)
         }
-        let _ = try address.withSockAddr { (ptr, size) in
-            try System.bind(descriptor: self.sockfd, ptr: ptr, bytes: bytes)
+        let _ = unsafe try address.withSockAddr { (ptr, size) in
+            unsafe try System.bind(descriptor: self.sockfd, ptr: ptr, bytes: bytes)
         }
     }
     #endif
@@ -187,14 +187,14 @@ class SystemSocket {
             Logger.system.error("File descriptor is bad, cannot read from socket")
             throw NetworkError.posix(EINVAL)
         }
-        return try System.read(descriptor: self.sockfd, pointer: buffer, size: size).result
+        return unsafe try System.read(descriptor: self.sockfd, pointer: buffer, size: size).result
     }
 
     func readIOResult(buffer: UnsafeMutableRawPointer, size: Int) throws(NetworkError) -> IOResult<Int> {
         guard self.sockfd > 0 else {
             throw NetworkError.posix(EINVAL)
         }
-        return switch try System.read(descriptor: self.sockfd, pointer: buffer, size: size) {
+        return switch unsafe try System.read(descriptor: self.sockfd, pointer: buffer, size: size) {
         case .processed(let value): .processed(Int(value))
         case .wouldBlock(let value): .wouldBlock(Int(value))
         }
@@ -206,7 +206,7 @@ class SystemSocket {
             Logger.system.error("File descriptor is bad, cannot read from socket")
             throw NetworkError.posix(EINVAL)
         }
-        return sysRead(self.sockfd, buffer, size)
+        return unsafe sysRead(self.sockfd, buffer, size)
     }
 
     /// Writes a buffer to the socket up to the specified length.
@@ -215,7 +215,7 @@ class SystemSocket {
             Logger.system.error("File descriptor is bad, cannot write to socket")
             throw NetworkError.posix(EINVAL)
         }
-        return try System.write(descriptor: self.sockfd, pointer: buffer, size: size)
+        return unsafe try System.write(descriptor: self.sockfd, pointer: buffer, size: size)
     }
 
     /// Performs a basic write on a socket. Use this only for control or routing sockets, not for data sent to the actual network.
@@ -224,7 +224,7 @@ class SystemSocket {
             Logger.system.error("File descriptor is bad, cannot write to socket")
             throw NetworkError.posix(EINVAL)
         }
-        return sysWrite(self.sockfd, buffer, size)
+        return unsafe sysWrite(self.sockfd, buffer, size)
     }
 
     /// Sends a message header on a control socket.
@@ -235,7 +235,7 @@ class SystemSocket {
             Logger.system.error("File descriptor is bad, cannot send a message on a socket")
             throw NetworkError.posix(EINVAL)
         }
-        return try System.sendmsg(descriptor: self.sockfd, msgHdr: msgHdr, flags: flags).result
+        return unsafe try System.sendmsg(descriptor: self.sockfd, msgHdr: msgHdr, flags: flags).result
     }
 
     /// Receives a message buffer on a control socket.
@@ -244,7 +244,7 @@ class SystemSocket {
             Logger.system.error("File descriptor is bad, cannot receive a message on a socket")
             throw NetworkError.posix(EINVAL)
         }
-        return try System.recvmsg(descriptor: self.sockfd, msgHdr: msgHdr, flags: flags).result
+        return unsafe try System.recvmsg(descriptor: self.sockfd, msgHdr: msgHdr, flags: flags).result
     }
 
     // MARK: - Socket options
@@ -255,8 +255,8 @@ class SystemSocket {
         var copy = value
         let size = socklen_t(MemoryLayout<T>.size)
         let result = withUnsafePointer(to: &copy) { ptr -> CInt in
-            ptr.withMemoryRebound(to: UInt8.self, capacity: Int(size)) { rebound in
-                setsockopt(self.sockfd, level, name, rebound, size)
+            unsafe ptr.withMemoryRebound(to: UInt8.self, capacity: Int(size)) { rebound in
+                unsafe setsockopt(self.sockfd, level, name, rebound, size)
             }
         }
         if result != 0 {
@@ -270,8 +270,8 @@ class SystemSocket {
         var value = defaultValue
         var size = socklen_t(MemoryLayout<T>.size)
         let result = withUnsafeMutablePointer(to: &value) { ptr -> CInt in
-            ptr.withMemoryRebound(to: UInt8.self, capacity: Int(size)) { rebound in
-                getsockopt(self.sockfd, level, name, rebound, &size)
+            unsafe ptr.withMemoryRebound(to: UInt8.self, capacity: Int(size)) { rebound in
+                unsafe getsockopt(self.sockfd, level, name, rebound, &size)
             }
         }
         if result != 0 {
@@ -419,7 +419,7 @@ class SystemSocket {
 @available(anyAppleOS 26, *)
 extension IPAddress {
     func withSockAddr<T>(_ body: (UnsafePointer<sockaddr>, Int) throws -> T) throws(NetworkError) -> T {
-        try self.withSockAddr(port: 0, body)
+        unsafe try self.withSockAddr(port: 0, body)
     }
 
     func withSockAddr<T>(port: UInt16, _ body: (UnsafePointer<sockaddr>, Int) throws -> T) throws(NetworkError) -> T {
@@ -433,10 +433,10 @@ extension IPAddress {
                 sockaddr4.sin_family = sa_family_t(AF_INET)
                 sockaddr4.sin_port = port.bigEndian
                 return try withUnsafeBytes(of: sockaddr4) { p in
-                    try p.withMemoryRebound(
+                    unsafe try p.withMemoryRebound(
                         to: sockaddr.self,
                         { buffer in
-                            try body(buffer.baseAddress!, p.count)
+                            unsafe try body(buffer.baseAddress!, p.count)
                         }
                     )
                 }
@@ -450,24 +450,24 @@ extension IPAddress {
                 sockaddr6.sin6_addr.in6_u.u6_addr32 = v6Address.address
                 #elseif canImport(Darwin)
                 sockaddr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-                sockaddr6.sin6_addr.__u6_addr.__u6_addr32 = v6Address.address
+                unsafe sockaddr6.sin6_addr.__u6_addr.__u6_addr32 = v6Address.address
                 #endif
                 sockaddr6.sin6_family = sa_family_t(AF_INET6)
                 sockaddr6.sin6_port = port.bigEndian
                 return try withUnsafeBytes(of: sockaddr6) { p in
-                    try p.withMemoryRebound(
+                    unsafe try p.withMemoryRebound(
                         to: sockaddr.self,
                         { buffer in
-                            try body(buffer.baseAddress!, p.count)
+                            unsafe try body(buffer.baseAddress!, p.count)
                         }
                     )
                 }
             } else if addressFamily == .route, let netlinkAddress = self as? NetlinkAddress {
                 return try withUnsafeBytes(of: netlinkAddress.address) { p in
-                    try p.withMemoryRebound(
+                    unsafe try p.withMemoryRebound(
                         to: sockaddr.self,
                         { buffer in
-                            try body(buffer.baseAddress!, p.count)
+                            unsafe try body(buffer.baseAddress!, p.count)
                         }
                     )
                 }

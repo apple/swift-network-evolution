@@ -610,7 +610,7 @@ struct Packet: ~Copyable {
         let numberLength = truncatedPacketNumber.headerFieldSize
         let result = Serializer.serialize(&frame, claim: true) { write throws(SerializationError) in
             try write.uint8(preamble | spinBit | keyPhase | numberLength)
-            try write.span(dcid.connectionIDStorage.span.bytes.extracting(unchecked: 0..<dcid.length))
+            unsafe try write.span(dcid.connectionIDStorage.span.bytes.extracting(unchecked: 0..<dcid.length))
             try write.encodedPacketNumber(truncatedPacketNumber)
         }
 
@@ -697,12 +697,12 @@ extension InPlaceSerializer where Factory: ~Escapable, Factory: ~Copyable {
         let offset = MemoryLayout<UInt64>.size - encodedSize
 
         try withUnsafeBytes(of: value.number.bigEndian) { bytes throws(SerializationError) in
-            let sourcePtr = bytes.baseAddress!.advanced(by: offset)
-            let bufferPtr = UnsafeBufferPointer(
+            let sourcePtr = unsafe bytes.baseAddress!.advanced(by: offset)
+            let bufferPtr = unsafe UnsafeBufferPointer(
                 start: sourcePtr.assumingMemoryBound(to: UInt8.self),
                 count: encodedSize
             )
-            try self.span(bufferPtr.span.bytes)
+            unsafe try self.span(bufferPtr.span.bytes)
         }
     }
 }

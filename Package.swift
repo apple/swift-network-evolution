@@ -127,7 +127,9 @@ let package = Package(
             ],
             swiftSettings: availabilityMacros + settings + [
                 // Fuzzers need testable imports.
-                .unsafeFlags(["-enable-testing"], fuzzBuildCondition)
+                .unsafeFlags(["-enable-testing"], fuzzBuildCondition),
+                .strictMemorySafety(),
+                .treatWarning("StrictMemorySafety", as: .error),
             ]
         ),
         .target(

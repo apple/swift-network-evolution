@@ -89,7 +89,11 @@ struct WriteRequest: ~Copyable {
         isComplete: Bool,
         completion: (@Sendable (Result<Void, NetworkError>) -> Void)?
     ) {
-        self.init(frame: Frame(customBuffer: buffer, owner: owner), isComplete: isComplete, completion: completion)
+        unsafe self.init(
+            frame: Frame(customBuffer: buffer, owner: owner),
+            isComplete: isComplete,
+            completion: completion
+        )
     }
 
     internal static func runCompletion(_ completion: (@Sendable (Result<Void, NetworkError>) -> Void)?, success: Bool) {
