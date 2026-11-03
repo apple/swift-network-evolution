@@ -1592,24 +1592,27 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             } else {
                 packetNumberSpace = .initial
             }
-            connection.withPendingItems(for: packetNumberSpace) { item in
-                item.ping = true
-            }
-
             sentPTO = true
 
-            let packets = connection.sendFramesFromRecovery(
-                on: &path,
-                ignoreCongestionWindow: true,
-                discardInitialRecoveryState: &discardInitialRecoveryState,
-                in: &eventContext
-            )
-            if packets.isEmpty {
-                connection.log.datapath(
-                    "Unable to force send PTOs, likely flow-controlled or unavailable"
+            // Two probes, as the retransmission a standalone connection's PING replaces sent two packets.
+            let probeCount = connection.probesWithPing ? 2 : 1
+            for _ in 0..<probeCount {
+                connection.withPendingItems(for: packetNumberSpace) { item in
+                    item.ping = true
+                }
+                let packets = connection.sendFramesFromRecovery(
+                    on: &path,
+                    ignoreCongestionWindow: true,
+                    discardInitialRecoveryState: &discardInitialRecoveryState,
+                    in: &eventContext
                 )
+                if packets.isEmpty {
+                    connection.log.datapath(
+                        "Unable to force send PTOs, likely flow-controlled or unavailable"
+                    )
+                }
+                recordSentPacketsInTheirOwnSpaces(packets, connection: connection)
             }
-            recordSentPacketsInTheirOwnSpaces(packets, connection: connection)
         }
 
         if discardInitialRecoveryState {
