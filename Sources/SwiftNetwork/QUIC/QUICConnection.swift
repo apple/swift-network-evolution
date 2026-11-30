@@ -622,7 +622,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 in: &eventContext
             ) { _, timerState in
                 self.isPathRecoveryTimerArmed = false
-                if !self.state.isTerminal {
+                if !self.state.isTerminal, self.applicationPendingItems.hasUnsentApplicationData {
                     self.log.error("No usable path within the path recovery timeout, closing connection")
                     self.errorToReport = .posix(ETIMEDOUT)
                     self.close(with: .noError, "path recovery timeout", in: &timerState)
@@ -7507,6 +7507,7 @@ extension QUICConnection {
             // Stop pending processing, resume sending
             pendOutboundData = false
             sendFrames(in: &eventContext)
+            migration.evaluatePathRecoveryTimer(connection: self, in: &eventContext)
             // The batch may have sent an ACK that was held for it, the last thing the connection owed
             checkConnectionIdle(unackedPacketCount: self.ack.unackedPacketCount, in: &eventContext)
             return .consumed
