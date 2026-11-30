@@ -137,7 +137,7 @@ extension XCTestCase {
                 quicPath.assignDCID(peerConnectionID, in: &eventContext)
             }
             _ = try? quicPath.attachLowerProtocol(lowerLinkage.base)
-            let upperLinkage = quicPath.asUpperLinkage()
+            let upperLinkage = storage.completingPathLinkage(quicPath.asUpperLinkage(), connection: connection)
             // The path is reached through the connection's paths, so it is in the entries before its
             // lower protocol is given the linkage that leads back to it
             connection.installCurrentPath(quicPath)

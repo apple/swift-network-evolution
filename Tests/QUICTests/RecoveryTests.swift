@@ -79,7 +79,7 @@ final class RecoveryTests: XCTestCase {
             // The path is a framework protocol, so it is bound through the base form of the
             // harness's linkage -- which carries the box that reaches back to the harness.
             _ = try? newPath.attachLowerProtocol(lowerHarnessLinkage.base)
-            let upperLinkage = newPath.asUpperLinkage()
+            let upperLinkage = self.storage.completingPathLinkage(newPath.asUpperLinkage(), connection: self.connection)
             self.pathID = self.connection.installCurrentPath(newPath)
             try? lowerHarnessLinkage.base.invokeAttachUpperProtocol(
                 upperLinkage,

@@ -1016,6 +1016,9 @@ final class SwiftNetworkQUICStackTests: NetTestCase {
                                 local: local,
                                 parameters: parameters,
                                 path: pathProperties,
+                                completingUpperLinkage: {
+                                    harness.storage.completingPathLinkage($0, connection: server)
+                                },
                                 in: &eventContext
                             )
                         }
@@ -1174,6 +1177,7 @@ final class SwiftNetworkQUICStackTests: NetTestCase {
                         local: Endpoint(address: serverAddress, port: newPort),
                         parameters: parameters,
                         path: pathProperties,
+                        completingUpperLinkage: { harness.storage.completingPathLinkage($0, connection: server) },
                         in: &eventContext
                     )
                 }

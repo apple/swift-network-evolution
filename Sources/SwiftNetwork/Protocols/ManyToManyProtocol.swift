@@ -554,6 +554,32 @@ extension ManyToManyProtocolHandler {
         in eventContext: inout NetworkContext.EventContext
     ) throws(NetworkError) -> Path.LowerProtocol.PairedUpperLinkage
     where Path.ParentProtocol == Self {
+        try attachLowerProtocolForNewPath(
+            lowerProtocol,
+            remote: remote,
+            local: local,
+            parameters: parameters,
+            path: path,
+            completingUpperLinkage: { $0 },
+            in: &eventContext
+        )
+    }
+
+    /// Attaches a lower protocol as a new path.
+    ///
+    /// The path's linkage is given to the lower protocol before this returns, because the path is announced
+    /// first thing after. `completingUpperLinkage` lets the caller finish the linkage, by filling in what only the
+    /// caller knows, before then.
+    public mutating func attachLowerProtocolForNewPath(
+        _ lowerProtocol: Path.LowerProtocol,
+        remote: Endpoint?,
+        local: Endpoint?,
+        parameters: Parameters?,
+        path: PathProperties?,
+        completingUpperLinkage: (Path.LowerProtocol.PairedUpperLinkage) -> Path.LowerProtocol.PairedUpperLinkage,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Path.LowerProtocol.PairedUpperLinkage
+    where Path.ParentProtocol == Self {
         var newPath = Path(parent: self, in: &eventContext)
         _ = try newPath.attachLowerProtocol(lowerProtocol)
         let isFirstPath = !hasPaths
@@ -561,7 +587,7 @@ extension ManyToManyProtocolHandler {
         if path?.hasMigrationInfo == true { newPath.pathHasMigrationInfo = true }
         let newPathID = newPath.pathIdentifier
         let newPathProperties = newPath.pathProperties
-        let upperLinkage = newPath.asUpperLinkage()
+        let upperLinkage = completingUpperLinkage(newPath.asUpperLinkage())
         // `insertPath` consumes the path and cannot hand it back, and the path has already registered its event
         // manager and attached the lower protocol. Check the identifier first so that it can be destroyed here.
         if newPathID == MultiplexingPathIdentifier.none {
@@ -736,60 +762,62 @@ extension ManyToManyProtocolHandler {
         withUnborrowedPaths { $0.firstPathIdentifier } ?? nil
     }
 
-    /// Starts an iteration over the paths. It has nothing to iterate while a path is being borrowed.
+    /// Calls `body` with the identifier of each path in turn, until it returns `false`. There is nothing to visit
+    /// while a path is being borrowed.
+    ///
+    /// The entries are not held while `body` runs, so it can look paths up, remove them or add them: the entries
+    /// are reached again for each step, which finds the next path without making a list of them first. A path that
+    /// is removed before the iteration reaches it is not visited, and a path added during the iteration is only
+    /// visited if it takes the place of a removed one.
     @inline(always)
-    public func startPathIteration() -> PathCursor {
-        PathCursor(end: withUnborrowedPaths { $0.entryCount } ?? 0)
-    }
-
-    /// The next path of the iteration, or `nil` at the end. Does not allocate.
-    @inline(always)
-    public func nextPathIdentifier(_ cursor: inout PathCursor) -> MultiplexingPathIdentifier? {
-        guard cursor.position < cursor.end else { return nil }
-        var position = cursor.position
-        let end = cursor.end
-        let next: MultiplexingPathIdentifier?? = withUnborrowedPaths { (entries: inout MultiplexedPathEntries<Path>) in
-            entries.nextPathIdentifier(from: &position, before: end)
+    func forEachPathIdentifier(_ body: (MultiplexingPathIdentifier) -> Bool) {
+        guard let end = withUnborrowedPaths({ (entries: inout MultiplexedPathEntries<Path>) in entries.entryCount })
+        else { return }
+        var position = 0
+        while position < end {
+            let next: MultiplexingPathIdentifier?? = withUnborrowedPaths {
+                (entries: inout MultiplexedPathEntries<Path>) in
+                entries.nextPathIdentifier(from: &position, before: end)
+            }
+            guard let pathID = next ?? nil else { return }
+            if !body(pathID) { return }
         }
-        cursor.position = position
-        return next ?? nil
     }
 
     /// Calls `closure` with the identifier of each path in turn. `closure` can look paths up or remove them.
-    @inline(always)
     public func allPathIdentifiers(_ closure: (MultiplexingPathIdentifier) -> Void) {
-        var cursor = startPathIteration()
-        while let pathID = nextPathIdentifier(&cursor) {
+        forEachPathIdentifier { pathID in
             closure(pathID)
+            return true
         }
     }
 
     /// Lends out each path in turn to read, skipping one that is already being borrowed. The entries are not
     /// held while `closure` runs. Use `applyToAllMutablePaths` to change the paths.
     public func applyToAllPaths(_ closure: (borrowing Path) -> Void) {
-        var cursor = startPathIteration()
-        while let pathID = nextPathIdentifier(&cursor) {
+        forEachPathIdentifier { pathID in
             _ = withPath(pathID) { (path: inout Path) in closure(path) }
+            return true
         }
     }
 
     /// Lends out each path in turn to change, skipping one that is already being borrowed. The entries are not
     /// held while `closure` runs.
     public func applyToAllMutablePaths(_ closure: (inout Path) -> Void) {
-        var cursor = startPathIteration()
-        while let pathID = nextPathIdentifier(&cursor) {
+        forEachPathIdentifier { pathID in
             _ = withPath(pathID, closure)
+            return true
         }
     }
 
     public func somePathIsConnected(in eventContext: inout NetworkContext.EventContext) -> Bool {
-        var cursor = startPathIteration()
-        while let pathID = nextPathIdentifier(&cursor) {
-            if withPath(pathID, { (path: inout Path) in path.lower.protocolIsConnected(in: &eventContext) }) == true {
-                return true
-            }
+        var isConnected = false
+        forEachPathIdentifier { pathID in
+            isConnected =
+                withPath(pathID, { (path: inout Path) in path.lower.protocolIsConnected(in: &eventContext) }) == true
+            return !isConnected
         }
-        return false
+        return isConnected
     }
 
     fileprivate func resetPrimaryPath(newPrimary: MultiplexingPathIdentifier) {
@@ -805,10 +833,11 @@ extension ManyToManyProtocolHandler {
     ) {
         // Don't validate upper, can pass through
         if self.handleApplicationEvent(event, in: &eventContext) == .consumed { return }
-        var cursor = startPathIteration()
-        while let pathID = nextPathIdentifier(&cursor) {
-            guard let lower = withPath(pathID, { (path: inout Path) in path.lower }) else { continue }
-            lower.invokeApplicationEvent(event: event, for: instance, in: &eventContext)
+        forEachPathIdentifier { pathID in
+            if let lower = withPath(pathID, { (path: inout Path) in path.lower }) {
+                lower.invokeApplicationEvent(event: event, for: instance, in: &eventContext)
+            }
+            return true
         }
     }
 }
@@ -919,10 +948,11 @@ extension ManyToManyProtocolHandler {
     ) {
         // Don't validate upper, can pass through
         if handleApplicationEvent(flow: flowID, event: event, in: &eventContext) == .consumed { return }
-        var cursor = startPathIteration()
-        while let pathID = nextPathIdentifier(&cursor) {
-            guard let lower = withPath(pathID, { (path: inout Path) in path.lower }) else { continue }
-            lower.invokeApplicationEvent(event: event, for: instance, in: &eventContext)
+        forEachPathIdentifier { pathID in
+            if let lower = withPath(pathID, { (path: inout Path) in path.lower }) {
+                lower.invokeApplicationEvent(event: event, for: instance, in: &eventContext)
+            }
+            return true
         }
     }
 
@@ -1635,11 +1665,11 @@ extension MultiplexedFlow where Self: ~Copyable {
         if parentProtocol.handleApplicationEvent(flow: flowIdentifier, event: event, in: &eventContext) == .consumed {
             return
         }
-        var cursor = parentProtocol.startPathIteration()
-        while let pathID = parentProtocol.nextPathIdentifier(&cursor) {
-            guard let lower = parentProtocol.withPath(pathID, { (path: inout ParentProtocol.Path) in path.lower })
-            else { continue }
-            lower.invokeApplicationEvent(event: event, for: instance, in: &eventContext)
+        parentProtocol.forEachPathIdentifier { pathID in
+            if let lower = parentProtocol.withPath(pathID, { (path: inout ParentProtocol.Path) in path.lower }) {
+                lower.invokeApplicationEvent(event: event, for: instance, in: &eventContext)
+            }
+            return true
         }
     }
 

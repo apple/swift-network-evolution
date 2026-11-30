@@ -94,7 +94,7 @@ final class QUICTestOverlappingAccessTests: XCTestCase {
             path.state = .validated
         }
         _ = try? path.attachLowerProtocol(lowerLinkage.base)
-        let upperLinkage = path.asUpperLinkage()
+        let upperLinkage = storage.completingPathLinkage(path.asUpperLinkage(), connection: connection)
         // The path is reached through the connection's paths, so it is in the entries before its lower
         // protocol is given the linkage that leads back to it
         let pathID = connection.addTestPath(path)

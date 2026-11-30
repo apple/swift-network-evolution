@@ -25,17 +25,6 @@ struct MultiplexedPathEntry<Path: ~Copyable>: ~Copyable {
     @usableFromInline var path: Path?
 }
 
-/// The entries are not held between steps, so an iteration may look paths up, remove them or add them.
-/// A path that is removed before the iteration reaches it is not visited, and a path added during the
-/// iteration is only visited if it takes the place of a removed one.
-@available(Network 0.1.0, *)
-@_spi(ProtocolProvider)
-public struct PathCursor {
-    @usableFromInline var position = 0
-    @usableFromInline var end: Int
-    @usableFromInline init(end: Int) { self.end = end }
-}
-
 /// Why a path could not be added to the entries.
 @available(Network 0.1.0, *)
 @_spi(ProtocolProvider)
@@ -105,7 +94,7 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
 
     /// The number of entries, live or free. An iteration over the identifiers covers the entries up to this
     /// number (see `nextPathIdentifier`).
-    public var entryCount: Int { entries.count }
+    var entryCount: Int { entries.count }
 
     /// The identifier of the next path at or after `position`, before `end`, moving `position` past it.
     /// An iteration that is not holding the entries, so that what it does between steps can reach them, uses
@@ -115,7 +104,7 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
     /// - Parameter end: The upper bound to search all indices by the end
     /// - Returns: Optional path identifier
     @inline(always)
-    public func nextPathIdentifier(from position: inout Int, before end: Int) -> MultiplexingPathIdentifier? {
+    func nextPathIdentifier(from position: inout Int, before end: Int) -> MultiplexingPathIdentifier? {
         let end = min(end, entries.count)
         while position < end {
             let identifier = entries[position].identifier

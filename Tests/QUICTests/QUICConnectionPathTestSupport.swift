@@ -25,6 +25,18 @@
 #endif
 
 @available(Network 0.1.0, *)
+extension BaseNetworkProtocolStorage {
+    /// Finishes a path's linkage the way attaching the path through the storage does: the linkage names the
+    /// connection by its place in the storage, so a test that builds a path directly puts the connection there.
+    func completingPathLinkage(
+        _ linkage: BaseInboundDatagramLinkage,
+        connection: QUICConnection
+    ) -> BaseInboundDatagramLinkage {
+        linkage.setupInboundLinkage(storage: self, index: quicInstances.insert(connection))
+    }
+}
+
+@available(Network 0.1.0, *)
 extension QUICConnection {
     /// Lends out a path the test knows is in the connection's paths, and stops the test if it is not.
     ///

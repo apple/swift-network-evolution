@@ -372,11 +372,11 @@ public struct QUICPath: ~Copyable, MultiplexingDatapathPath, AutomaticLowerDatag
         parentProtocol.logPrefixer
     }
 
-    /// Builds the linkage that reaches this path from its lower protocol. It names the connection and
-    /// the path's place in the connection's paths, since the path itself can only be reached by
-    /// borrowing it from there.
+    /// Builds the linkage that reaches this path from its lower protocol. It names the path's place in
+    /// its connection's paths, since the path itself can only be reached by borrowing it from there. The
+    /// connection's own place in the storage is filled in by whoever attaches the path.
     public func asUpperLinkage() -> LowerProtocol.PairedUpperLinkage {
-        BaseInboundDatagramLinkage(quicConnection: parentProtocol, path: pathIdentifier, identifier: identifier)
+        BaseInboundDatagramLinkage(quicPath: pathIdentifier, identifier: identifier)
     }
 
     var isOpenForSending: Bool { state.isOpenForSending }

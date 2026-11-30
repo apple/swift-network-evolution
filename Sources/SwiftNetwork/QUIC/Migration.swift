@@ -265,12 +265,13 @@ struct Migration: ~Copyable {
         if pmtudStarted == nil {
             connection.log.fault("Path \(pathID) is busy or gone, pacer not reset and PMTUD not started")
         }
-        var cursor = connection.startPathIteration()
-        while let otherPathID = connection.nextPathIdentifier(&cursor) {
-            if otherPathID == pathID { continue }
-            _ = connection.withPath(otherPathID) { (otherPath: inout QUICPath) in
-                otherPath.pmtudState.stop(connection: connection)
+        connection.forEachPathIdentifier { otherPathID in
+            if otherPathID != pathID {
+                _ = connection.withPath(otherPathID) { (otherPath: inout QUICPath) in
+                    otherPath.pmtudState.stop(connection: connection)
+                }
             }
+            return true
         }
         if !connection.isServer {
             // Insert a PING frame if we have no ack eliciting frames to send.
