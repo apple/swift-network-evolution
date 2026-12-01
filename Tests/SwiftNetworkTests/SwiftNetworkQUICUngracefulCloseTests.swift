@@ -153,6 +153,7 @@ final class SwiftNetworkQUICUngracefulCloseTests: NetTestCase {
         )
     }
 
+    #if canImport(SwiftNetwork)
     // The client loses its only path with stream data still to send. Nothing is in flight, so PTO never
     // fires, and with no idle timeout only the path recovery timer closes the connection.
     func testQUICClientWithQueuedDataClosesWhenItsPathGoesAway() throws {
@@ -216,6 +217,7 @@ final class SwiftNetworkQUICUngracefulCloseTests: NetTestCase {
             }
         )
     }
+    #endif
 
     func testQUICServerApplicationCloseBeforeHandshakeComplete() throws {
         // Drop all packets to the server after the first. The client completes the handshake, but the
