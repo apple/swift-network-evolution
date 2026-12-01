@@ -1060,10 +1060,6 @@ struct Protector: ~Copyable, PrefixedLoggable {
         packets: inout NetworkUniqueDeque<Packet>,
         frames: inout FrameArray
     ) -> Int {
-        #if canImport(Darwin) && !targetEnvironment(simulator)
-        let timingSafeToken = timingsafe_enable_if_supported()
-        defer { timingsafe_restore_if_supported(timingSafeToken) }
-        #endif
         let total = packets.count
         let firstFrame = frames.count - total
         var sealedCount = 0
