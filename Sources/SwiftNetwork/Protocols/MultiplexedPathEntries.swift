@@ -18,10 +18,9 @@ import BasicContainers
 
 /// The paths a many-to-many protocol multiplexes, stored in a gappy array.
 ///
-/// A path's identifier is made when the path is inserted. Its low 32 bits are the path's slot in the array plus one,
-/// so `0` / `MultiplexingPathIdentifier.none` is never a path, and its high 32 bits are a generation that is never
-/// used again. A lookup goes straight to the slot and checks that the slot still holds the generation, which keeps
-/// the identifier of a removed path and prevents an identifier collision from happening.
+/// A path's identifier is made when the path is inserted, and is the path's slot in the array plus one, so
+/// `0` / `MultiplexingPathIdentifier.none` is never a path. A lookup goes straight to the slot, without a search.
+/// A slot is reused as soon as its path is removed.
 ///
 /// Paths are only ever reached by borrowing: `withPath` lends out the stored path, in place, for the duration of a
 /// closure. The entries are exclusively accessed for the whole of a borrow, so the closure must not reach them again.
@@ -30,18 +29,6 @@ import BasicContainers
 public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
     @usableFromInline var paths = NetworkGappyArray<Path>()
 
-    // The generation each slot holds, `0` for a free slot.
-    //
-    // A slot is reused as soon as its path is removed, and a stale identifier,
-    // such as one held by an unacknowledged packet or a lower protocol's linkage,
-    // would then reach the new path. The generation is part of the identifier, and
-    // is never reused, so a stale identifier finds nothing.
-    @usableFromInline var generations: [UInt32] = []
-
-    // The generation the most recent path was given. It counts up with every insert,
-    // so a generation repeats only after four billion insertions.
-    private var lastGeneration: UInt32 = 0
-
     public init() {}
 
     public var count: Int { paths.count }
@@ -49,8 +36,8 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
     public var isEmpty: Bool { paths.isEmpty }
 
     @inline(always)
-    private static func identifier(slot: Int, generation: UInt32) -> MultiplexingPathIdentifier {
-        MultiplexingPathIdentifier(truncatingIfNeeded: (UInt64(generation) << 32) | UInt64(slot + 1))
+    private static func identifier(slot: Int) -> MultiplexingPathIdentifier {
+        MultiplexingPathIdentifier(truncatingIfNeeded: slot + 1)
     }
 
     /// The slot a path is in, or `nil` if no path has the identifier.
@@ -59,13 +46,8 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
     /// - Returns: The path's slot in the array.
     @inline(always)
     public func slot(of pathID: MultiplexingPathIdentifier) -> Int? {
-        let bits = UInt64(UInt(bitPattern: pathID))
-        let slot = Int(truncatingIfNeeded: bits & 0xFFFF_FFFF) - 1
-        let generation = UInt32(truncatingIfNeeded: bits >> 32)
-        // A free slot holds generation 0, which no identifier has, so a match also means the slot is occupied.
-        guard generation != 0, slot >= 0, slot < generations.count, generations[slot] == generation else {
-            return nil
-        }
+        let slot = Int(truncatingIfNeeded: pathID) - 1
+        guard slot >= 0, slot < paths.slotCount, paths.isOccupied(slot: slot) else { return nil }
         return slot
     }
 
@@ -76,15 +58,15 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
 
     /// The identifier of the first path, if there is one.
     public var firstPathIdentifier: MultiplexingPathIdentifier? {
-        for slot in 0..<generations.count where generations[slot] != 0 {
-            return Self.identifier(slot: slot, generation: generations[slot])
+        for slot in 0..<paths.slotCount where paths.isOccupied(slot: slot) {
+            return Self.identifier(slot: slot)
         }
         return nil
     }
 
     /// The number of slots, occupied or free. An iteration over the identifiers covers the slots up to this number
     /// (see `nextPathIdentifier`).
-    var entryCount: Int { generations.count }
+    var entryCount: Int { paths.slotCount }
 
     /// The identifier of the next path at or after `position`, before `end`, moving `position` past it.
     ///
@@ -96,11 +78,11 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
     /// - Returns: The identifier of the next path, or `nil` when there are no more.
     @inline(always)
     func nextPathIdentifier(from position: inout Int, before end: Int) -> MultiplexingPathIdentifier? {
-        let end = min(end, generations.count)
+        let end = min(end, paths.slotCount)
         while position < end {
             let slot = position
             position &+= 1
-            if generations[slot] != 0 { return Self.identifier(slot: slot, generation: generations[slot]) }
+            if paths.isOccupied(slot: slot) { return Self.identifier(slot: slot) }
         }
         return nil
     }
@@ -109,8 +91,8 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
     public var pathIdentifiers: [MultiplexingPathIdentifier] {
         var identifiers: [MultiplexingPathIdentifier] = []
         identifiers.reserveCapacity(paths.count)
-        for slot in 0..<generations.count where generations[slot] != 0 {
-            identifiers.append(Self.identifier(slot: slot, generation: generations[slot]))
+        for slot in 0..<paths.slotCount where paths.isOccupied(slot: slot) {
+            identifiers.append(Self.identifier(slot: slot))
         }
         return identifiers
     }
@@ -127,18 +109,10 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
         _ path: consuming Path,
         assignIdentifier: (inout Path, MultiplexingPathIdentifier) -> Void
     ) -> MultiplexingPathIdentifier {
-        let slot = paths.nextInsertionSlot
-        lastGeneration &+= 1
-        if lastGeneration == 0 { lastGeneration = 1 }
-        let identifier = Self.identifier(slot: slot, generation: lastGeneration)
+        let identifier = Self.identifier(slot: paths.nextInsertionSlot)
         var path = path
         assignIdentifier(&path, identifier)
         _ = paths.insert(path)
-        if slot == generations.count {
-            generations.append(lastGeneration)
-        } else {
-            generations[slot] = lastGeneration
-        }
         return identifier
     }
 
@@ -148,13 +122,7 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
     /// - Returns: The path, or `nil` if there is none with that identifier.
     public mutating func remove(_ pathID: MultiplexingPathIdentifier) -> Path? {
         guard let slot = slot(of: pathID) else { return nil }
-        generations[slot] = 0
-        let removed = paths.take(slot: slot)
-        // The array gives up the empty slots at its end, so the generations do too.
-        if generations.count > paths.slotCount {
-            generations.removeLast(generations.count - paths.slotCount)
-        }
-        return removed
+        return paths.take(slot: slot)
     }
 
     /// Lends out the path with the given identifier, in place, or returns `nil` if there is none.
@@ -175,15 +143,12 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
     ///
     /// - Parameter body: The closure to receive each path.
     public mutating func forEachPath(_ body: (inout Path) -> Void) {
-        for slot in 0..<generations.count where generations[slot] != 0 {
-            body(&paths[slot: slot])
-        }
+        paths.forEachElement(body)
     }
 
     /// Destroys every path, without any cleanup of its own. A path that holds an event state to unregister
     /// (`destroy(in:)`) has to be destroyed before this is called.
     public mutating func removeAll() {
         paths = NetworkGappyArray<Path>()
-        generations.removeAll()
     }
 }

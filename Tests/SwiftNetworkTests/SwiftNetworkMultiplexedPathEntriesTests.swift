@@ -111,27 +111,25 @@ final class SwiftNetworkMultiplexedPathEntriesTests: XCTestCase {
         XCTAssertTrue(entries.isEmpty)
     }
 
-    // A path that is removed leaves its identifier behind in whoever held it, such as a sent packet that is not
-    // acknowledged yet. A path inserted afterwards takes the same slot, but not the same identifier, so the old
-    // identifier finds nothing instead of the new path.
-    func testAStaleIdentifierDoesNotReachThePathThatTookItsSlot() {
+    // The identifier of a removed path finds nothing, until another path is inserted and takes the same slot. It
+    // then finds that path, so whoever holds an identifier has to forget it when the path goes.
+    func testARemovedIdentifierFindsNothingUntilItsSlotIsReused() {
         var entries = MultiplexedPathEntries<TestPath>()
         let first = add(&entries, 1)
         let second = add(&entries, 2)
         _ = entries.remove(first)
-        let replacement = add(&entries, 3)
-        XCTAssertNotEqual(replacement, first, "A slot's identifier changes when another path takes it")
-        XCTAssertNil(value(&entries, first), "A stale identifier must not reach the path that took its slot")
+        XCTAssertNil(value(&entries, first))
         XCTAssertFalse(entries.contains(first))
         XCTAssertTrue(entries.remove(first) == nil)
-        XCTAssertEqual(value(&entries, replacement), 3)
+        let replacement = add(&entries, 3)
+        XCTAssertEqual(replacement, first, "A slot's identifier is the slot, so a path that takes it is found by it")
+        XCTAssertEqual(value(&entries, first), 3)
         XCTAssertEqual(value(&entries, second), 2)
         XCTAssertEqual(entries.count, 2)
     }
 
-    // The array gives up its empty slots at the end. Their generations go with them, and a path that is inserted
-    // where one was does not answer to the old identifier.
-    func testAStaleIdentifierMissesAfterTheEndOfTheArrayIsTrimmed() {
+    // The array gives up its empty slots at the end, and the identifiers of the paths that were in them find nothing.
+    func testIdentifiersMissAfterTheEndOfTheArrayIsTrimmed() {
         var entries = MultiplexedPathEntries<TestPath>()
         let a = add(&entries, 1)
         let b = add(&entries, 2)
@@ -139,9 +137,9 @@ final class SwiftNetworkMultiplexedPathEntriesTests: XCTestCase {
         _ = entries.remove(c)
         _ = entries.remove(b)
         XCTAssertEqual(entries.pathIdentifiers, [a])
-        let replacement = add(&entries, 4)
         XCTAssertNil(value(&entries, b))
         XCTAssertNil(value(&entries, c))
+        let replacement = add(&entries, 4)
         XCTAssertEqual(value(&entries, replacement), 4)
         XCTAssertEqual(value(&entries, a), 1)
     }
@@ -169,11 +167,8 @@ final class SwiftNetworkMultiplexedPathEntriesTests: XCTestCase {
         let id = add(&entries, 1)
         // The identifier that means no path
         XCTAssertNil(value(&entries, MultiplexingPathIdentifier.none))
-        // The slot is right and the generation is not, or the generation is zero
-        XCTAssertNil(value(&entries, id &+ (1 << 32)))
-        XCTAssertNil(value(&entries, id & 0xFFFF_FFFF))
         // A slot the array does not have
-        XCTAssertNil(value(&entries, (id & ~0xFFFF_FFFF) | 0x7FFF_FFFF))
+        XCTAssertNil(value(&entries, 0x7FFF_FFFF))
         XCTAssertNil(value(&entries, -1))
         XCTAssertEqual(value(&entries, id), 1)
     }
@@ -187,9 +182,7 @@ final class SwiftNetworkMultiplexedPathEntriesTests: XCTestCase {
         XCTAssertEqual(counter.count, 5)
         XCTAssertTrue(entries.isEmpty)
         for id in ids { XCTAssertNil(value(&entries, id)) }
-        // A path inserted afterwards does not answer to an identifier from before
         let again = add(&entries, 6)
-        XCTAssertFalse(ids.contains(again))
         XCTAssertEqual(value(&entries, again), 6)
     }
 
