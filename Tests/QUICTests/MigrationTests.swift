@@ -157,10 +157,14 @@ final class MigrationTests: XCTestCase {
         // The path is a framework protocol, so it is bound through the base form of the
         // harness's linkage.
         _ = try? path.attachLowerProtocol(lowerLinkage.base)
-        let upperLinkage = storage.completingPathLinkage(path.asUpperLinkage(), connection: connection)
         // The path is reached through the connection's paths, so it is in the entries before its lower
-        // protocol is given the linkage that leads back to it
+        // protocol is given the linkage that leads back to it. The linkage names the path by the identifier
+        // it gets when it is inserted.
         let pathID = connection.addTestPath(path)
+        let upperLinkage = storage.completingPathLinkage(
+            connection.testPath(pathID) { (path: inout QUICPath) in path.asUpperLinkage() },
+            connection: connection
+        )
         try? lowerLinkage.base.invokeAttachUpperProtocol(
             upperLinkage,
             remote: nil,

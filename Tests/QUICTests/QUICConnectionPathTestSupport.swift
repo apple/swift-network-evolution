@@ -64,9 +64,7 @@ extension QUICConnection {
     /// Adds a path built with `QUICPath.makeFromExternalTest(parent:)` to the entries and returns its identifier.
     @discardableResult
     func addTestPath(_ path: consuming QUICPath) -> MultiplexingPathIdentifier {
-        let pathID = path.pathIdentifier
-        try! insertPath(path, for: pathID)
-        return pathID
+        try! insertPath(path)
     }
 
     /// Builds a path on the connection's queue, lets `configure` set it up, and adds it to the entries.

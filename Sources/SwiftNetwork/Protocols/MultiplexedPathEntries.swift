@@ -16,100 +16,91 @@
 import BasicContainers
 #endif
 
-/// A path and its identifier. A free entry has no path and the identifier `.none`.
-@available(Network 0.1.0, *)
-@_spi(ProtocolProvider)
-@usableFromInline
-struct MultiplexedPathEntry<Path: ~Copyable>: ~Copyable {
-    @usableFromInline var identifier: MultiplexingPathIdentifier
-    @usableFromInline var path: Path?
-}
-
-/// Why a path could not be added to the entries.
-@available(Network 0.1.0, *)
-@_spi(ProtocolProvider)
-public enum MultiplexedPathEntriesError: Error, Equatable {
-    /// The identifier is the one that means no path, which marks a free entry.
-    case invalidIdentifier
-    /// Another path already has the identifier.
-    case duplicateIdentifier
-}
-
-/// The paths a many-to-many protocol multiplexes, kept in the order they were stored.
+/// The paths a many-to-many protocol multiplexes, stored in a gappy array.
 ///
-/// A connection has a handful of paths. The paths live inline in `entries`, each next to its identifier,
-/// and a removed path leaves a free entry that the next insert reuses.
+/// A path's identifier is made when the path is inserted. Its low 32 bits are the path's slot in the array plus one,
+/// so `0` / `MultiplexingPathIdentifier.none` is never a path, and its high 32 bits are a generation that is never
+/// used again. A lookup goes straight to the slot and checks that the slot still holds the generation, which keeps
+/// the identifier of a removed path and prevents an identifier collision from happening.
 ///
-/// Paths are only ever reached by borrowing: `withPath` lends out the stored path, in place, for the
-/// duration of a closure. The entries are exclusively accessed for the whole of a borrow, so the closure
-/// must not reach them again.
+/// Paths are only ever reached by borrowing: `withPath` lends out the stored path, in place, for the duration of a
+/// closure. The entries are exclusively accessed for the whole of a borrow, so the closure must not reach them again.
 @available(Network 0.1.0, *)
 @_spi(ProtocolProvider)
 public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
-    @usableFromInline var entries = NetworkUniqueArray<MultiplexedPathEntry<Path>>()
+    @usableFromInline var paths = NetworkGappyArray<Path>()
 
-    private var liveCount = 0
+    // The generation each slot holds, `0` for a free slot.
+    //
+    // A slot is reused as soon as its path is removed, and a stale identifier,
+    // such as one held by an unacknowledged packet or a lower protocol's linkage,
+    // would then reach the new path. The generation is part of the identifier, and
+    // is never reused, so a stale identifier finds nothing.
+    @usableFromInline var generations: [UInt32] = []
 
-    // The position the most recent path was looked up on.
-    // Use this to short circuit several path look-up operation in sequence for performance reasons.
-    @usableFromInline var lastCachedPosition = 0
+    // The generation the most recent path was given. It counts up with every insert,
+    // so a generation repeats only after four billion insertions.
+    private var lastGeneration: UInt32 = 0
 
     public init() {}
 
-    public var count: Int { liveCount }
+    public var count: Int { paths.count }
 
-    public var isEmpty: Bool { liveCount == 0 }
+    public var isEmpty: Bool { paths.isEmpty }
 
-    /// The position of the entry for `pathID`, if it is in the entries.
+    @inline(always)
+    private static func identifier(slot: Int, generation: UInt32) -> MultiplexingPathIdentifier {
+        MultiplexingPathIdentifier(truncatingIfNeeded: (UInt64(generation) << 32) | UInt64(slot + 1))
+    }
+
+    /// The slot a path is in, or `nil` if no path has the identifier.
     ///
     /// - Parameter pathID: The identifier of the path to look up.
-    /// - Returns: The optional index of that path looked up
-    /// Time: O(1) for a path that matches the last cached position, otherwise average O(p) for p paths
+    /// - Returns: The path's slot in the array.
     @inline(always)
-    public func find(_ pathID: MultiplexingPathIdentifier) -> Int? {
-        guard pathID != MultiplexingPathIdentifier.none else { return nil }
-        let end = entries.count
-        let hint = lastCachedPosition
-        if hint < end, entries[hint].identifier == pathID { return hint }
-        var position = 0
-        while position < end {
-            if entries[position].identifier == pathID { return position }
-            position &+= 1
+    public func slot(of pathID: MultiplexingPathIdentifier) -> Int? {
+        let bits = UInt64(UInt(bitPattern: pathID))
+        let slot = Int(truncatingIfNeeded: bits & 0xFFFF_FFFF) - 1
+        let generation = UInt32(truncatingIfNeeded: bits >> 32)
+        // A free slot holds generation 0, which no identifier has, so a match also means the slot is occupied.
+        guard generation != 0, slot >= 0, slot < generations.count, generations[slot] == generation else {
+            return nil
         }
-        return nil
+        return slot
     }
 
+    /// Whether a path has the identifier.
     public func contains(_ pathID: MultiplexingPathIdentifier) -> Bool {
-        find(pathID) != nil
+        slot(of: pathID) != nil
     }
 
-    /// An arbitrary path identifier, if there is one. It is the first path that was added of those
-    /// that remain.
+    /// The identifier of the first path, if there is one.
     public var firstPathIdentifier: MultiplexingPathIdentifier? {
-        for position in 0..<entries.count where entries[position].identifier != MultiplexingPathIdentifier.none {
-            return entries[position].identifier
+        for slot in 0..<generations.count where generations[slot] != 0 {
+            return Self.identifier(slot: slot, generation: generations[slot])
         }
         return nil
     }
 
-    /// The number of entries, live or free. An iteration over the identifiers covers the entries up to this
-    /// number (see `nextPathIdentifier`).
-    var entryCount: Int { entries.count }
+    /// The number of slots, occupied or free. An iteration over the identifiers covers the slots up to this number
+    /// (see `nextPathIdentifier`).
+    var entryCount: Int { generations.count }
 
     /// The identifier of the next path at or after `position`, before `end`, moving `position` past it.
-    /// An iteration that is not holding the entries, so that what it does between steps can reach them, uses
-    /// this in place of a snapshot of the identifiers, which would allocate.
     ///
-    /// - Parameter position: The position to lookup the path by
-    /// - Parameter end: The upper bound to search all indices by the end
-    /// - Returns: Optional path identifier
+    /// An iteration that is not holding the entries, so that what it does between steps can reach them, uses this in
+    /// place of a snapshot of the identifiers, which would allocate.
+    ///
+    /// - Parameter position: The slot to start from.
+    /// - Parameter end: The slot to stop before.
+    /// - Returns: The identifier of the next path, or `nil` when there are no more.
     @inline(always)
     func nextPathIdentifier(from position: inout Int, before end: Int) -> MultiplexingPathIdentifier? {
-        let end = min(end, entries.count)
+        let end = min(end, generations.count)
         while position < end {
-            let identifier = entries[position].identifier
+            let slot = position
             position &+= 1
-            if identifier != MultiplexingPathIdentifier.none { return identifier }
+            if generations[slot] != 0 { return Self.identifier(slot: slot, generation: generations[slot]) }
         }
         return nil
     }
@@ -117,79 +108,82 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
     /// A snapshot of every identifier, safe to iterate while the entries are modified.
     public var pathIdentifiers: [MultiplexingPathIdentifier] {
         var identifiers: [MultiplexingPathIdentifier] = []
-        identifiers.reserveCapacity(liveCount)
-        for position in 0..<entries.count where entries[position].identifier != MultiplexingPathIdentifier.none {
-            identifiers.append(entries[position].identifier)
+        identifiers.reserveCapacity(paths.count)
+        for slot in 0..<generations.count where generations[slot] != 0 {
+            identifiers.append(Self.identifier(slot: slot, generation: generations[slot]))
         }
         return identifiers
     }
 
-    /// Adds a path under its identifier.
+    /// Adds a path, and returns the identifier it is found by.
+    ///
+    /// The identifier is made here, and handed to `assignIdentifier` so that the path holds it before it is stored.
     ///
     /// - Parameters:
-    ///   - path: The path to add. It is destroyed if it is not added.
-    ///   - pathID: The identifier to find the path by.
-    /// - Throws: `MultiplexedPathEntriesError` if the identifier is the one that means no path, or if another
-    ///   path already has it. Nothing is changed in that case.
+    ///   - path: The path to add.
+    ///   - assignIdentifier: Gives the path its identifier.
+    /// - Returns: The identifier of the path.
     public mutating func insert(
         _ path: consuming Path,
-        for pathID: MultiplexingPathIdentifier
-    ) throws(MultiplexedPathEntriesError) {
-        guard pathID != MultiplexingPathIdentifier.none else {
-            throw .invalidIdentifier
+        assignIdentifier: (inout Path, MultiplexingPathIdentifier) -> Void
+    ) -> MultiplexingPathIdentifier {
+        let slot = paths.nextInsertionSlot
+        lastGeneration &+= 1
+        if lastGeneration == 0 { lastGeneration = 1 }
+        let identifier = Self.identifier(slot: slot, generation: lastGeneration)
+        var path = path
+        assignIdentifier(&path, identifier)
+        _ = paths.insert(path)
+        if slot == generations.count {
+            generations.append(lastGeneration)
+        } else {
+            generations[slot] = lastGeneration
         }
-        guard find(pathID) == nil else {
-            throw .duplicateIdentifier
-        }
-        for position in 0..<entries.count where entries[position].identifier == MultiplexingPathIdentifier.none {
-            entries[position].identifier = pathID
-            entries[position].path = consume path
-            liveCount += 1
-            return
-        }
-        entries.append(MultiplexedPathEntry(identifier: pathID, path: consume path))
-        liveCount += 1
+        return identifier
     }
 
     /// Removes the path and hands it to the caller.
     ///
-    /// - Parameter pathID: The identifier of the path to look up.
-    /// - Returns: Optional path result
+    /// - Parameter pathID: The identifier of the path to remove.
+    /// - Returns: The path, or `nil` if there is none with that identifier.
     public mutating func remove(_ pathID: MultiplexingPathIdentifier) -> Path? {
-        guard let entry = find(pathID) else { return nil }
-        entries[entry].identifier = MultiplexingPathIdentifier.none
-        liveCount -= 1
-        return entries[entry].path.take()
+        guard let slot = slot(of: pathID) else { return nil }
+        generations[slot] = 0
+        let removed = paths.take(slot: slot)
+        // The array gives up the empty slots at its end, so the generations do too.
+        if generations.count > paths.slotCount {
+            generations.removeLast(generations.count - paths.slotCount)
+        }
+        return removed
     }
 
     /// Lends out the path with the given identifier, in place, or returns `nil` if there is none.
     ///
     /// - Parameter pathID: The identifier of the path to look up.
-    /// - Parameter body: The closure to receive the borrowed path
-    /// - Returns: Optional result
-    /// Time: average O(p) for p paths, plus whatever `body` takes.
+    /// - Parameter body: The closure to receive the borrowed path.
+    /// - Returns: What `body` returns, or `nil` if there is no such path.
     @inline(always)
     public mutating func withPath<R: ~Copyable, E: Error>(
         _ pathID: MultiplexingPathIdentifier,
         _ body: (inout Path) throws(E) -> R
     ) throws(E) -> R? {
-        guard let entry = find(pathID) else { return nil }
-        lastCachedPosition = entry
-        return try body(&entries[entry].path!)
+        guard let slot = slot(of: pathID) else { return nil }
+        return try paths.withElement(slot: slot, body)
     }
 
     /// Lends out every path in turn.
-    /// - Parameter body: The closure to receive each non-borrowed path
+    ///
+    /// - Parameter body: The closure to receive each path.
     public mutating func forEachPath(_ body: (inout Path) -> Void) {
-        for position in 0..<entries.count where entries[position].identifier != MultiplexingPathIdentifier.none {
-            body(&entries[position].path!)
+        for slot in 0..<generations.count where generations[slot] != 0 {
+            body(&paths[slot: slot])
         }
     }
 
-    /// Removes all path entries and clears all state
+    /// Destroys every path, without any cleanup of its own. A path that holds an event state to unregister
+    /// (`destroy(in:)`) has to be destroyed before this is called.
     public mutating func removeAll() {
-        entries = NetworkUniqueArray<MultiplexedPathEntry<Path>>()
-        lastCachedPosition = 0
-        liveCount = 0
+        paths = NetworkGappyArray<Path>()
+        generations.removeAll()
     }
 }

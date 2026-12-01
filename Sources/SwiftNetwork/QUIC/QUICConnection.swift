@@ -209,14 +209,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
     var multiplexedPaths = MultiplexedPathEntries<Path>()
 
-    public func insertPath(_ path: consuming Path, for pathID: MultiplexingPathIdentifier) throws(NetworkError) {
-        do throws(MultiplexedPathEntriesError) {
-            try multiplexedPaths.insert(path, for: pathID)
-        } catch {
-            throw error.networkError
-        }
-    }
-
     // Whether a path is being borrowed from the entries. See `withUnborrowedPaths`.
     var isPathBorrowed = false
 

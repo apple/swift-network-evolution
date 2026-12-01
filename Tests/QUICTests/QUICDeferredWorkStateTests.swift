@@ -278,16 +278,16 @@ final class QUICDeferredWorkStateTests: XCTestCase {
     func testSendFramesOnAPathIsHeldBackWhileBorrowedAndKeepsItsFlags() {
         withConnection { connection, _, _ in
             connection.fromExternal { eventContext in
-                var path = QUICPath(parent: connection, in: &eventContext)
+                let pathID = try! connection.insertPath(QUICPath(parent: connection, in: &eventContext))
                 let wasFlowBorrowed = connection.deferredWork.beginFlowBorrow(of: .streams)
                 let sent = connection.sendFrames(
-                    on: path.pathIdentifier,
+                    on: pathID,
                     ignoreCongestionWindow: true,
                     retransmission: false,
                     in: &eventContext
                 )
                 // A second send on the same path merges with the first
-                _ = connection.sendFrames(on: path.pathIdentifier, retransmission: true, in: &eventContext)
+                _ = connection.sendFrames(on: pathID, retransmission: true, in: &eventContext)
                 let work = connection.deferredWork.endFlowBorrow(of: .streams, wasFlowBorrowed: wasFlowBorrowed)
 
                 XCTAssertFalse(sent)
@@ -297,7 +297,7 @@ final class QUICDeferredWorkStateTests: XCTestCase {
                 XCTAssertEqual(pathSends?.first?.ignoreCongestionWindow, true)
                 XCTAssertEqual(pathSends?.first?.retransmission, true)
                 XCTAssertNil(connection.takePathSends())
-                path.destroy(in: &eventContext)
+                connection.destroyAllPaths(in: &eventContext)
             }
         }
     }
@@ -305,27 +305,30 @@ final class QUICDeferredWorkStateTests: XCTestCase {
     func testSendsOnDifferentPathsAreKeptSeparate() {
         withConnection { connection, _, _ in
             connection.fromExternal { eventContext in
-                var first = QUICPath(parent: connection, in: &eventContext)
-                var second = QUICPath(parent: connection, in: &eventContext)
+                // Both paths exist before either is inserted: a path gets its identifier when it is inserted
+                let first = QUICPath(parent: connection, in: &eventContext)
+                let second = QUICPath(parent: connection, in: &eventContext)
+                let firstID = try! connection.insertPath(first)
+                let secondID = try! connection.insertPath(second)
+                XCTAssertNotEqual(firstID, secondID)
                 connection.deferredWork.beginFlowBorrow(of: .streams)
-                _ = connection.sendFrames(on: first.pathIdentifier, ignoreCongestionWindow: true, in: &eventContext)
-                _ = connection.sendFrames(on: second.pathIdentifier, retransmission: true, in: &eventContext)
+                _ = connection.sendFrames(on: firstID, ignoreCongestionWindow: true, in: &eventContext)
+                _ = connection.sendFrames(on: secondID, retransmission: true, in: &eventContext)
                 _ = connection.deferredWork.endFlowBorrow(of: .streams, wasFlowBorrowed: false)
 
                 let pathSends = connection.takePathSends() ?? []
                 XCTAssertEqual(pathSends.count, 2)
                 for pathSend in pathSends {
-                    if pathSend.path == first.pathIdentifier {
+                    if pathSend.path == firstID {
                         XCTAssertTrue(pathSend.ignoreCongestionWindow)
                         XCTAssertFalse(pathSend.retransmission)
                     } else {
-                        XCTAssertTrue(pathSend.path == second.pathIdentifier)
+                        XCTAssertTrue(pathSend.path == secondID)
                         XCTAssertFalse(pathSend.ignoreCongestionWindow)
                         XCTAssertTrue(pathSend.retransmission)
                     }
                 }
-                first.destroy(in: &eventContext)
-                second.destroy(in: &eventContext)
+                connection.destroyAllPaths(in: &eventContext)
             }
         }
     }
@@ -375,10 +378,10 @@ final class QUICDeferredWorkStateTests: XCTestCase {
     func testDeferredCloseDoesNotLeaveSendsWaiting() {
         withConnection { connection, _, _ in
             connection.fromExternal { eventContext in
-                var path = QUICPath(parent: connection, in: &eventContext)
+                let pathID = try! connection.insertPath(QUICPath(parent: connection, in: &eventContext))
                 let wasFlowBorrowed = connection.deferredWork.beginFlowBorrow(of: .streams)
                 _ = connection.sendFrames(ignoreCongestionWindow: true, in: &eventContext)
-                _ = connection.sendFrames(on: path.pathIdentifier, in: &eventContext)
+                _ = connection.sendFrames(on: pathID, in: &eventContext)
                 connection.close(sendCloseFrame: false, in: &eventContext)
                 guard let work = connection.deferredWork.endFlowBorrow(of: .streams, wasFlowBorrowed: wasFlowBorrowed)
                 else {
@@ -392,7 +395,7 @@ final class QUICDeferredWorkStateTests: XCTestCase {
                 XCTAssertFalse(connection.deferredWork.hasDeferredSends)
                 XCTAssertNil(connection.deferredWork.takePlainSend())
                 XCTAssertNil(connection.takePathSends())
-                path.destroy(in: &eventContext)
+                connection.destroyAllPaths(in: &eventContext)
             }
         }
     }

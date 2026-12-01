@@ -130,7 +130,10 @@ public struct TestDatagramPath: ~Copyable, MultiplexingDatapathPath, AutomaticLo
         _read { yield base.eventManager }
         _modify { yield &base.eventManager }
     }
-    public var pathIdentifier: MultiplexingPathIdentifier { base.pathIdentifier }
+    public var pathIdentifier: MultiplexingPathIdentifier {
+        get { base.pathIdentifier }
+        set { base.pathIdentifier = newValue }
+    }
     public var lowerSendQueue: FrameArray {
         _read { yield base.lowerSendQueue }
         _modify { yield &base.lowerSendQueue }
@@ -243,14 +246,6 @@ public final class TestMultiplexingProtocol: ManyToManyApplicationDatagramProtoc
         isPathBorrowed = true
         defer { isPathBorrowed = false }
         return try body(&multiplexedPaths)
-    }
-
-    public func insertPath(_ path: consuming Path, for pathID: MultiplexingPathIdentifier) throws(NetworkError) {
-        do throws(MultiplexedPathEntriesError) {
-            try multiplexedPaths.insert(path, for: pathID)
-        } catch {
-            throw error.networkError
-        }
     }
 
     public func serviceDatagramsToSend(

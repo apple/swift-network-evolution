@@ -27,17 +27,6 @@ internal import os
 
 // MARK: - Many-to-Many Protocol Adoption
 
-@available(Network 0.1.0, *)
-extension MultiplexedPathEntriesError {
-    /// The error a protocol reports when a path cannot be added.
-    public var networkError: NetworkError {
-        switch self {
-        case .invalidIdentifier: return .posix(EINVAL)
-        case .duplicateIdentifier: return .posix(EEXIST)
-        }
-    }
-}
-
 /// A protocol that handles multiple flows over multiple paths.
 ///
 /// Many-to-many protocols have associated types for flows that connect to upper protocols
@@ -72,11 +61,6 @@ public protocol ManyToManyProtocolHandler: ListenerHandler, LoggableProtocol whe
     func withUnborrowedPaths<R: ~Copyable, E: Error>(
         _ body: (inout MultiplexedPathEntries<Path>) throws(E) -> R
     ) throws(E) -> R?
-
-    /// Adds a path to the entries. Conformers implement this by inserting into their stored entries.
-    ///
-    /// - Throws: `NetworkError` if the path cannot be added, because its identifier is not valid or is already in use.
-    func insertPath(_ path: consuming Path, for pathID: MultiplexingPathIdentifier) throws(NetworkError)
 
     // MARK: Connection-wide calls to implement
     func setup(
@@ -365,10 +349,6 @@ extension MultiplexingPathIdentifier {
     @usableFromInline static var none: Self {
         0
     }
-
-    init() {
-        self = Int.random(in: 1...Int.max)
-    }
 }
 
 @_spi(ProtocolProvider)
@@ -407,7 +387,8 @@ public protocol MultiplexingPath: ~Copyable, UpperProtocolHandler {
     associatedtype ParentProtocol: ManyToManyProtocolHandler
     var lower: LowerProtocol { get set }
     var parentProtocol: ParentProtocol { get }
-    var pathIdentifier: MultiplexingPathIdentifier { get }
+    /// The identifier the path is found by. It has none until the path is inserted, which gives it one.
+    var pathIdentifier: MultiplexingPathIdentifier { get set }
     init(parent: ParentProtocol, in eventContext: inout NetworkContext.EventContext)
     var pathIsPrimary: Bool { get set }
     var pathIsInjected: Bool { get set }
@@ -585,20 +566,13 @@ extension ManyToManyProtocolHandler {
         let isFirstPath = !hasPaths
         if isFirstPath { newPath.pathIsPrimary = true }
         if path?.hasMigrationInfo == true { newPath.pathHasMigrationInfo = true }
-        let newPathID = newPath.pathIdentifier
         let newPathProperties = newPath.pathProperties
-        let upperLinkage = completingUpperLinkage(newPath.asUpperLinkage())
-        // `insertPath` consumes the path and cannot hand it back, and the path has already registered its event
-        // manager and attached the lower protocol. Check the identifier first so that it can be destroyed here.
-        if newPathID == MultiplexingPathIdentifier.none {
-            newPath.destroy(in: &eventContext)
-            throw MultiplexedPathEntriesError.invalidIdentifier.networkError
+        // The path gets its identifier when it is inserted, so its linkage, which names it, is made after.
+        let newPathID = try insertPath(newPath)
+        guard let newUpperLinkage = withPath(newPathID, { (path: inout Path) in path.asUpperLinkage() }) else {
+            throw NetworkError.posix(ENOENT)
         }
-        if hasPath(newPathID) {
-            newPath.destroy(in: &eventContext)
-            throw MultiplexedPathEntriesError.duplicateIdentifier.networkError
-        }
-        try insertPath(newPath, for: newPathID)
+        let upperLinkage = completingUpperLinkage(newUpperLinkage)
         do throws(NetworkError) {
             try setup(path: newPathID, remote: remote, local: local, parameters: parameters, path: path)
         } catch {
@@ -756,6 +730,22 @@ extension ManyToManyProtocolHandler {
             return nil
         }
         return removed
+    }
+
+    /// Adds a path, which gets its identifier from this.
+    ///
+    /// - Parameter path: The path to add.
+    /// - Returns: The identifier the path is found by from now on.
+    /// - Throws: `NetworkError` if a path is being borrowed, since the entries cannot be reached.
+    public func insertPath(_ path: consuming Path) throws(NetworkError) -> MultiplexingPathIdentifier {
+        var pending: Path? = path
+        let identifier = withUnborrowedPaths { (entries: inout MultiplexedPathEntries<Path>) in
+            entries.insert(pending.take()!) { (path: inout Path, identifier: MultiplexingPathIdentifier) in
+                path.pathIdentifier = identifier
+            }
+        }
+        guard let identifier else { throw NetworkError.posix(EBUSY) }
+        return identifier
     }
 
     public var somePathIdentifier: MultiplexingPathIdentifier? {
@@ -3039,7 +3029,7 @@ public struct MultiplexingDatagramPath<
     public var lower = LowerProtocol()
     public var eventManager = ProtocolEventManager()
 
-    public let pathIdentifier = MultiplexingPathIdentifier()
+    public var pathIdentifier = MultiplexingPathIdentifier.none
 
     public var lowerSendQueue = FrameArray(capacity: 10)
     public var lowerReceiveQueue = FrameArray()

@@ -320,6 +320,7 @@ public struct QUICPath: ~Copyable, MultiplexingDatapathPath, AutomaticLowerDatag
     }
     public var pathIdentifier: MultiplexingPathIdentifier {
         @inline(always) get { base.pathIdentifier }
+        @inline(always) set { base.pathIdentifier = newValue }
     }
     public var lowerSendQueue: FrameArray {
         @inline(always) _read { yield base.lowerSendQueue }

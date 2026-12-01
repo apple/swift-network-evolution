@@ -146,8 +146,7 @@ final class SwiftNetworkQUICECNTests: NetTestCase {
                         return
                     }
                     let newPath = QUICPath.makeFromExternalTest(parent: connection)
-                    let newPathID = newPath.pathIdentifier
-                    try! connection.insertPath(newPath, for: newPathID)
+                    let newPathID = try! connection.insertPath(newPath)
                     connection.fromExternal { eventContext in
                         connection.handlePathChanged(
                             path: newPathID,
