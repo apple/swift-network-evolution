@@ -42,7 +42,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
     public var upper = UpperProtocol()
     var log = NetworkLoggerState()
 
-    private var socket: SystemSocket? = nil
+    private(set) var socket: SystemSocket? = nil
     private var dispatchReadSource: (any DispatchSourceRead)? = nil
     private var dispatchWriteSource: (any DispatchSourceWrite)? = nil
     private var waitingForWritable = false
@@ -913,7 +913,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
     public var upper = UpperProtocol()
     var log = NetworkLoggerState()
 
-    private var socket: SystemSocket? = nil
+    private(set) var socket: SystemSocket? = nil
     private var dispatchReadSource: (any DispatchSourceRead)? = nil
     private var dispatchWriteSource: (any DispatchSourceWrite)? = nil
     #if NETWORK_PRIVATE && !NETWORK_DRIVERKIT
@@ -938,7 +938,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
     private var sourceInterfaceIndex = 0
     private var isUnixDomain = false
     // A multipath socket runs MPTCP. The kernel has no TCP_CONNECTION_INFO for one.
-    private var isMultipath = false
+    private(set) var isMultipath = false
     // These come from the TCP options. The connect uses them, and so do the options that only take
     // effect once the connection is up.
     private var tcpOptions: TCPProtocol.Options? = nil
