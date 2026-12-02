@@ -66,16 +66,6 @@ internal import DequeModule
 #endif
 #endif
 
-#if canImport(Darwin)
-// `timingsafe.h` is not part of the Darwin module. Calls nest: while an outer scope has the timing-safe
-// features enabled, an inner enable has nothing left to switch on and its restore leaves them on.
-@_silgen_name("timingsafe_enable_if_supported")
-private func timingsafe_enable_if_supported() -> UInt64
-
-@_silgen_name("timingsafe_restore_if_supported")
-private func timingsafe_restore_if_supported(_ token: UInt64)
-#endif
-
 // Availability due to Swift's `InlineArray` (`[12 of UInt8]`)
 @available(anyAppleOS 26, *)
 typealias ProtectorNonce = [12 of UInt8]
