@@ -263,6 +263,8 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
         expectFailure: Bool = false,
         resendRejectedEarlyDataAutomatically: Bool = false,
         expectRoomReopenedAfterRejection: Bool = false,
+        openSecondStreamDuringEarlyData: Bool = false,
+        cancelFirstStreamBeforeHandshake: Bool = false,
         beforeFirstFlight: ((_ client: QUICConnection, _ server: QUICConnection) -> Void)? = nil
     ) -> [UInt8]? {
         let clientParameters = Parameters()
@@ -275,6 +277,10 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
         var serverUpperHarness: NewStreamFlowHarness<TestStreamLinkageFamily>?
         var clientQUICInstance: InstanceIdentifier?
         var serverQUICInstance: InstanceIdentifier?
+        var secondUpperHarness: StreamUpperHarness<TestStreamLinkageFamily>?
+        var secondStreamConnectedBeforeHandshake: Bool?
+        var packetsTransferred = false
+        var clientHarnessTornDown = false
 
         let storage = TestNetworkProtocolStorage(context: context)
 
@@ -288,10 +294,16 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
         func stopAndTearDown() {
             let stopExpectation = XCTestExpectation()
             context.async {
-                clientUpperHarness?.stop()
+                secondUpperHarness?.stop()
+                if !clientHarnessTornDown {
+                    clientUpperHarness?.stop()
+                }
                 serverUpperHarness?.stop()
 
-                clientUpperHarness?.teardown()
+                secondUpperHarness?.teardown()
+                if !clientHarnessTornDown {
+                    clientUpperHarness?.teardown()
+                }
                 serverUpperHarness?.teardown()
                 storage.releaseHeldInstances()
                 stopExpectation.fulfill()
@@ -459,7 +471,8 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
 
             serverUpperHarness.start { connected in
                 serverConnected = true
-                if !expectFailure {
+                // The cancelled stream takes the client connection with it
+                if !expectFailure, !cancelFirstStreamBeforeHandshake {
                     XCTAssertTrue(connected, "QUIC server failed to become connected")
                 }
                 expectation.fulfill()
@@ -467,7 +480,9 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
 
             clientUpperHarness.start { connected in
                 clientConnected = true
-                XCTAssertTrue(connected, "QUIC client failed to become connected")
+                if !cancelFirstStreamBeforeHandshake {
+                    XCTAssertTrue(connected, "QUIC client failed to become connected")
+                }
             }
 
             if let dataToSend {
@@ -494,6 +509,39 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
                 }
             }
 
+            if cancelFirstStreamBeforeHandshake {
+                clientUpperHarness.stop()
+                clientUpperHarness.teardown()
+                clientHarnessTornDown = true
+            }
+
+            if openSecondStreamDuringEarlyData {
+                let (secondHarness, secondLinkage) = storage.createStreamUpperHarness(
+                    identifier: "Second",
+                    local: clientEndpoint,
+                    remote: serverEndpoint,
+                    parameters: clientParameters,
+                    path: clientPath,
+                    context: context
+                )
+                secondUpperHarness = secondHarness
+                do {
+                    try clientQUICStreamListener.invokeAttachUpperProtocolToNewFlow(
+                        secondLinkage,
+                        remote: serverEndpoint,
+                        local: clientEndpoint,
+                        parameters: clientParameters,
+                        path: clientPath
+                    )
+                } catch {
+                    XCTFail("Failed to attach the second stream to QUIC: \(error)")
+                    return
+                }
+                secondHarness.start { connected in
+                    secondStreamConnectedBeforeHandshake = connected && !packetsTransferred
+                }
+            }
+
             if let beforeFirstFlight {
                 guard let clientConnection = storage.quicInstance(for: clientQUICStreamListener.base),
                     let serverConnection = storage.quicInstance(for: serverQUICStreamListener.base)
@@ -504,6 +552,7 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
                 beforeFirstFlight(clientConnection, serverConnection)
             }
 
+            packetsTransferred = true
             while !serverConnected {
                 if pairedPaths.transferPackets() == 0 {
                     break
@@ -516,13 +565,25 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
         } else {
 
             wait(for: [expectation], timeout: 10.0)
-            XCTAssertTrue(clientConnected, "QUIC stack client wasn't connected")
-            XCTAssertTrue(serverConnected, "QUIC stack server wasn't connected")
+            if !cancelFirstStreamBeforeHandshake {
+                XCTAssertTrue(clientConnected, "QUIC stack client wasn't connected")
+            }
+            if !cancelFirstStreamBeforeHandshake {
+                XCTAssertTrue(serverConnected, "QUIC stack server wasn't connected")
 
-            XCTAssertNotNil(clientQUICInstance)
-            XCTAssertNotNil(serverQUICInstance)
+                XCTAssertNotNil(clientQUICInstance)
+                XCTAssertNotNil(serverQUICInstance)
+            }
 
-            if let dataToSend {
+            if openSecondStreamDuringEarlyData {
+                XCTAssertEqual(
+                    secondStreamConnectedBeforeHandshake,
+                    true,
+                    "A stream opened during early data did not connect before the handshake"
+                )
+            }
+
+            if let dataToSend, !cancelFirstStreamBeforeHandshake {
                 if !acceptEarlyData, !resendRejectedEarlyDataAutomatically {
                     wait(for: [rejectedExpectation], timeout: 5.0)
                     XCTAssertTrue(earlyDataRejected, "Early data not rejected")
@@ -621,6 +682,51 @@ final class SwiftNetworkQUICEarlyDataTests: NetTestCase {
             serverEndpoint: ipv4Server,
             dataToSend: Array("Hello World!".utf8),
             resumedTransportParameters: transportParameters
+        )
+    }
+
+    /// The H3 control stream relies on this to send SETTINGS with the first request.
+    func testStreamOpenedDuringEarlyDataConnectsBeforeTheHandshake() {
+        let ipv4Client = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 1234)
+        let ipv4Server = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 8080)
+        let transportParameters = quicStackHandshake(
+            clientEndpoint: ipv4Client,
+            serverEndpoint: ipv4Server,
+            dataToSend: Array("Hello World!".utf8)
+        )
+        guard let transportParameters else {
+            XCTFail("QUIC client failed to get transport parameters from server for resumption")
+            return
+        }
+
+        quicStackHandshake(
+            clientEndpoint: ipv4Client,
+            serverEndpoint: ipv4Server,
+            dataToSend: Array("Hello World!".utf8),
+            resumedTransportParameters: transportParameters,
+            openSecondStreamDuringEarlyData: true
+        )
+    }
+
+    func testStreamCancelledBeforeHandshakeDetachesCleanly() {
+        let ipv4Client = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 1234)
+        let ipv4Server = Endpoint(address: IPv4Address(SwiftNetworkQUICEarlyDataTests.localIPv4Address)!, port: 8080)
+        let transportParameters = quicStackHandshake(
+            clientEndpoint: ipv4Client,
+            serverEndpoint: ipv4Server,
+            dataToSend: Array("Hello World!".utf8)
+        )
+        guard let transportParameters else {
+            XCTFail("QUIC client failed to get transport parameters from server for resumption")
+            return
+        }
+
+        quicStackHandshake(
+            clientEndpoint: ipv4Client,
+            serverEndpoint: ipv4Server,
+            dataToSend: Array("Hello World!".utf8),
+            resumedTransportParameters: transportParameters,
+            cancelFirstStreamBeforeHandshake: true
         )
     }
 

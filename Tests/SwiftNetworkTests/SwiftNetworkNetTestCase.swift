@@ -67,8 +67,8 @@ class NetTestCase: XCTestCase {
     }
 
     #if !NETWORK_NO_SWIFT_QUIC
-    // Waits for `connections` to finish closing: each one has reached a terminal state and has no
-    // timer left armed.
+    // Waits for `connections` to finish closing: each one has reached a terminal state, or is still
+    // idle because it was closed before it saw a first packet, and has no timer left armed.
     func waitForQUICConnectionsToFinish(
         _ connections: [QUICConnection],
         on context: NetworkContext,
@@ -80,7 +80,7 @@ class NetTestCase: XCTestCase {
         let deadline = clock.now + timeout
         while true {
             let finished = Self.run(on: context, timeout: timeout, file: file, line: line) {
-                connections.allSatisfy { $0.state.isTerminal && $0.timer.nextDeadline == .zero }
+                connections.allSatisfy { ($0.state.isTerminal || $0.state == .idle) && $0.timer.nextDeadline == .zero }
             }
             guard let finished else {
                 return
