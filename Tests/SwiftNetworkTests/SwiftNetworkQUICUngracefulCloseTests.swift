@@ -184,15 +184,17 @@ final class SwiftNetworkQUICUngracefulCloseTests: NetTestCase {
                 )
 
                 harness.onContext {
-                    guard let path = client.currentPath else {
+                    guard let pathID = client.currentPathID,
+                        let pathProperties = client.withPath(pathID, { (path: inout QUICPath) in path.pathProperties })
+                    else {
                         XCTFail("No client path")
                         return
                     }
                     client.fromExternal { eventContext in
                         client.handlePathChanged(
-                            path: path.pathIdentifier,
+                            path: pathID,
                             event: .unavailable,
-                            pathProperties: path.pathProperties,
+                            pathProperties: pathProperties,
                             in: &eventContext
                         )
                     }

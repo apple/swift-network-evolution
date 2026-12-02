@@ -638,7 +638,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
                     }
                 }
             }
-            let scratchSpan = Span<UInt8>(_bytes: scratch.span.bytes)
+            let scratchSpan = Span<UInt8>(viewing: scratch.span.bytes)
             guard let utf8Span = try? UTF8Span(validating: scratchSpan) else {
                 try invalidate(.parsingFailed)
             }
@@ -654,7 +654,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             return
         }
 
-        let span = Span<UInt8>(_bytes: currentSpan.extracting(cursor..<(cursor &+ byteCount)))
+        let span = Span<UInt8>(viewing: currentSpan.extracting(cursor..<(cursor &+ byteCount)))
         guard let utf8Span = try? UTF8Span(validating: span) else {
             try invalidate(.parsingFailed)
         }
