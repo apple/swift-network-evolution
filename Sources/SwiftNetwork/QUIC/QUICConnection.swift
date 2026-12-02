@@ -2016,7 +2016,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     func isAtAntiAmplificationLimit(initialPacketsOnly: @autoclosure () -> Bool) -> Bool {
         guard let budget = antiAmplificationBudget else { return false }
         if initialPacketsOnly() {
-            let pathMSS = currentPath?.mss ?? 0
+            let pathMSS = currentPathState.mss
             return budget < (pathMSS > 0 ? pathMSS : initialMSS)
         }
         return budget == 0

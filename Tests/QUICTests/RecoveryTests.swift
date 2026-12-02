@@ -1809,7 +1809,7 @@ final class RecoveryTests: XCTestCase {
             packet.isInFlightEligible = true
             packet.isAckEliciting = true
             packet.totalLength = 20 + 96
-            packet.sentPath = connection.currentPath?.pathIdentifier ?? .none
+            packet.sentPath = connection.currentPathID ?? .none
             sentPacket(packet, connection: connection)
         }
         XCTAssertEqual(connection.recovery.totalAckElicitingPacketsInFlight, 1)
@@ -1832,7 +1832,7 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(connection.timer.nextDeadline, .zero)
 
         connection.context.onQueue {
-            guard let pathIdentifier = self.connection.currentPath?.pathIdentifier else {
+            guard let pathIdentifier = self.connection.currentPathID else {
                 XCTFail("The server has no path to receive on")
                 return
             }
@@ -1865,7 +1865,7 @@ final class RecoveryTests: XCTestCase {
         makeServerWithInitialPacketInFlight(receivedBytes: 100)
 
         let budget = connection.antiAmplificationBudget ?? 0
-        let mss = connection.currentPath?.mss ?? 0
+        let mss = connection.currentPathState.mss
         XCTAssertGreaterThan(budget, 0)
         XCTAssertLessThan(budget, mss)
         XCTAssertTrue(connection.isAtAntiAmplificationLimit(initialPacketsOnly: true))
@@ -1878,7 +1878,7 @@ final class RecoveryTests: XCTestCase {
         makeServerWithInitialPacketInFlight(receivedBytes: 100, space: .handshake)
 
         let budget = connection.antiAmplificationBudget ?? 0
-        let mss = connection.currentPath?.mss ?? 0
+        let mss = connection.currentPathState.mss
         XCTAssertGreaterThan(budget, 0)
         XCTAssertLessThan(budget, mss)
         XCTAssertFalse(connection.isAtAntiAmplificationLimit(initialPacketsOnly: false))
@@ -1902,12 +1902,12 @@ final class RecoveryTests: XCTestCase {
             packet.isInFlightEligible = true
             packet.isAckEliciting = true
             packet.totalLength = 20 + 96
-            packet.sentPath = connection.currentPath?.pathIdentifier ?? .none
+            packet.sentPath = connection.currentPathID ?? .none
             sentPacket(packet, connection: connection)
         }
 
         let budget = connection.antiAmplificationBudget ?? 0
-        let mss = connection.currentPath?.mss ?? 0
+        let mss = connection.currentPathState.mss
         XCTAssertGreaterThan(budget, 0)
         XCTAssertLessThan(budget, mss)
         XCTAssertFalse(connection.recovery.hasOnlyInitialAckElicitingPacketsInFlight)
@@ -1921,7 +1921,7 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(connection.timer.nextDeadline, .zero)
 
         connection.context.onQueue {
-            guard let pathIdentifier = self.connection.currentPath?.pathIdentifier else {
+            guard let pathIdentifier = self.connection.currentPathID else {
                 XCTFail("The server has no path to receive on")
                 return
             }
@@ -1962,7 +1962,7 @@ final class RecoveryTests: XCTestCase {
         }
 
         connection.context.onQueue {
-            guard let pathIdentifier = connection.currentPath?.pathIdentifier else {
+            guard let pathIdentifier = connection.currentPathID else {
                 XCTFail("The server has no path to receive on")
                 return
             }
