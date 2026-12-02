@@ -436,6 +436,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     private(set) var pmtudInterval: NetworkDuration? = nil
 
     private(set) var earlyDataAccepted = false
+    private var earlyDataVerdictApplied = false
     private var drainingScheduled = false
 
     fileprivate var flowsHaveEverMarkedIdle = false
@@ -510,6 +511,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     var hasAdvertisedMaxData = false
     private(set) var waitingForOutstandingKeepAliveAcks = false
     private(set) var tlsOptions: SwiftTLSProtocol.Options?
+    #if !NETWORK_STANDALONE
+    private var sessionStateUpdateHandler: (([UInt8], [UInt8]) -> Bool)?
+    #endif
     private(set) var testSendingShortPackets = false
     private(set) var migrationSupported = false
     #if !NETWORK_EMBEDDED
@@ -797,6 +801,17 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             setupLocalTransportParameters(quicOptions: quicOptions)
 
             tlsOptions = quicOptions.tlsOptions
+            #if !NETWORK_STANDALONE
+            if let tlsState = quicConnectionOptions.tlsState {
+                tlsOptions?.sessionState = tlsState
+            }
+            if let quicState = quicConnectionOptions.quicState {
+                tlsOptions?.resumedQUICTransportParameters = quicState
+            }
+            sessionStateUpdateHandler = { quicState, tlsState in
+                quicConnectionOptions.executeSessionStateUpdateBlock(quicState: quicState, tlsState: tlsState)
+            }
+            #endif
         }
         #if QlogOutput
         // There are 2 ways to setup a Qlog directory, one through the configuration and one through Preferences
@@ -1126,6 +1141,24 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             return
         }
     }
+
+    #if !NETWORK_STANDALONE
+    /// Pairs each ticket with the transport parameters it may resume with.
+    func reportSessionTickets(_ tickets: [[UInt8]]) {
+        guard let handler = sessionStateUpdateHandler,
+            let remoteTransportParameters,
+            !remoteTransportParametersForEarlyData,
+            let quicState = try? remoteTransportParameters.serialize(forEarlyData: true)
+        else {
+            return
+        }
+        for ticket in tickets {
+            if !handler(quicState, ticket) {
+                return
+            }
+        }
+    }
+    #endif
 
     // Set the remote transport parameter values, received as part of the TLS handshake
     // Validation and application to the connection occurs later, when
@@ -1724,6 +1757,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         // No packets need to be sent when the idle timeout fires.
         close(sendCloseFrame: false, in: &eventContext)
+    }
+
+    func canConnectDuringEarlyData(flow flowID: MultiplexedFlowIdentifier) -> Bool {
+        guard !isServer, earlyDataSignalled, !hasSecondaryFlow(flowID) else { return false }
+        return withFlow(flowID) { (stream: inout Flow) in stream.streamID != nil } ?? false
     }
 
     public func connect(flow flowID: MultiplexedFlowIdentifier, in eventContext: inout NetworkContext.EventContext) {
@@ -4347,7 +4385,19 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         on path: inout QUICPath,
         in eventContext: inout NetworkContext.EventContext
     ) {
-        path.serviceLowerSendQueue(in: &eventContext)
+        var noSpareBatch = FrameArray()
+        sendOutboundFrames(on: &path, adoptingStorageOf: &noSpareBatch, in: &eventContext)
+    }
+
+    // `spareBatch` should be empty; one that holds frames is not adopted. Its storage is spent once its frames
+    // have all become packets, and becomes the send queue's storage in place of storage allocated for the next
+    // batch.
+    private func sendOutboundFrames(
+        on path: inout QUICPath,
+        adoptingStorageOf spareBatch: inout FrameArray,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        path.serviceLowerSendQueue(adoptingStorageOf: &spareBatch, in: &eventContext)
     }
 
     // Shared by sendApplicationFrames and sendFramesInternal to build the datagram batch.
@@ -4559,7 +4609,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             pathStatistics: &path.pathStatistics,
             connectionStatistics: &stats
         )
-        sendOutboundFrames(on: &path, in: &eventContext)
+        sendOutboundFrames(on: &path, adoptingStorageOf: &datagramBatch, in: &eventContext)
         return true
     }
 
@@ -4798,7 +4848,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             pathStatistics: &path.pathStatistics,
             connectionStatistics: &stats
         )
-        sendOutboundFrames(on: &path, in: &eventContext)
+        sendOutboundFrames(on: &path, adoptingStorageOf: &datagramBatch, in: &eventContext)
         return true
     }
 
@@ -5701,6 +5751,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     }
 
     func updateEarlyDataAccepted(_ accepted: Bool, in eventContext: inout NetworkContext.EventContext) {
+        // TLS repeats the verdict; discarding the keys again would lose the 1-RTT ACK state
+        guard !earlyDataVerdictApplied else { return }
+        earlyDataVerdictApplied = true
         discardKeys(keyState: .earlyData, ack: &ack, protector: &protector)
         if accepted {
             earlyDataAccepted = true

@@ -242,7 +242,7 @@ extension QUICConnection {
         guard streamAcceptsCall(flow: flowID, from: instance, "connect", in: &eventContext) else { return }
         #endif
         guard let streamIdentifier = instanceIdentifier(ofFlow: flowID) else { return }
-        if isConnected(in: &eventContext) {
+        if isConnected(in: &eventContext) || canConnectDuringEarlyData(flow: flowID) {
             if streamIdentifier.canCallConnect(requested: true, in: &eventContext) {
                 connect(flow: flowID, in: &eventContext)
             }
@@ -307,9 +307,10 @@ extension QUICConnection {
             }
             wasClosed = stream.closed
             // The stop handlers have nothing to do for a closed stream: its send side is finished and
-            // has nothing queued, and a receive side that is still open was stopped already.
+            // has nothing queued, and a receive side that is still open was stopped already. A stream
+            // cancelled before the handshake keeps its early data and FIN queued.
             assert(
-                !wasClosed
+                !wasClosed || !isConnected(in: &ctx)
                     || (stream.send.state != .ready && stream.send.state != .send && !stream.pendingStart
                         && !stream.hasMoreSendDataToService && (stream.readClosed || stream.receive.state != .receive))
             )

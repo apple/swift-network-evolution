@@ -614,6 +614,39 @@ final class QUICConnectionTests: XCTestCase {
             XCTAssertTrue(parser.framesReceived.isEmpty, "No frames must be parsed from a Stateless Reset")
         }
     }
+
+    func testRepeatedEarlyDataAcceptanceKeepsReceivedPacketRecords() {
+        connection.context.onQueue {
+            self.connection.fromExternal { eventContext in
+                self.connection.updateEarlyDataAccepted(true, in: &eventContext)
+            }
+            XCTAssertTrue(self.connection.earlyDataAccepted)
+
+            let now = self.connection.now
+            self.connection.withAckState {
+                $0.append(packetNumberSpace: .applicationData, packetNumber: 2, now: now)
+            }
+
+            self.connection.fromExternal { eventContext in
+                self.connection.updateEarlyDataAccepted(true, in: &eventContext)
+            }
+
+            let blocks = self.connection.withAckState {
+                $0.blocksForPacketNumberSpace(packetNumberSpace: .applicationData)
+            }
+            XCTAssertEqual(blocks, 1, "A repeated early data report erased the received packet record")
+        }
+    }
+
+    func testEarlyDataVerdictIsNotOverturned() {
+        connection.context.onQueue {
+            self.connection.fromExternal { eventContext in
+                self.connection.updateEarlyDataAccepted(false, in: &eventContext)
+                self.connection.updateEarlyDataAccepted(true, in: &eventContext)
+            }
+            XCTAssertFalse(self.connection.earlyDataAccepted)
+        }
+    }
 }
 
 @available(Network 0.1.0, *)
