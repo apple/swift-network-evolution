@@ -140,17 +140,15 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         #endif
 
         #if !NETWORK_STANDALONE
-        var quicState: DispatchData? = nil
-        var tlsState: DispatchData? = nil
+        var quicState: [UInt8]? = nil
+        var tlsState: [UInt8]? = nil
         #endif
 
         public var sourceConnectionID: [UInt8]? = nil
         public var destinationConnectionID: [UInt8]? = nil
         // NOTE: sessionUpdateBlock is not supported in Embedded
-        #if os(Linux) || os(Android)
-        var sessionStateUpdateBlock: (@Sendable @convention(block) ([UInt8]?, [UInt8]?) -> Void)?
-        #elseif !NETWORK_STANDALONE && canImport(Darwin)
-        var sessionStateUpdateBlock: (@Sendable @convention(block) (DispatchData?, DispatchData?) -> Void)? = nil
+        #if os(Linux) || os(Android) || (!NETWORK_STANDALONE && canImport(Darwin))
+        var sessionStateUpdateBlock: (@Sendable ([UInt8]?, [UInt8]?) -> Void)? = nil
         #endif
         #if !NETWORK_STANDALONE && !NETWORK_EMBEDDED
         var sessionStateUpdateQueue: DispatchQueue? = nil
@@ -631,25 +629,17 @@ public struct QUICConnectionProtocol: NetworkProtocol {
 
         #if !NETWORK_STANDALONE
         mutating func setSessionState(
-            quicState: DispatchData,
-            tlsState: DispatchData
+            quicState: [UInt8],
+            tlsState: [UInt8]
         ) {
             self.tlsState = tlsState
             self.quicState = quicState
         }
         #endif
 
-        #if os(Linux) || os(Android)
+        #if os(Linux) || os(Android) || (!NETWORK_STANDALONE && canImport(Darwin))
         mutating func setSessionStateUpdateBlock(
-            _ sessionStateUpdateBlock: (@Sendable @convention(block) ([UInt8]?, [UInt8]?) -> Void)?,
-            queue: DispatchQueue
-        ) {
-            self.sessionStateUpdateBlock = sessionStateUpdateBlock
-            self.sessionStateUpdateQueue = queue
-        }
-        #elseif !NETWORK_STANDALONE && canImport(Darwin)
-        mutating func setSessionStateUpdateBlock(
-            _ sessionStateUpdateBlock: (@Sendable @convention(block) (DispatchData?, DispatchData?) -> Void)?,
+            _ sessionStateUpdateBlock: (@Sendable ([UInt8]?, [UInt8]?) -> Void)?,
             queue: DispatchQueue
         ) {
             self.sessionStateUpdateBlock = sessionStateUpdateBlock
@@ -658,20 +648,14 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         #endif
 
         #if !NETWORK_STANDALONE
-        func executeSessionStateUpdateBlock(quicState: DispatchData, tlsState: DispatchData) -> Bool {
+        func executeSessionStateUpdateBlock(quicState: [UInt8], tlsState: [UInt8]) -> Bool {
             guard let sessionUpdateBlock = self.sessionStateUpdateBlock,
                 let sessionQueue = self.sessionStateUpdateQueue
             else {
                 return false
             }
             // NOTE: sessionUpdateBlock is not supported in Embedded
-            #if os(Linux) || os(Android)
-            let tlsBytes = Array(tlsState[tlsState.startIndex..<tlsState.endIndex])
-            let quicStateBytes = Array(quicState[quicState.startIndex..<quicState.endIndex])
-            sessionQueue.async {
-                sessionUpdateBlock(quicStateBytes, tlsBytes)
-            }
-            #elseif !NETWORK_EMBEDDED && canImport(Darwin)
+            #if os(Linux) || os(Android) || (!NETWORK_EMBEDDED && canImport(Darwin))
             sessionQueue.async {
                 sessionUpdateBlock(quicState, tlsState)
             }
