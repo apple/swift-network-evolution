@@ -3021,6 +3021,10 @@ struct PendingItems: ~Copyable {
         !isServer || hasAckElicitingPendingItems
     }
 
+    var hasUnsentApplicationData: Bool {
+        PrioritizedSendableItems.stream.isPresent(in: self) || PrioritizedSendableItems.datagram.isPresent(in: self)
+    }
+
     var hasNonInFlightEligiblePendingItems: Bool {
         for item in PrioritizedSendableItems.allCases {
             if !item.isInFlightEligible && item.isPresent(in: self) { return true }
@@ -3559,7 +3563,7 @@ struct TransmittedItems: ~Copyable {
         connection: QUICConnection,
         packetNumber: PacketNumber,
         packetNumberSpace: PacketNumberSpace,
-        sentPath: QUICPath?,
+        sentPath: MultiplexingPathIdentifier,
         in eventContext: inout NetworkContext.EventContext
     ) {
         switch ackFrame {
@@ -3597,7 +3601,7 @@ struct TransmittedItems: ~Copyable {
             }
         }
 
-        if let pmtudProbeMSS, let sentPath {
+        if let pmtudProbeMSS, sentPath != .none {
             connection.acknowledgedPMTUDProbe(
                 on: sentPath,
                 packetNumber: packetNumber,

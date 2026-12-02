@@ -34,7 +34,7 @@ internal import os
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 public protocol ManyToManyProtocolHandler: ListenerHandler, LoggableProtocol where Flow: MultiplexedFlow {
-    associatedtype Path: MultiplexingPath
+    associatedtype Path: ~Copyable, MultiplexingPath
 
     var inboundFlowLinkage: UpperProtocol { get set }
 
@@ -48,7 +48,19 @@ public protocol ManyToManyProtocolHandler: ListenerHandler, LoggableProtocol whe
 
     /// Adds a flow to the table. Conformers implement this by inserting into their stored table.
     func insertFlow(_ flow: consuming Flow, for flowID: MultiplexedFlowIdentifier)
-    var multiplexingPaths: [MultiplexingPathIdentifier: Path] { get set }
+
+    /// Lends out the path entries, or returns `nil` if a path is being borrowed from them.
+    ///
+    /// Conformers implement this by passing their stored entries to `body`. A borrowed path holds the entries
+    /// exclusively, so reaching the entries from inside the borrow would conflict with it. Everything that
+    /// reaches the entries goes through here, so a conformer keeps a flag for the time `body` runs, and a
+    /// lookup that finds it set gets no entries, which callers treat as no path.
+    ///
+    /// The flag is the conformer's own, rather than a requirement of this protocol: a stored property that
+    /// is not visible outside the module has its accesses checked at compile time, not at run time.
+    func withUnborrowedPaths<R: ~Copyable, E: Error>(
+        _ body: (inout MultiplexedPathEntries<Path>) throws(E) -> R
+    ) throws(E) -> R?
 
     // MARK: Connection-wide calls to implement
     func setup(
@@ -220,6 +232,21 @@ public protocol ManyToManyApplicationDatagramProtocol: ManyToManyDatapathProtoco
 public protocol ManyToManyOutboundDatagramProtocol: ManyToManyDatapathProtocol
 where Path.LowerProtocol: OutboundDatagramLinkage {
     func serviceReceivedDatagrams(path: MultiplexingPathIdentifier, in eventContext: inout NetworkContext.EventContext)
+
+    /// Reads what the lower protocol of a path has for it, and has the protocol service it.
+    ///
+    /// A path is reached by borrowing it from the protocol's path entries, so these run on the protocol,
+    /// which borrows the path only as long as it needs it, instead of on the path.
+    func handleInboundDataAvailableEvent(
+        path: MultiplexingPathIdentifier,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    )
+    func handleOutboundRoomAvailableEvent(
+        path: MultiplexingPathIdentifier,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    )
 }
 
 @_spi(ProtocolProvider)
@@ -316,14 +343,11 @@ where UpperProtocol: InboundDataLinkage, ParentProtocol: ManyToManyDatapathProto
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 public typealias MultiplexingPathIdentifier = Int
+@_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 extension MultiplexingPathIdentifier {
-    static var none: Self {
+    @usableFromInline static var none: Self {
         0
-    }
-
-    init() {
-        self = Int.random(in: 1...Int.max)
     }
 }
 
@@ -359,11 +383,12 @@ public struct MultiplexingPathProperties: Equatable, Sendable {
 
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
-public protocol MultiplexingPath: UpperProtocolHandler {
+public protocol MultiplexingPath: ~Copyable, UpperProtocolHandler {
     associatedtype ParentProtocol: ManyToManyProtocolHandler
     var lower: LowerProtocol { get set }
     var parentProtocol: ParentProtocol { get }
-    var pathIdentifier: MultiplexingPathIdentifier { get }
+    /// The identifier the path is found by. It has none until the path is inserted, which gives it one.
+    var pathIdentifier: MultiplexingPathIdentifier { get set }
     init(parent: ParentProtocol, in eventContext: inout NetworkContext.EventContext)
     var pathIsPrimary: Bool { get set }
     var pathIsInjected: Bool { get set }
@@ -373,7 +398,7 @@ public protocol MultiplexingPath: UpperProtocolHandler {
 
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
-public protocol MultiplexingDatapathPath<LowerProtocol>: MultiplexingPath
+public protocol MultiplexingDatapathPath<LowerProtocol>: ~Copyable, MultiplexingPath
 where LowerProtocol: OutboundDataLinkage, ParentProtocol: ManyToManyDatapathProtocol {}
 
 // MARK: Implementations
@@ -510,19 +535,50 @@ extension ManyToManyProtocolHandler {
         in eventContext: inout NetworkContext.EventContext
     ) throws(NetworkError) -> Path.LowerProtocol.PairedUpperLinkage
     where Path.ParentProtocol == Self {
+        try attachLowerProtocolForNewPath(
+            lowerProtocol,
+            remote: remote,
+            local: local,
+            parameters: parameters,
+            path: path,
+            completingUpperLinkage: { $0 },
+            in: &eventContext
+        )
+    }
+
+    /// Attaches a lower protocol as a new path.
+    ///
+    /// The path's linkage is given to the lower protocol before this returns, because the path is announced
+    /// first thing after. `completingUpperLinkage` lets the caller finish the linkage, by filling in what only the
+    /// caller knows, before then.
+    public mutating func attachLowerProtocolForNewPath(
+        _ lowerProtocol: Path.LowerProtocol,
+        remote: Endpoint?,
+        local: Endpoint?,
+        parameters: Parameters?,
+        path: PathProperties?,
+        completingUpperLinkage: (Path.LowerProtocol.PairedUpperLinkage) -> Path.LowerProtocol.PairedUpperLinkage,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Path.LowerProtocol.PairedUpperLinkage
+    where Path.ParentProtocol == Self {
         var newPath = Path(parent: self, in: &eventContext)
         _ = try newPath.attachLowerProtocol(lowerProtocol)
-        let isFirstPath = multiplexingPaths.isEmpty
+        let isFirstPath = !hasPaths
         if isFirstPath { newPath.pathIsPrimary = true }
         if path?.hasMigrationInfo == true { newPath.pathHasMigrationInfo = true }
-        multiplexingPaths[newPath.pathIdentifier] = newPath
+        let newPathProperties = newPath.pathProperties
+        // The path gets its identifier when it is inserted, so its linkage, which names it, is made after.
+        let newPathID = try insertPath(newPath)
+        guard let newUpperLinkage = withPath(newPathID, { (path: inout Path) in path.asUpperLinkage() }) else {
+            throw NetworkError.posix(ENOENT)
+        }
+        let upperLinkage = completingUpperLinkage(newUpperLinkage)
         do throws(NetworkError) {
-            try setup(path: newPath.pathIdentifier, remote: remote, local: local, parameters: parameters, path: path)
+            try setup(path: newPathID, remote: remote, local: local, parameters: parameters, path: path)
         } catch {
-            multiplexingPaths.removeValue(forKey: newPath.pathIdentifier)
+            if var removed = removePath(newPathID) { removed.destroy(in: &eventContext) }
             throw error
         }
-        let upperLinkage = newPath.asUpperLinkage()
         // Bind the lower protocol's upper side before announcing the path. Announcing it can take
         // the protocol straight into `invokeEstablish`, and a lower protocol that connects
         // synchronously delivers its connected event back up the moment it is asked to connect. If
@@ -537,9 +593,9 @@ extension ManyToManyProtocolHandler {
         )
         if !isFirstPath {
             handlePathChanged(
-                path: newPath.pathIdentifier,
+                path: newPathID,
                 event: .available(local: local, remote: remote, path: path, parameters: parameters),
-                pathProperties: newPath.pathProperties,
+                pathProperties: newPathProperties,
                 in: &eventContext
             )
         }
@@ -553,8 +609,8 @@ extension ManyToManyProtocolHandler {
             }
         } else {
             connectRequested(in: &eventContext)
-            for path in multiplexingPaths.values {
-                path.invokeConnect(in: &eventContext)
+            allPathIdentifiers { pathID in
+                invokeConnect(path: pathID, in: &eventContext)
             }
         }
     }
@@ -635,42 +691,128 @@ extension ManyToManyProtocolHandler {
         withMultiplexedFlows { $0.forEachFlow(closure) }
     }
 
-    public func path(for pathID: MultiplexingPathIdentifier) -> Path? {
-        multiplexingPaths[pathID]
+    /// Lends out the path with the given identifier, in place, or returns `nil` if there is none or a path is
+    /// already being borrowed.
+    ///
+    /// The entries are exclusively accessed while `body` runs, so a lookup of any path from inside `body` gets
+    /// `nil`; `body` has to work with the path it is given.
+    @inline(always)
+    public func withPath<R: ~Copyable, E: Error>(
+        _ pathID: MultiplexingPathIdentifier,
+        _ body: (inout Path) throws(E) -> R
+    ) throws(E) -> R? {
+        let result: R?? = try withUnborrowedPaths { (entries: inout MultiplexedPathEntries<Path>) throws(E) -> R? in
+            try entries.withPath(pathID, body)
+        }
+        return result ?? nil
     }
 
-    public var somePath: Path? {
-        multiplexingPaths.first?.value
+    public func hasPath(_ pathID: MultiplexingPathIdentifier) -> Bool {
+        withUnborrowedPaths { $0.contains(pathID) } ?? false
+    }
+
+    public var hasPaths: Bool {
+        withUnborrowedPaths { !$0.isEmpty } ?? true
+    }
+
+    public var pathCount: Int {
+        withUnborrowedPaths { $0.count } ?? 0
+    }
+
+    /// Removes the path from the entries and hands it to the caller. A path cannot be removed while a path
+    /// is being borrowed.
+    public func removePath(_ pathID: MultiplexingPathIdentifier) -> Path? {
+        guard
+            let removed = withUnborrowedPaths({ (entries: inout MultiplexedPathEntries<Path>) in entries.remove(pathID)
+            })
+        else {
+            assertionFailure("Path \(pathID) was removed while a path was borrowed")
+            return nil
+        }
+        return removed
+    }
+
+    /// Adds a path, which gets its identifier from this.
+    ///
+    /// - Parameter path: The path to add.
+    /// - Returns: The identifier the path is found by from now on.
+    /// - Throws: `NetworkError` if a path is being borrowed, since the entries cannot be reached.
+    public func insertPath(_ path: consuming Path) throws(NetworkError) -> MultiplexingPathIdentifier {
+        var pending: Path? = path
+        let identifier = withUnborrowedPaths { (entries: inout MultiplexedPathEntries<Path>) in
+            entries.insert(pending.take()!) { (path: inout Path, identifier: MultiplexingPathIdentifier) in
+                path.pathIdentifier = identifier
+            }
+        }
+        guard let identifier else { throw NetworkError.posix(EBUSY) }
+        return identifier
     }
 
     public var somePathIdentifier: MultiplexingPathIdentifier? {
-        multiplexingPaths.first?.value.pathIdentifier
+        withUnborrowedPaths { $0.firstPathIdentifier } ?? nil
     }
 
+    /// Calls `body` with the identifier of each path in turn, until it returns `false`. There is nothing to visit
+    /// while a path is being borrowed.
+    ///
+    /// The entries are not held while `body` runs, so it can look paths up, remove them or add them: the entries
+    /// are reached again for each step, which finds the next path without making a list of them first. A path that
+    /// is removed before the iteration reaches it is not visited, and a path added during the iteration is only
+    /// visited if it takes the place of a removed one.
+    @inline(always)
+    func forEachPathIdentifier(_ body: (MultiplexingPathIdentifier) -> Bool) {
+        guard let end = withUnborrowedPaths({ (entries: inout MultiplexedPathEntries<Path>) in entries.entryCount })
+        else { return }
+        var position = 0
+        while position < end {
+            let next: MultiplexingPathIdentifier?? = withUnborrowedPaths {
+                (entries: inout MultiplexedPathEntries<Path>) in
+                entries.nextPathIdentifier(from: &position, before: end)
+            }
+            guard let pathID = next ?? nil else { return }
+            if !body(pathID) { return }
+        }
+    }
+
+    /// Calls `closure` with the identifier of each path in turn. `closure` can look paths up or remove them.
     public func allPathIdentifiers(_ closure: (MultiplexingPathIdentifier) -> Void) {
-        multiplexingPaths.keys.forEach(closure)
+        forEachPathIdentifier { pathID in
+            closure(pathID)
+            return true
+        }
     }
 
-    public func applyToAllPaths(_ closure: (Path) -> Void) {
-        multiplexingPaths.values.forEach(closure)
+    /// Lends out each path in turn to read, skipping one that is already being borrowed. The entries are not
+    /// held while `closure` runs. Use `applyToAllMutablePaths` to change the paths.
+    public func applyToAllPaths(_ closure: (borrowing Path) -> Void) {
+        forEachPathIdentifier { pathID in
+            _ = withPath(pathID) { (path: inout Path) in closure(path) }
+            return true
+        }
+    }
+
+    /// Lends out each path in turn to change, skipping one that is already being borrowed. The entries are not
+    /// held while `closure` runs.
+    public func applyToAllMutablePaths(_ closure: (inout Path) -> Void) {
+        forEachPathIdentifier { pathID in
+            _ = withPath(pathID, closure)
+            return true
+        }
     }
 
     public func somePathIsConnected(in eventContext: inout NetworkContext.EventContext) -> Bool {
-        for path in multiplexingPaths.values {
-            if path.lower.protocolIsConnected(in: &eventContext) {
-                return true
-            }
+        var isConnected = false
+        forEachPathIdentifier { pathID in
+            isConnected =
+                withPath(pathID, { (path: inout Path) in path.lower.protocolIsConnected(in: &eventContext) }) == true
+            return !isConnected
         }
-        return false
+        return isConnected
     }
 
-    fileprivate mutating func resetPrimaryPath(newPrimary: MultiplexingPathIdentifier) {
-        allPathIdentifiers { pathIdentifier in
-            if pathIdentifier == newPrimary {
-                multiplexingPaths[pathIdentifier]?.pathIsPrimary = true
-            } else {
-                multiplexingPaths[pathIdentifier]?.pathIsPrimary = false
-            }
+    fileprivate func resetPrimaryPath(newPrimary: MultiplexingPathIdentifier) {
+        applyToAllMutablePaths { (path: inout Path) in
+            path.pathIsPrimary = path.pathIdentifier == newPrimary
         }
     }
 
@@ -681,8 +823,11 @@ extension ManyToManyProtocolHandler {
     ) {
         // Don't validate upper, can pass through
         if self.handleApplicationEvent(event, in: &eventContext) == .consumed { return }
-        applyToAllPaths { path in
-            path.lower.invokeApplicationEvent(event: event, for: instance, in: &eventContext)
+        forEachPathIdentifier { pathID in
+            if let lower = withPath(pathID, { (path: inout Path) in path.lower }) {
+                lower.invokeApplicationEvent(event: event, for: instance, in: &eventContext)
+            }
+            return true
         }
     }
 }
@@ -793,8 +938,11 @@ extension ManyToManyProtocolHandler {
     ) {
         // Don't validate upper, can pass through
         if handleApplicationEvent(flow: flowID, event: event, in: &eventContext) == .consumed { return }
-        applyToAllPaths { path in
-            path.lower.invokeApplicationEvent(event: event, for: instance, in: &eventContext)
+        forEachPathIdentifier { pathID in
+            if let lower = withPath(pathID, { (path: inout Path) in path.lower }) {
+                lower.invokeApplicationEvent(event: event, for: instance, in: &eventContext)
+            }
+            return true
         }
     }
 
@@ -997,10 +1145,7 @@ extension HomogeneousManyToManyProtocolHandler {
             return
         }
         teardown(in: &eventContext)
-        allPathIdentifiers { pathIdentifier in
-            multiplexingPaths[pathIdentifier]?.destroy(in: &eventContext)
-        }
-        multiplexingPaths.removeAll()
+        destroyAllPaths(in: &eventContext)
         unregisterEventManager(in: &eventContext)
     }
 
@@ -1070,10 +1215,7 @@ extension HeterogeneousManyToManyProtocolHandler {
             return
         }
         teardown(in: &eventContext)
-        allPathIdentifiers { pathIdentifier in
-            multiplexingPaths[pathIdentifier]?.destroy(in: &eventContext)
-        }
-        multiplexingPaths.removeAll()
+        destroyAllPaths(in: &eventContext)
         unregisterEventManager(in: &eventContext)
     }
 
@@ -1513,8 +1655,11 @@ extension MultiplexedFlow where Self: ~Copyable {
         if parentProtocol.handleApplicationEvent(flow: flowIdentifier, event: event, in: &eventContext) == .consumed {
             return
         }
-        parentProtocol.applyToAllPaths { path in
-            path.lower.invokeApplicationEvent(event: event, for: instance, in: &eventContext)
+        parentProtocol.forEachPathIdentifier { pathID in
+            if let lower = parentProtocol.withPath(pathID, { (path: inout ParentProtocol.Path) in path.lower }) {
+                lower.invokeApplicationEvent(event: event, for: instance, in: &eventContext)
+            }
+            return true
         }
     }
 
@@ -2233,19 +2378,7 @@ public struct MultiplexedDatagramFlow<
 }
 
 @available(Network 0.1.0, *)
-extension MultiplexingPath {
-    internal func validate(
-        lower lowerProtocol: InstanceIdentifier,
-        _ label: String
-    ) throws(ProtocolInstanceError) {
-        #if DEBUG
-        guard !lowerProtocol.isNone else {
-            Logger.proto.fault("Received \'\(label)\' from incorrect lower protocol")
-            throw ProtocolInstanceError.invalidLowerProtocol
-        }
-        #endif
-    }
-
+extension MultiplexingPath where Self: ~Copyable {
     public var context: NetworkContext { parentProtocol.context }
 
     public var pathProperties: MultiplexingPathProperties {
@@ -2262,24 +2395,40 @@ extension MultiplexingPath {
         return nil
     }
 
-    fileprivate func invokeConnect() {
-        lower.invokeConnect(for: self.identifier, in: &context.eventContext)
-    }
-
-    fileprivate func invokeConnect(in eventContext: inout NetworkContext.EventContext) {
-        lower.invokeConnect(for: self.identifier, in: &eventContext)
-    }
-
-    fileprivate func invokeDisconnect(error: NetworkError?) {
-        lower.invokeDisconnect(error: error, for: self.identifier, in: &context.eventContext)
-    }
-
-    fileprivate func invokeDetach() {
-        try? lower.invokeDetach(for: self.identifier, in: &context.eventContext)
-    }
-
     fileprivate func invokeDetach(in eventContext: inout NetworkContext.EventContext) {
         try? lower.invokeDetach(for: self.identifier, in: &eventContext)
+    }
+
+    // The events a lower protocol delivers to a path are routed through the protocol, which finds the
+    // path in its entries. These forward there so that a path that is held on its own still handles
+    // them; they must not be called while the path is borrowed from the entries.
+
+    public mutating func handleConnectedEvent(
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        parentProtocol.handleConnectedEvent(path: pathIdentifier, for: instance, in: &eventContext)
+    }
+
+    public mutating func handleDisconnectedEvent(
+        error: NetworkError?,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        parentProtocol.handleDisconnectedEvent(path: pathIdentifier, error: error, for: instance, in: &eventContext)
+    }
+
+    public mutating func handleNetworkProtocolEvent(
+        event: NetworkProtocolEvent,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        parentProtocol.handleNetworkProtocolEvent(
+            path: pathIdentifier,
+            event: event,
+            for: instance,
+            in: &eventContext
+        )
     }
 
     /// Detaches the lower protocol and releases this path's own event state.
@@ -2290,19 +2439,65 @@ extension MultiplexingPath {
     }
 }
 
+// MARK: Events from a path's lower protocol
+//
+// A path lives in its protocol's path entries, and the entries are exclusively accessed while the path is
+// borrowed. The events below do their work on the protocol, which looks at the entries again, so they
+// run on the protocol and borrow the path only for as long as they need it, never while calling out.
 @available(Network 0.1.0, *)
-extension MultiplexingPath {
+extension ManyToManyProtocolHandler {
+    internal func validate(
+        lowerOfPath lowerProtocol: InstanceIdentifier,
+        _ label: String
+    ) throws(ProtocolInstanceError) {
+        #if DEBUG
+        guard !lowerProtocol.isNone else {
+            Logger.proto.fault("Received \'\(label)\' from incorrect lower protocol")
+            throw ProtocolInstanceError.invalidLowerProtocol
+        }
+        #endif
+    }
+
+    /// Releases every path: detaches its lower protocol and releases its event state. A path that is being
+    /// borrowed is left for whoever is borrowing it.
+    public func destroyAllPaths(in eventContext: inout NetworkContext.EventContext) {
+        allPathIdentifiers { pathID in
+            _ = withPath(pathID) { (path: inout Path) in
+                path.destroy(in: &eventContext)
+            }
+        }
+        _ = withUnborrowedPaths { $0.removeAll() }
+        // A path that is being borrowed is left to whoever is borrowing it, which is not expected here: nothing
+        // that borrows a path calls back into the stack to tear it down.
+        assert(!hasPaths, "A path was still being borrowed when the protocol released its paths")
+    }
+
     public func handleConnectedEvent(
+        path pathID: MultiplexingPathIdentifier,
         for instance: InstanceIdentifier,
         in eventContext: inout NetworkContext.EventContext
     ) {
-        do { try validate(lower: instance, #function) } catch { return }
-        if parentProtocol.canCallConnect(requested: false, in: &eventContext) {
-            parentProtocol.connect(in: &eventContext)
+        do { try validate(lowerOfPath: instance, #function) } catch { return }
+        let pathProperties: MultiplexingPathProperties
+        if let properties = withPath(pathID, { (path: inout Path) in path.pathProperties }) {
+            pathProperties = properties
+        } else if withUnborrowedPaths({ (entries: inout MultiplexedPathEntries<Path>) in entries.contains(pathID) })
+            == false
+        {
+            // The path is gone, so there is nothing to connect.
+            return
+        } else {
+            // The path is borrowed, for example by a lower protocol that connects synchronously inside the
+            // borrow. The connection still has to learn it is connected, so do not drop the event.
+            Logger.proto.error("Path \(pathID) is borrowed during connected event, using default path properties")
+            pathProperties = MultiplexingPathProperties(isPrimary: false, isInjected: false)
         }
-        parentProtocol.handleConnectedEvent(path: pathIdentifier, in: &eventContext)
-        parentProtocol.handlePathChanged(
-            path: pathIdentifier,
+        if canCallConnect(requested: false, in: &eventContext) {
+            connect(in: &eventContext)
+        }
+        handleConnectedEvent(path: pathID, in: &eventContext)
+        handlePathChanged(
+            path: pathID,
             event: .established,
             pathProperties: pathProperties,
             in: &eventContext
@@ -2310,38 +2505,44 @@ extension MultiplexingPath {
     }
 
     public func handleDisconnectedEvent(
+        path pathID: MultiplexingPathIdentifier,
         error: NetworkError?,
         for instance: InstanceIdentifier,
         in eventContext: inout NetworkContext.EventContext
     ) {
-        do { try validate(lower: instance, #function) } catch { return }
-        parentProtocol.handlePathChanged(
-            path: pathIdentifier,
+        do { try validate(lowerOfPath: instance, #function) } catch { return }
+        let isInjected = withPath(pathID, { (path: inout Path) in path.pathIsInjected }) ?? false
+        handlePathChanged(
+            path: pathID,
             event: .unavailable,
-            pathProperties: MultiplexingPathProperties(isPrimary: false, isInjected: pathIsInjected),
+            pathProperties: MultiplexingPathProperties(isPrimary: false, isInjected: isInjected),
             in: &eventContext
         )
-        parentProtocol.handleDisconnectedEvent(path: pathIdentifier, error: error, in: &eventContext)
+        handleDisconnectedEvent(path: pathID, error: error, in: &eventContext)
     }
 
-    public mutating func handleNetworkProtocolEvent(
+    public func handleNetworkProtocolEvent(
+        path pathID: MultiplexingPathIdentifier,
         event: NetworkProtocolEvent,
         for instance: InstanceIdentifier,
         in eventContext: inout NetworkContext.EventContext
     ) {
         // Don't validate lower, can pass through
         if case .pathPrimaryChanged(let primary) = event.internalEvent {
-            if primary && !pathIsPrimary {
-                var parent = parentProtocol
-                parent.resetPrimaryPath(newPrimary: pathIdentifier)
+            guard let wasPrimary = withPath(pathID, { (path: inout Path) in path.pathIsPrimary }) else { return }
+            if primary && !wasPrimary {
+                resetPrimaryPath(newPrimary: pathID)
             } else if !primary {
-                pathIsPrimary = false
+                _ = withPath(pathID) { (path: inout Path) in path.pathIsPrimary = false }
             }
             let pathEvent: MultiplexingPathEvent =
-                isConnected(in: &eventContext)
+                withPath(pathID, { (path: inout Path) in path.isConnected(in: &eventContext) }) == true
                 ? .established : .available(local: nil, remote: nil, path: nil, parameters: nil)
-            parentProtocol.handlePathChanged(
-                path: pathIdentifier,
+            let pathProperties =
+                withPath(pathID, { (path: inout Path) in path.pathProperties })
+                ?? MultiplexingPathProperties(isPrimary: false, isInjected: false)
+            handlePathChanged(
+                path: pathID,
                 event: pathEvent,
                 pathProperties: pathProperties,
                 in: &eventContext
@@ -2349,11 +2550,10 @@ extension MultiplexingPath {
             return
         }
 
-        if parentProtocol.handleNetworkProtocolEvent(path: pathIdentifier, event: event, in: &eventContext) == .consumed
-        {
+        if handleNetworkProtocolEvent(path: pathID, event: event, in: &eventContext) == .consumed {
             return
         }
-        parentProtocol.applyToAllFlows { flow in
+        applyToAllFlows { flow in
             flow.upper.deliverNetworkProtocolEvent(
                 originalInstance: instance,
                 selfInstance: flow.identifier,
@@ -2383,13 +2583,16 @@ extension ManyToManyProtocolHandler {
         path pathID: MultiplexingPathIdentifier,
         in eventContext: inout NetworkContext.EventContext
     ) {
-        guard let path = self.path(for: pathID) else { return }
-        path.lower.invokeConnect(for: path.identifier, in: &eventContext)
+        // The lower protocol is called once the path is no longer borrowed, since it can call back.
+        guard let (lower, identifier) = withPath(pathID, { (path: inout Path) in (path.lower, path.identifier) })
+        else { return }
+        lower.invokeConnect(for: identifier, in: &eventContext)
     }
 
     public func invokeDisconnect(path pathID: MultiplexingPathIdentifier, error: NetworkError? = nil) {
-        guard let path = self.path(for: pathID) else { return }
-        path.lower.invokeDisconnect(error: error, for: path.identifier, in: &context.eventContext)
+        guard let (lower, identifier) = withPath(pathID, { (path: inout Path) in (path.lower, path.identifier) })
+        else { return }
+        lower.invokeDisconnect(error: error, for: identifier, in: &context.eventContext)
     }
 
     public func invokeEstablish(
@@ -2627,11 +2830,91 @@ extension HeterogeneousManyToManyProtocolHandler {
     }
 }
 
+/// A path's queued datagrams, taken from it so they can be handed to its lower protocol once the path is
+/// no longer borrowed.
+@available(Network 0.1.0, *)
+private struct QueuedLowerDatagrams<Lower: LowerProtocolLinkage>: ~Copyable {
+    let lower: Lower
+    let identifier: InstanceIdentifier
+    var datagrams: FrameArray
+}
+
 @available(Network 0.1.0, *)
 extension ManyToManyOutboundDatagramProtocol where Path: AutomaticLowerDatagramProcessing {
-    public mutating func resumeReadingInboundDatagrams(path pathID: MultiplexingPathIdentifier) {
-        guard var path = self.path(for: pathID) else { return }
-        path.resumeReadingInboundDatagrams(in: &context.eventContext)
+    /// Hands the datagrams a path has queued to send to its lower protocol.
+    ///
+    /// The queue is taken while the path is borrowed and sent once it is not, since the lower protocol
+    /// can call back.
+    public func serviceLowerSendQueue(
+        path pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) where Path.LowerProtocol: OutboundDatagramLinkage {
+        let queued = withPath(pathID) { (path: inout Path) -> QueuedLowerDatagrams<Path.LowerProtocol>? in
+            guard !path.lowerSendQueue.isEmpty else { return nil }
+            return QueuedLowerDatagrams(
+                lower: path.lower,
+                identifier: path.identifier,
+                datagrams: path.lowerSendQueue.drainArrayKeepingCapacity()
+            )
+        }
+        guard let queued = consume queued, let queued = consume queued else { return }
+        try? queued.lower.invokeSendDatagrams(queued.datagrams, from: queued.identifier, in: &eventContext)
+    }
+
+    /// Reads the datagrams the lower protocol has for a path and has the protocol service them,
+    /// until the lower protocol has no more.
+    ///
+    /// Each step borrows the path only for as long as it needs it. Servicing the datagrams, and
+    /// sending whatever that queued, reach the protocol and the path entries again, so they run with
+    /// nothing borrowed.
+    public func resumeReadingInboundDatagrams(
+        path pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        // The lower protocol is called with nothing borrowed, since it can call back. Which lower protocol and
+        // identifier the path has does not change while it is read, so they are copied out once. If the path goes
+        // away mid-loop, the borrow that takes the datagrams finds it gone and the loop ends.
+        guard let (lower, identifier) = withPath(pathID, { (path: inout Path) in (path.lower, path.identifier) })
+        else { return }
+        var readCount = 0
+        repeat {
+            var received: FrameArray?
+            do throws(NetworkError) {
+                received = try lower.invokeReceiveDatagrams(
+                    maximumDatagramCount: Int.max,
+                    for: identifier,
+                    in: &eventContext
+                )
+            } catch {
+                return
+            }
+            // What the read left: how many datagrams it brought, and whether the receive queue holds any, which
+            // can include some from before. `nil` means the path went away while the lower protocol read.
+            let read = withPath(pathID) { (path: inout Path) -> (count: Int, hasQueued: Bool) in
+                var count = 0
+                if let datagrams = received.take() {
+                    count = datagrams.count
+                    path.lowerReceiveQueue.add(frames: datagrams)
+                }
+                return (count, !path.lowerReceiveQueue.isEmpty)
+            }
+            // A frame that is dropped while it holds a buffer traps, so fail what a vanished path cannot take.
+            if var unclaimed = received.take() {
+                unclaimed.finalizeAllFramesAsFailed()
+            }
+            guard let (count, hasQueued) = read else { return }
+            readCount = count
+            // Servicing is not asked for when there is nothing to service: it is a whole pass over the
+            // received datagrams, ACKs and all.
+            if hasQueued {
+                serviceReceivedDatagrams(path: pathID, in: &eventContext)
+            }
+            serviceLowerSendQueue(path: pathID, in: &eventContext)
+        } while readCount != 0
+    }
+
+    public func resumeReadingInboundDatagrams(path pathID: MultiplexingPathIdentifier) {
+        resumeReadingInboundDatagrams(path: pathID, in: &context.eventContext)
     }
 
     public func getDatagramsToSend(
@@ -2656,11 +2939,13 @@ extension ManyToManyOutboundDatagramProtocol where Path: AutomaticLowerDatagramP
         minimumDatagramSize: Int,
         in eventContext: inout NetworkContext.EventContext
     ) throws(NetworkError) -> FrameArray? {
-        guard let path = self.path(for: pathID) else { throw NetworkError.posix(EINVAL) }
-        return try path.lower.invokeGetDatagramsToSend(
+        // Ask the lower protocol with the path no longer borrowed, since it can call back.
+        guard let (lower, identifier) = withPath(pathID, { (path: inout Path) in (path.lower, path.identifier) })
+        else { throw NetworkError.posix(EINVAL) }
+        return try lower.invokeGetDatagramsToSend(
             maximumDatagramCount: maximumDatagramCount,
             minimumDatagramSize: minimumDatagramSize,
-            for: path.identifier,
+            for: identifier,
             in: &eventContext
         )
     }
@@ -2669,16 +2954,18 @@ extension ManyToManyOutboundDatagramProtocol where Path: AutomaticLowerDatagramP
         path pathID: MultiplexingPathIdentifier,
         datagrams: consuming FrameArray
     ) throws(NetworkError) {
-        guard var path = self.path(for: pathID) else {
+        guard hasPath(pathID) else {
             datagrams.finalizeAllFramesAsFailed()
             throw NetworkError.posix(EINVAL)
         }
-        return try path.addToLowerSendQueue(datagrams)
+        var pendingDatagrams: FrameArray? = datagrams
+        try withPath(pathID) { (path: inout Path) throws(NetworkError) in
+            try path.addToLowerSendQueue(pendingDatagrams.take()!)
+        }
     }
 
     public func sendEnqueuedOutboundDatagrams(path pathID: MultiplexingPathIdentifier) throws(NetworkError) {
-        guard var path = self.path(for: pathID) else { throw NetworkError.posix(EINVAL) }
-        path.serviceLowerSendQueue(in: &context.eventContext)
+        try sendEnqueuedOutboundDatagrams(path: pathID, in: &context.eventContext)
     }
 
     /// Services a path's send queue using an event context the caller already holds.
@@ -2686,27 +2973,19 @@ extension ManyToManyOutboundDatagramProtocol where Path: AutomaticLowerDatagramP
         path pathID: MultiplexingPathIdentifier,
         in eventContext: inout NetworkContext.EventContext
     ) throws(NetworkError) {
-        guard var path = self.path(for: pathID) else { throw NetworkError.posix(EINVAL) }
-        path.serviceLowerSendQueue(in: &eventContext)
+        guard hasPath(pathID) else { throw NetworkError.posix(EINVAL) }
+        serviceLowerSendQueue(path: pathID, in: &eventContext)
     }
 
+    /// Lends out the datagrams received on a path. The path is borrowed for the whole of `body`, so
+    /// `body` must not reach the path entries again.
     public func accessReceivedDatagrams(path pathID: MultiplexingPathIdentifier, _ body: (inout FrameArray) -> Void) {
-        guard var path = self.path(for: pathID) else {
-            log.error("Unknown path for id: \(pathID)")
-            return
+        let found: Void? = withPath(pathID) { (path: inout Path) in
+            body(&path.lowerReceiveQueue)
         }
-        body(&path.lowerReceiveQueue)
-    }
-
-    public func accessReceivedDatagrams(
-        path pathID: MultiplexingPathIdentifier,
-        _ body: (inout FrameArray, Path) -> Void
-    ) {
-        guard var path = self.path(for: pathID) else {
+        if found == nil {
             log.error("Unknown path for id: \(pathID)")
-            return
         }
-        body(&path.lowerReceiveQueue, path)
     }
 
     public func sendAllEnqueuedOutboundDatagrams(in eventContext: inout NetworkContext.EventContext) {
@@ -2714,33 +2993,33 @@ extension ManyToManyOutboundDatagramProtocol where Path: AutomaticLowerDatagramP
             try? sendEnqueuedOutboundDatagrams(path: pathID, in: &eventContext)
         }
     }
-}
 
-@available(Network 0.1.0, *)
-extension MultiplexingDatapathPath where Self: AutomaticLowerDatagramProcessing {
-    public mutating func handleInboundDataAvailableEvent(
+    public func handleInboundDataAvailableEvent(
+        path pathID: MultiplexingPathIdentifier,
         for instance: InstanceIdentifier,
         in eventContext: inout NetworkContext.EventContext
     ) {
-        do { try validate(lower: instance, #function) } catch { return }
-        handleInboundDataAvailableEvent(in: &eventContext)
+        do { try validate(lowerOfPath: instance, #function) } catch { return }
+        resumeReadingInboundDatagrams(path: pathID, in: &eventContext)
     }
 
-    public mutating func handleOutboundRoomAvailableEvent(
+    public func handleOutboundRoomAvailableEvent(
+        path pathID: MultiplexingPathIdentifier,
         for instance: InstanceIdentifier,
         in eventContext: inout NetworkContext.EventContext
     ) {
-        do { try validate(lower: instance, #function) } catch { return }
-        handleOutboundRoomAvailableEvent(in: &eventContext)
+        do { try validate(lowerOfPath: instance, #function) } catch { return }
+        serviceLowerSendQueue(path: pathID, in: &eventContext)
+        handleOutboundRoomAvailableEvent(path: pathID, in: &eventContext)
     }
 }
 
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
-open class MultiplexingDatagramPath<
+public struct MultiplexingDatagramPath<
     ParentProtocol: ManyToManyOutboundDatagramProtocol,
     LinkageType: OutboundDatagramLinkage
->: MultiplexingDatapathPath,
+>: ~Copyable, MultiplexingDatapathPath,
     AutomaticLowerDatagramProcessing
 {
     public typealias ParentProtocol = ParentProtocol
@@ -2750,7 +3029,7 @@ open class MultiplexingDatagramPath<
     public var lower = LowerProtocol()
     public var eventManager = ProtocolEventManager()
 
-    public let pathIdentifier = MultiplexingPathIdentifier()
+    public var pathIdentifier = MultiplexingPathIdentifier.none
 
     public var lowerSendQueue = FrameArray(capacity: 10)
     public var lowerReceiveQueue = FrameArray()
@@ -2761,23 +3040,42 @@ open class MultiplexingDatagramPath<
 
     public var identifier: InstanceIdentifier
 
-    public func serviceLowerReceiveQueue(in eventContext: inout NetworkContext.EventContext) {
-        guard !lowerReceiveQueue.isEmpty else { return }
-        parentProtocol.serviceReceivedDatagrams(path: pathIdentifier, in: &eventContext)
+    /// The protocol services a path's received datagrams from `resumeReadingInboundDatagrams`, with
+    /// the path not borrowed, so there is nothing to do here.
+    public mutating func serviceLowerReceiveQueue(in eventContext: inout NetworkContext.EventContext) {}
+
+    /// The protocol is told about outbound room from `handleOutboundRoomAvailableEvent`, with the
+    /// path not borrowed, so there is nothing to do here.
+    public mutating func handleOutboundRoomAvailable(in eventContext: inout NetworkContext.EventContext) {}
+
+    // The events a lower protocol delivers to a path for data and room are handled on the protocol, which
+    // finds the path in its entries. These forward there so that a path that is held on its own still handles
+    // them; they must not be called while the path is borrowed from the entries.
+
+    public mutating func handleInboundDataAvailableEvent(
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        parentProtocol.handleInboundDataAvailableEvent(path: pathIdentifier, for: instance, in: &eventContext)
     }
 
-    public func handleOutboundRoomAvailable(in eventContext: inout NetworkContext.EventContext) {
-        parentProtocol.handleOutboundRoomAvailableEvent(path: pathIdentifier, in: &eventContext)
+    public mutating func handleOutboundRoomAvailableEvent(
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        parentProtocol.handleOutboundRoomAvailableEvent(path: pathIdentifier, for: instance, in: &eventContext)
     }
 
-    public required init(parent: ParentProtocol, in eventContext: inout NetworkContext.EventContext) {
+    public init(parent: ParentProtocol, in eventContext: inout NetworkContext.EventContext) {
         self.parentProtocol = parent
         identifier = .init(eventManager: &self.eventManager, in: &eventContext)
         identifier.setParentInstance(parent.identifier)
     }
 
-    /// To be overridden by subclasses
-    open func asUpperLinkage() -> LowerProtocol.PairedUpperLinkage {
+    /// Builds the linkage that reaches this path from its lower protocol.
+    ///
+    /// Empty here; a protocol that wraps this path supplies its own.
+    public func asUpperLinkage() -> LowerProtocol.PairedUpperLinkage {
         .init()
     }
 }
