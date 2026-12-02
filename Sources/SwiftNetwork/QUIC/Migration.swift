@@ -732,6 +732,7 @@ extension QUICConnection {
         guard var path = removePath(pathID) else {
             return
         }
+        recovery.detachPackets(from: pathID)
         log.notice("Tearing down path \(pathID) (\(path.state))")
         path.state = .routeUnavailable
         path.destroy(in: &eventContext)

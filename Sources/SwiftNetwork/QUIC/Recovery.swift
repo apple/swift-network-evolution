@@ -262,7 +262,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                 }
 
                 let sentPathID = entry.packet.sentPath
-                guard let connection else {
+                guard let connection, sentPathID != .none else {
                     return true
                 }
 
@@ -1803,6 +1803,22 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         // TODO: Later, instead use a timer on the many-to-many to delay teardown on close
         self.connection?.timer.stop(in: &eventContext)
         self.connection = nil
+    }
+
+    /// Stops the packets sent on a path that has been torn down from being counted against another path.
+    ///
+    /// A path's identifier is reused as soon as the path is removed, so a packet that still names it would have its
+    /// ack or loss taken out of the congestion control of whichever path is next given the identifier, which never
+    /// counted the packet as in flight.
+    mutating func detachPackets(from pathID: MultiplexingPathIdentifier) {
+        applyToAllInnerStatesMutable { innerState, _ in
+            innerState.iterateSentPacketEntries { entry in
+                if entry.packet.sentPath == pathID {
+                    entry.packet.sentPath = .none
+                }
+                return true
+            }
+        }
     }
 
     var hasOutstandingPackets: Bool {
