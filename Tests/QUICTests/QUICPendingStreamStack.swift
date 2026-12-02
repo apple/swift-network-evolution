@@ -141,7 +141,7 @@ extension XCTestCase {
             // lower protocol is given the linkage that leads back to it. The linkage names the path by the
             // identifier it gets when it is inserted.
             let pathID = connection.installCurrentPath(quicPath)
-            let upperLinkage = storage.completingPathLinkage(
+            let upperLinkage = storage.completingQUICTestPathLinkage(
                 connection.testPath(pathID) { (path: inout QUICPath) in path.asUpperLinkage() },
                 connection: connection
             )

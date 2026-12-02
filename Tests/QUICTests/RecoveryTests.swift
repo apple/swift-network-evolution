@@ -81,7 +81,7 @@ final class RecoveryTests: XCTestCase {
             _ = try? newPath.attachLowerProtocol(lowerHarnessLinkage.base)
             self.pathID = self.connection.installCurrentPath(newPath)
             // The linkage names the path by the identifier it got when it was inserted
-            let upperLinkage = self.storage.completingPathLinkage(
+            let upperLinkage = self.storage.completingQUICTestPathLinkage(
                 self.connection.testPath(self.pathID) { (path: inout QUICPath) in path.asUpperLinkage() },
                 connection: self.connection
             )

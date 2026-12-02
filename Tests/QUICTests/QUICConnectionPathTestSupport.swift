@@ -28,7 +28,7 @@
 extension BaseNetworkProtocolStorage {
     /// Finishes a path's linkage the way attaching the path through the storage does: the linkage names the
     /// connection by its place in the storage, so a test that builds a path directly puts the connection there.
-    func completingPathLinkage(
+    func completingQUICTestPathLinkage(
         _ linkage: BaseInboundDatagramLinkage,
         connection: QUICConnection
     ) -> BaseInboundDatagramLinkage {

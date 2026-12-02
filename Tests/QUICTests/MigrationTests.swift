@@ -161,7 +161,7 @@ final class MigrationTests: XCTestCase {
         // protocol is given the linkage that leads back to it. The linkage names the path by the identifier
         // it gets when it is inserted.
         let pathID = connection.addTestPath(path)
-        let upperLinkage = storage.completingPathLinkage(
+        let upperLinkage = storage.completingQUICTestPathLinkage(
             connection.testPath(pathID) { (path: inout QUICPath) in path.asUpperLinkage() },
             connection: connection
         )
