@@ -63,7 +63,7 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
         case demux(NetworkStateIndex)
         case datagramEndpointFlow(ProtocolInstanceBox<DatagramEndpointFlowProtocol>)
         #if !NETWORK_NO_SWIFT_QUIC
-        case quicPath(ProtocolInstanceBox<QUICPath>)
+        case quicPath(NetworkStateIndex, MultiplexingPathIdentifier)
         #endif
         // A protocol from outside the framework, reached through one class call.
         #if !NETWORK_EMBEDDED
@@ -91,9 +91,15 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
             var flow = box.instance
             overrideUpperLinkage = try flow.attachLowerProtocol(lowerProtocol)
         #if !NETWORK_NO_SWIFT_QUIC
-        case .quicPath(let box):
-            var path = box.instance
-            overrideUpperLinkage = try path.attachLowerProtocol(lowerProtocol)
+        case .quicPath(let index, let pathID):
+            let connection = storage!.quicInstances[index]
+            let attached = try connection.withPath(pathID) { (path: inout QUICPath) throws(NetworkError) in
+                try path.attachLowerProtocol(lowerProtocol)
+            }
+            // `nil` means the path is gone or its entries are borrowed. Either way it cannot be reached now, which is
+            // what the other QUIC branches report as not connected.
+            guard let attached else { throw NetworkError.posix(ENOTCONN) }
+            overrideUpperLinkage = attached
         #endif
         #if !NETWORK_EMBEDDED
         case .external(let external):
@@ -134,8 +140,9 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
         case .datagramEndpointFlow(let box):
             box.instance.handleConnectedEvent(for: instance, in: &eventContext)
         #if !NETWORK_NO_SWIFT_QUIC
-        case .quicPath(let box):
-            box.instance.handleConnectedEvent(for: instance, in: &eventContext)
+        case .quicPath(let index, let pathID):
+            let connection = storage!.quicInstances[index]
+            connection.handleConnectedEvent(path: pathID, for: instance, in: &eventContext)
         #endif
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleConnectedEvent(for: instance, in: &eventContext)
@@ -163,8 +170,9 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
         case .datagramEndpointFlow(let box):
             box.instance.handleDisconnectedEvent(error: error, for: instance, in: &eventContext)
         #if !NETWORK_NO_SWIFT_QUIC
-        case .quicPath(let box):
-            box.instance.handleDisconnectedEvent(error: error, for: instance, in: &eventContext)
+        case .quicPath(let index, let pathID):
+            let connection = storage!.quicInstances[index]
+            connection.handleDisconnectedEvent(path: pathID, error: error, for: instance, in: &eventContext)
         #endif
         #if !NETWORK_EMBEDDED
         case .external(let external):
@@ -193,9 +201,9 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
         case .datagramEndpointFlow(let box):
             box.instance.handleNetworkProtocolEvent(event: event, for: instance, in: &eventContext)
         #if !NETWORK_NO_SWIFT_QUIC
-        case .quicPath(let box):
-            var protocolInstance = box.instance
-            protocolInstance.handleNetworkProtocolEvent(event: event, for: instance, in: &eventContext)
+        case .quicPath(let index, let pathID):
+            let connection = storage!.quicInstances[index]
+            connection.handleNetworkProtocolEvent(path: pathID, event: event, for: instance, in: &eventContext)
         #endif
         #if !NETWORK_EMBEDDED
         case .external(let external):
@@ -223,9 +231,9 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
         case .datagramEndpointFlow(let box):
             box.instance.handleInboundDataAvailableEvent(for: instance, in: &eventContext)
         #if !NETWORK_NO_SWIFT_QUIC
-        case .quicPath(let box):
-            var protocolInstance = box.instance
-            protocolInstance.handleInboundDataAvailableEvent(for: instance, in: &eventContext)
+        case .quicPath(let index, let pathID):
+            let connection = storage!.quicInstances[index]
+            connection.handleInboundDataAvailableEvent(path: pathID, for: instance, in: &eventContext)
         #endif
         #if !NETWORK_EMBEDDED
         case .external(let external):
@@ -253,9 +261,9 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
         case .datagramEndpointFlow(let box):
             box.instance.handleOutboundRoomAvailableEvent(for: instance, in: &eventContext)
         #if !NETWORK_NO_SWIFT_QUIC
-        case .quicPath(let box):
-            var protocolInstance = box.instance
-            protocolInstance.handleOutboundRoomAvailableEvent(for: instance, in: &eventContext)
+        case .quicPath(let index, let pathID):
+            let connection = storage!.quicInstances[index]
+            connection.handleOutboundRoomAvailableEvent(path: pathID, for: instance, in: &eventContext)
         #endif
         #if !NETWORK_EMBEDDED
         case .external(let external):
@@ -1430,12 +1438,16 @@ public struct BaseDatagramMultipathLinkage: DatagramMultipathLinkage {
             #if !NETWORK_NO_SWIFT_QUIC
             case .quic(let index):
                 var connection = storage!.quicInstances[index]
+                // The path's linkage is bound to the lower protocol inside this call, so the connection's place in
+                // the storage is filled in on the way.
+                let storage = storage!
                 _ = try connection.attachLowerProtocolForNewPath(
                     lowerProtocol,
                     remote: remote,
                     local: local,
                     parameters: parameters,
                     path: path,
+                    completingUpperLinkage: { $0.setupInboundLinkage(storage: storage, index: index) },
                     in: &eventContext
                 )
             #endif
@@ -3264,8 +3276,20 @@ extension BaseOutboundDatagramLinkage {
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 extension BaseInboundDatagramLinkage {
-    public init(quicPath: QUICPath) {
-        self.init(identifier: quicPath.identifier, storage: nil, protocolType: .quicPath(.init(quicPath)))
+    public init(quicPath path: MultiplexingPathIdentifier, identifier: InstanceIdentifier) {
+        // The path does not know the storage that holds its connection or where. The linkage that attaches the
+        // path knows, and completes this with `setupInboundLinkage(storage:index:)` before the lower protocol is
+        // given it.
+        self.init(identifier: identifier, storage: nil, protocolType: .quicPath(.none, path))
+    }
+}
+
+@available(Network 0.1.0, *)
+extension BaseInboundDatagramLinkage {
+    /// This linkage with the storage and the connection's place in it filled in.
+    internal func setupInboundLinkage(storage: BaseNetworkProtocolStorage, index: NetworkStateIndex) -> Self {
+        guard case .quicPath(_, let path) = protocolType else { return self }
+        return Self(identifier: identifier, storage: storage, protocolType: .quicPath(index, path))
     }
 }
 #endif
