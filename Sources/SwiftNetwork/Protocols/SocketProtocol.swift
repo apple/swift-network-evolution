@@ -1000,7 +1000,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
     // TCPMetadata wired up so the upper layer can query and modify socket
     // state via the standard TCP option callbacks.
     private var protocolMetadata: ProtocolMetadata<TCPProtocol>? = nil
-    private var socketHandle: UnsafeMutableRawPointer? = nil
+    private var socketHandle: RetainedSocketHandle? = nil
 
     init(context: NetworkContext) {
         self.context = context
@@ -2294,11 +2294,11 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
     // that map to public socket APIs are populated.
     private func setupProtocolMetadata(socket: SystemSocket) {
         let box = SocketHandleBox(socket: socket)
-        let handle = UnsafeMutableRawPointer(Unmanaged.passRetained(box).toOpaque())
-        socketHandle = handle
-
+        let handle = RetainedSocketHandle(retaining: box)
         let metadata = TCPProtocol.TCPMetadata()
-        metadata.handle = handle
+        metadata.handle = unsafe handle.pointer
+        socketHandle = consume handle
+
         metadata.callbacks = TCPProtocol.TCPMetadata.TCPOptionCallbacks(
             get_receive_buffer_size: socketGetUnreadByteCount,
             get_send_buffer_size: socketGetUnsentByteCount,
@@ -2321,9 +2321,8 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
             perMetadata.callbacks = nil
         }
         protocolMetadata = nil
-        if let handle = socketHandle {
-            Unmanaged<SocketHandleBox>.fromOpaque(handle).release()
-            socketHandle = nil
+        if let handle = socketHandle.take() {
+            handle.release()
         }
     }
 }
@@ -2848,11 +2847,39 @@ extension SystemSocket {
 
 // Strong-reference holder bridged through an opaque pointer so the C-convention
 // TCPMetadata callbacks can reach back to the SystemSocket. The protocol owns
-// the box's lifetime via Unmanaged.passRetained / .release in setup/teardown.
+// the box's lifetime through a RetainedSocketHandle, created in setup and
+// released in teardown.
 @available(Network 0.1.0, *)
 private final class SocketHandleBox {
     let socket: SystemSocket
     init(socket: SystemSocket) { self.socket = socket }
+
+    /// The box that `handle` stands for, without taking ownership of it.
+    ///
+    /// `handle` must be nil or the pointer of a `RetainedSocketHandle` that has not been released yet.
+    static func borrowing(_ handle: UnsafeMutableRawPointer?) -> SocketHandleBox? {
+        guard let handle = unsafe handle else { return nil }
+        return unsafe Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    }
+}
+
+/// An opaque pointer to a `SocketHandleBox` that owns one retain on it, until `release()`.
+// SAFETY: `init` takes one retain on the box and `release()` gives it back. The handle is `~Copyable` and
+// `release()` consumes it, so the retain cannot be duplicated or given back twice. A handle dropped without
+// `release()` only leaks the box. Copies of `pointer` must not be used after `release()`:
+// `releaseSocketHandle()` drops the TCP metadata's copy before it calls `release()`.
+@available(Network 0.1.0, *)
+@safe
+private struct RetainedSocketHandle: ~Copyable {
+    fileprivate let pointer: UnsafeMutableRawPointer
+
+    init(retaining box: SocketHandleBox) {
+        unsafe self.pointer = UnsafeMutableRawPointer(Unmanaged.passRetained(box).toOpaque())
+    }
+
+    consuming func release() {
+        unsafe Unmanaged<SocketHandleBox>.fromOpaque(pointer).release()
+    }
 }
 
 // These report the bytes waiting to be read (SO_NREAD) and the bytes still in the send buffer
@@ -2861,8 +2888,7 @@ private final class SocketHandleBox {
 // holds. The callbacks run off the context queue and can't read incomingFrames safely.
 @available(Network 0.1.0, *)
 private let socketGetUnreadByteCount: @convention(c) (UnsafeMutableRawPointer?) -> UInt32 = { handle in
-    guard let handle else { return 0 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return 0 }
     #if canImport(Darwin)
     return (try? box.socket.getSocketOption(level: SOL_SOCKET, name: SO_NREAD, defaultValue: UInt32(0))) ?? 0
     #else
@@ -2872,8 +2898,7 @@ private let socketGetUnreadByteCount: @convention(c) (UnsafeMutableRawPointer?) 
 
 @available(Network 0.1.0, *)
 private let socketGetUnsentByteCount: @convention(c) (UnsafeMutableRawPointer?) -> UInt32 = { handle in
-    guard let handle else { return 0 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return 0 }
     #if canImport(Darwin)
     return (try? box.socket.getSocketOption(level: SOL_SOCKET, name: SO_NWRITE, defaultValue: UInt32(0))) ?? 0
     #else
@@ -2888,8 +2913,7 @@ private let socketResetKeepalives: @convention(c) (UnsafeMutableRawPointer?, Boo
     count,
     idleTime,
     interval in
-    guard let handle else { return -1 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return -1 }
     do {
         try box.socket.setKeepalive(enabled: enabled, idleTime: idleTime, interval: interval, count: count)
         return 0
@@ -2900,8 +2924,7 @@ private let socketResetKeepalives: @convention(c) (UnsafeMutableRawPointer?, Boo
 
 @available(Network 0.1.0, *)
 private let socketSetNoDelay: @convention(c) (UnsafeMutableRawPointer?, Bool) -> Int32 = { handle, enabled in
-    guard let handle else { return -1 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return -1 }
     do {
         try box.socket.setNoDelay(enabled)
         return 0
@@ -2912,8 +2935,7 @@ private let socketSetNoDelay: @convention(c) (UnsafeMutableRawPointer?, Bool) ->
 
 @available(Network 0.1.0, *)
 private let socketSetNoPush: @convention(c) (UnsafeMutableRawPointer?, Bool) -> Int32 = { handle, enabled in
-    guard let handle else { return -1 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return -1 }
     #if canImport(Darwin)
     do {
         try box.socket.setNoPush(enabled)
@@ -2930,8 +2952,7 @@ private let socketSetNoPush: @convention(c) (UnsafeMutableRawPointer?, Bool) -> 
 // The public SDK doesn't declare the no-wake-from-sleep option, so the public package can't set it.
 @available(Network 0.1.0, *)
 private let socketSetNoWakeFromSleep: @convention(c) (UnsafeMutableRawPointer?, Bool) -> Int32 = { handle, enabled in
-    guard let handle else { return -1 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return -1 }
     #if NETWORK_PRIVATE && !NETWORK_DRIVERKIT
     do {
         try box.socket.setNoWakeFromSleep(enabled)
@@ -2948,8 +2969,7 @@ private let socketSetNoWakeFromSleep: @convention(c) (UnsafeMutableRawPointer?, 
 
 @available(Network 0.1.0, *)
 private let socketSetMaxPacingRate: @convention(c) (UnsafeMutableRawPointer?, UInt64) -> Int32 = { handle, rate in
-    guard let handle else { return -1 }
-    let box = Unmanaged<SocketHandleBox>.fromOpaque(handle).takeUnretainedValue()
+    guard let box = unsafe SocketHandleBox.borrowing(handle) else { return -1 }
     #if canImport(Glibc)
     do {
         try box.socket.setSocketOption(
