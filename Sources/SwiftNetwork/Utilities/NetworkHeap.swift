@@ -170,12 +170,12 @@ extension NetworkHeap where Element: ~Copyable {
         // FIXME: When you can use https://github.com/swiftlang/swift/pull/84180,
         // do so.
         unsafeAddress {
-            storage.span.withUnsafeBufferPointer { $0.baseAddress! + position }
+            storage.span.withUnsafeBufferPointer { unsafe $0.baseAddress! + position }
         }
         @inline(always)
         unsafeMutableAddress {
             var span = storage.mutableSpan
-            return span.withUnsafeMutableBufferPointer { $0.baseAddress! + position }
+            return span.withUnsafeMutableBufferPointer { unsafe $0.baseAddress! + position }
         }
     }
 

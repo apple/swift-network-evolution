@@ -73,21 +73,21 @@ extension IPv6Address {
     /// Whether this is a 6to4 address (`2002::/16`).
     var is6to4: Bool {
         var firstChunk = self.address.0
-        return withUnsafeBytes(of: &firstChunk) { $0[0] == 0x20 && $0[1] == 0x02 }
+        return withUnsafeBytes(of: &firstChunk) { unsafe $0[0] == 0x20 && $0[1] == 0x02 }
     }
 
     /// Whether this is a Teredo address (`2001:0000::/32`).
     var isTeredo: Bool {
         var firstChunk = self.address.0
         return withUnsafeBytes(of: &firstChunk) {
-            $0[0] == 0x20 && $0[1] == 0x01 && $0[2] == 0x00 && $0[3] == 0x00
+            unsafe $0[0] == 0x20 && $0[1] == 0x01 && $0[2] == 0x00 && $0[3] == 0x00
         }
     }
 
     /// Whether this is a unique local address (`fc00::/7`).
     var isUniqueLocal: Bool {
         var firstChunk = self.address.0
-        return withUnsafeBytes(of: &firstChunk) { ($0[0] & 0xfe) == 0xfc }
+        return withUnsafeBytes(of: &firstChunk) { unsafe ($0[0] & 0xfe) == 0xfc }
     }
 
     /// Whether this is an IPv4-compatible address (`::/96`), which excludes the unspecified
@@ -99,7 +99,7 @@ extension IPv6Address {
     /// Whether this is a 6bone address (`3ffe::/16`).
     var is6bone: Bool {
         var firstChunk = self.address.0
-        return withUnsafeBytes(of: &firstChunk) { $0[0] == 0x3f && $0[1] == 0xfe }
+        return withUnsafeBytes(of: &firstChunk) { unsafe $0[0] == 0x3f && $0[1] == 0xfe }
     }
 
     /// The RFC 6724 precedence of this address.
@@ -127,7 +127,7 @@ extension IPv6Address {
         if isSiteLocal { return .siteLocal }
         guard isMulticast else { return .global }
         // A multicast address carries its scope in the low nibble of the second byte.
-        return withUnsafeBytes(of: address) { RFC6724Scope(rawValue: Int($0[1] & 0x0f)) ?? .global }
+        return withUnsafeBytes(of: address) { unsafe RFC6724Scope(rawValue: Int($0[1] & 0x0f)) ?? .global }
     }
 }
 

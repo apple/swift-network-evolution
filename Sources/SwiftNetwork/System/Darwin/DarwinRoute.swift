@@ -81,11 +81,11 @@ internal enum SystemRoute {
             var ipv6Addr = sockaddr_in6()
             ipv6Addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
             ipv6Addr.sin6_family = sa_family_t(AF_INET6)
-            ipv6Addr.sin6_addr.__u6_addr.__u6_addr32 = v6Address.address
+            unsafe ipv6Addr.sin6_addr.__u6_addr.__u6_addr32 = v6Address.address
             ipv6Addr.sin6_scope_id = scopedIndex
             dstSockArr = withUnsafePointer(to: ipv6Addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    $0.pointee
+                unsafe $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    unsafe $0.pointee
                 }
             }
             precondition(dstSockArr.sa_len >= MemoryLayout<sockaddr_in6>.size, "Route: sockaddr_in6 size check failed")
@@ -96,8 +96,8 @@ internal enum SystemRoute {
             ipv4Addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             ipv4Addr.sin_addr = in_addr(s_addr: v4Address.address)
             dstSockArr = withUnsafePointer(to: ipv4Addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    $0.pointee
+                unsafe $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    unsafe $0.pointee
                 }
             }
             precondition(dstSockArr.sa_len >= MemoryLayout<sockaddr_in>.size, "Route: sockaddr_in size check failed")
@@ -131,17 +131,17 @@ internal enum SystemRoute {
         withUnsafeBytes(
             of: &header,
             {
-                buffer.append(contentsOf: $0)
+                unsafe buffer.append(contentsOf: $0)
             }
         )
         withUnsafeBytes(
             of: &dstSockArr,
             {
-                buffer.append(contentsOf: $0)
+                unsafe buffer.append(contentsOf: $0)
             }
         )
         let writeResult = try buffer.withUnsafeBytes { pointer in
-            try socket.platformWrite(buffer: pointer.baseAddress!, size: Int(header.rtm_msglen))
+            unsafe try socket.platformWrite(buffer: pointer.baseAddress!, size: Int(header.rtm_msglen))
         }
         // When scoping rtm_index to an index, ESRCH No such process is returned but the correct routing message is present still
         if writeResult < 0 && errno == EINVAL {
@@ -149,11 +149,11 @@ internal enum SystemRoute {
             return ifIndex
         }
         return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: bufferLength) { pointer -> UInt32 in
-            let bytesRead = try socket.platformRead(buffer: pointer.baseAddress!, size: bufferLength)
+            let bytesRead = unsafe try socket.platformRead(buffer: pointer.baseAddress!, size: bufferLength)
             let rtMessageHeaderSize = MemoryLayout<rt_msghdr>.size
             if bytesRead > rtMessageHeaderSize {
                 guard
-                    let readHeader = SafeAccess.loadCStructure(
+                    let readHeader = unsafe SafeAccess.loadCStructure(
                         buffer: UnsafeRawBufferPointer(pointer),
                         type: rt_msghdr.self
                     )

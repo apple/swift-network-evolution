@@ -70,11 +70,11 @@ public struct NAT64Prefix: Hashable, CustomDebugStringConvertible, Sendable {
         var bytes: [16 of UInt8] = .init(repeating: 0)
         withUnsafeBytes(of: address.address) { src in
             withUnsafeMutableBytes(of: &bytes) { dst in
-                dst.copyBytes(from: src.prefix(Int(length.rawValue)))
+                unsafe dst.copyBytes(from: src.prefix(Int(length.rawValue)))
             }
         }
         self.address = withUnsafeBytes(of: &bytes) {
-            IPv6Address($0.loadUnaligned(as: (UInt32, UInt32, UInt32, UInt32).self))
+            unsafe IPv6Address($0.loadUnaligned(as: (UInt32, UInt32, UInt32, UInt32).self))
         }
     }
 
@@ -112,19 +112,19 @@ extension IPv6Address {
         let offsets = prefix.length.ipv4ByteOffsets
         withUnsafeBytes(of: ipv4.address) { v4 in
             withUnsafeMutableBytes(of: &v6) { dst in
-                dst[offsets[0]] = v4[0]
-                dst[offsets[1]] = v4[1]
-                dst[offsets[2]] = v4[2]
-                dst[offsets[3]] = v4[3]
+                unsafe dst[offsets[0]] = v4[0]
+                unsafe dst[offsets[1]] = v4[1]
+                unsafe dst[offsets[2]] = v4[2]
+                unsafe dst[offsets[3]] = v4[3]
                 // Prefix bytes overwrite v6[0..<length]; ipv4ByteOffsets always places IPv4 bytes
                 // at positions >= length, so the prefix copy never overwrites an IPv4 byte.
                 withUnsafeBytes(of: prefix.address.address) { src in
-                    dst.copyBytes(from: src.prefix(Int(prefix.length.rawValue)))
+                    unsafe dst.copyBytes(from: src.prefix(Int(prefix.length.rawValue)))
                 }
             }
         }
         return withUnsafeBytes(of: &v6) {
-            IPv6Address($0.loadUnaligned(as: (UInt32, UInt32, UInt32, UInt32).self))
+            unsafe IPv6Address($0.loadUnaligned(as: (UInt32, UInt32, UInt32, UInt32).self))
         }
     }
 
@@ -134,7 +134,7 @@ extension IPv6Address {
         let byteCount = Int(prefix.length.rawValue)
         let prefixMatches = withUnsafeBytes(of: self.address) { v6 in
             withUnsafeBytes(of: prefix.address.address) { p in
-                v6.prefix(byteCount).elementsEqual(p.prefix(byteCount))
+                unsafe v6.prefix(byteCount).elementsEqual(p.prefix(byteCount))
             }
         }
         guard prefixMatches else { return nil }
@@ -142,14 +142,14 @@ extension IPv6Address {
         var v4: [4 of UInt8] = .init(repeating: 0)
         withUnsafeBytes(of: self.address) { v6 in
             withUnsafeMutableBytes(of: &v4) { dst in
-                dst[0] = v6[offsets[0]]
-                dst[1] = v6[offsets[1]]
-                dst[2] = v6[offsets[2]]
-                dst[3] = v6[offsets[3]]
+                unsafe dst[0] = v6[offsets[0]]
+                unsafe dst[1] = v6[offsets[1]]
+                unsafe dst[2] = v6[offsets[2]]
+                unsafe dst[3] = v6[offsets[3]]
             }
         }
         return withUnsafeBytes(of: &v4) {
-            IPv4Address($0.loadUnaligned(as: UInt32.self))
+            unsafe IPv4Address($0.loadUnaligned(as: UInt32.self))
         }
     }
 }

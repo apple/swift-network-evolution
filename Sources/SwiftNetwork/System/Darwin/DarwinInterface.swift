@@ -73,7 +73,7 @@ internal enum SystemInterface {
                 case .flags: Constants.SIOCGIFFLAGS
                 case .functionalType: Constants.SIOCGIFFUNCTIONALTYPE
                 }
-            try unsafe System.ioctl(fd: socket, request: CUnsignedLong(request), ptr: &ifr)
+            unsafe try System.ioctl(fd: socket, request: CUnsignedLong(request), ptr: &ifr)
             #endif
         }
         switch query {
@@ -173,7 +173,7 @@ internal enum SystemInterface {
             throw NetworkError.posix(EIO)
         }
         let name = try String(unsafeUninitializedCapacity: Int(Constants.IFXNAMSIZ) + 1) { buffer in
-            guard let name = if_indextoname(UInt32(index), buffer.baseAddress) else {
+            guard let name = unsafe if_indextoname(UInt32(index), buffer.baseAddress) else {
                 #if NETWORK_DRIVERKIT
                 let error = get_errno()
                 Logger.interface.error("if_indextoname failed for interface index \(index): \(error)")
@@ -188,7 +188,7 @@ internal enum SystemInterface {
                 }
                 #endif
             }
-            return strlen(name)
+            return unsafe strlen(name)
         }
         return name
     }

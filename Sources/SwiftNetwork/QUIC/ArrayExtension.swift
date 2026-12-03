@@ -17,9 +17,9 @@
 extension Array {
     init(copying span: Span<Element>, maxCount: Int) {
         let copyCount = Swift.min(span.count, maxCount)
-        self.init(unsafeUninitializedCapacity: copyCount) { (buffer, count) in
+        unsafe self.init(unsafeUninitializedCapacity: copyCount) { (buffer, count) in
             for i in 0..<copyCount {
-                buffer.initializeElement(at: i, to: span[i])
+                unsafe buffer.initializeElement(at: i, to: span[i])
             }
             count = copyCount
         }

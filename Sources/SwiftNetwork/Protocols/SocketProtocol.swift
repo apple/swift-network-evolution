@@ -275,7 +275,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
     /// socket.
     public func addInitialInboundData(_ bytes: [UInt8], ecn: IPProtocol.ECN? = nil) {
         bytes.withUnsafeBytes { buffer in
-            var frame = Frame(copyBuffer: buffer)
+            var frame = unsafe Frame(copyBuffer: buffer)
             if let ecn, ecn != .nonECT {
                 frame.ecnFlag = ecn
             }
@@ -552,7 +552,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
                 let packetInfo: ReceivedPacketInfo
                 do throws(NetworkError) {
                     #if canImport(Darwin)
-                    (result, packetInfo) = try receiveDatagram(on: socket, into: readBuffer, size: readSize)
+                    (result, packetInfo) = unsafe try receiveDatagram(on: socket, into: readBuffer, size: readSize)
                     #else
                     result = try socket.readIOResult(buffer: readBuffer, size: readSize)
                     packetInfo = ReceivedPacketInfo()
@@ -564,7 +564,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
                 guard case .processed(let bytesRead) = result else {
                     break
                 }
-                var frame = Frame(copyBuffer: UnsafeRawBufferPointer(start: readBuffer, count: bytesRead))
+                var frame = unsafe Frame(copyBuffer: UnsafeRawBufferPointer(start: readBuffer, count: bytesRead))
                 // Set only the values the kernel reported.
                 if let ecn = packetInfo.ecn, ecn != .nonECT {
                     frame.ecnFlag = ecn
@@ -791,14 +791,14 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
         guard let socket else { return .failed(.posix(ENOTCONN)) }
         let length = frame.unclaimedLength
         var send: (UnsafeRawPointer) throws(NetworkError) -> IOResult<Int> = { buffer throws(NetworkError) in
-            try socket.writeIOResult(buffer: buffer, size: length)
+            unsafe try socket.writeIOResult(buffer: buffer, size: length)
         }
         #if canImport(Darwin)
         updateTypeOfService(on: socket, for: frame)
         if let serviceType = frame.serviceClass.networkServiceType {
             // A datagram that isn't best effort carries its service type in a control message.
-            send = { buffer throws(NetworkError) in
-                try self.sendDatagram(on: socket, from: buffer, size: length, serviceType: serviceType)
+            unsafe send = { buffer throws(NetworkError) in
+                unsafe try self.sendDatagram(on: socket, from: buffer, size: length, serviceType: serviceType)
             }
         }
         #endif
@@ -807,11 +807,11 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
         if length == 0 {
             // Writing a zero-length datagram is a valid operation.
             var empty: UInt8 = 0
-            result = Result { () throws(NetworkError) in try send(&empty) }
+            result = Result { () throws(NetworkError) in unsafe try send(&empty) }
         } else if let bytes = frame.bytes {
             bytes.withUnsafeBytes { rawBytes in
                 guard let baseAddress = rawBytes.baseAddress else { return }
-                result = Result { () throws(NetworkError) in try send(baseAddress) }
+                result = Result { () throws(NetworkError) in unsafe try send(baseAddress) }
             }
         }
 
@@ -858,15 +858,15 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
         size: Int,
         serviceType: CInt
     ) throws(NetworkError) -> IOResult<Int> {
-        var iov = iovec(iov_base: UnsafeMutableRawPointer(mutating: buffer), iov_len: size)
-        return try ControlMessages.withServiceType(serviceType) { control, controlLength throws(NetworkError) in
+        var iov = unsafe iovec(iov_base: UnsafeMutableRawPointer(mutating: buffer), iov_len: size)
+        return unsafe try ControlMessages.withServiceType(serviceType) { control, controlLength throws(NetworkError) in
             try withUnsafeMutablePointer(to: &iov) { iovPointer throws(NetworkError) in
-                var message = msghdr()
-                message.msg_iov = iovPointer
-                message.msg_iovlen = 1
-                message.msg_control = control
-                message.msg_controllen = controlLength
-                return try socket.sendmsgIOResult(msgHdr: &message)
+                var message = unsafe msghdr()
+                unsafe message.msg_iov = iovPointer
+                unsafe message.msg_iovlen = 1
+                unsafe message.msg_control = control
+                unsafe message.msg_controllen = controlLength
+                return unsafe try socket.sendmsgIOResult(msgHdr: &message)
             }
         }
     }
@@ -878,21 +878,24 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
         into buffer: UnsafeMutableRawPointer,
         size: Int
     ) throws(NetworkError) -> (IOResult<Int>, ReceivedPacketInfo) {
-        var iov = iovec(iov_base: buffer, iov_len: size)
+        var iov = unsafe iovec(iov_base: buffer, iov_len: size)
         let controlSize = 128
         return try withUnsafeTemporaryAllocation(byteCount: controlSize, alignment: 8) {
             control throws(NetworkError) -> (IOResult<Int>, ReceivedPacketInfo) in
             try withUnsafeMutablePointer(to: &iov) {
                 iovPointer throws(NetworkError) -> (IOResult<Int>, ReceivedPacketInfo) in
-                var message = msghdr()
-                message.msg_iov = iovPointer
-                message.msg_iovlen = 1
-                message.msg_control = control.baseAddress
-                message.msg_controllen = socklen_t(controlSize)
-                let result = try socket.recvmsgIOResult(msgHdr: &message)
+                var message = unsafe msghdr()
+                unsafe message.msg_iov = iovPointer
+                unsafe message.msg_iovlen = 1
+                unsafe message.msg_control = control.baseAddress
+                unsafe message.msg_controllen = socklen_t(controlSize)
+                let result = unsafe try socket.recvmsgIOResult(msgHdr: &message)
                 guard case .processed = result else { return (result, ReceivedPacketInfo()) }
-                let control = UnsafeRawBufferPointer(start: control.baseAddress, count: Int(message.msg_controllen))
-                return (result, ControlMessages.packetInfo(control))
+                let control = unsafe UnsafeRawBufferPointer(
+                    start: control.baseAddress,
+                    count: Int(message.msg_controllen)
+                )
+                return unsafe (result, ControlMessages.packetInfo(control))
             }
         }
     }
@@ -1357,7 +1360,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
         guard let socket else { return }
         var byte: UInt8 = 0
         let error: CInt = socket.withFileDescriptor { descriptor in
-            recv(descriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 ? errno : 0
+            unsafe recv(descriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 ? errno : 0
         }
         if error != 0 && error != EWOULDBLOCK {
             log.error("Fast Open connect failed: \(error)")
@@ -1686,7 +1689,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
             repeat {
                 let result: IOResult<Int>?
                 do {
-                    result = try socket?.readIOResult(buffer: readBuffer, size: readSize)
+                    result = unsafe try socket?.readIOResult(buffer: readBuffer, size: readSize)
                 } catch let error as NetworkError {
                     fatalError = error
                     break
@@ -1701,7 +1704,9 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
                         // Stream EOF — mark the next frame as connectionComplete.
                         reachedEOF = true
                     } else {
-                        let frame = Frame(copyBuffer: UnsafeRawBufferPointer(start: readBuffer, count: bytesRead))
+                        let frame = unsafe Frame(
+                            copyBuffer: UnsafeRawBufferPointer(start: readBuffer, count: bytesRead)
+                        )
                         incomingFrames.add(frame: frame)
                         counts.receivedBytes += bytesRead
                         receivedAny = true
@@ -2168,7 +2173,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
                 return
             }
             do {
-                result = try socket.write(buffer: baseAddress, size: length)
+                result = unsafe try socket.write(buffer: baseAddress, size: length)
             } catch let error as NetworkError {
                 switch error.domainSpecificError {
                 case .some(let (_, code)):
@@ -2370,14 +2375,14 @@ enum ControlMessages {
         let space = headerLength + aligned(dataLength)
         return try withUnsafeTemporaryAllocation(byteCount: space, alignment: 8) { buffer throws(E) -> R in
             let base = buffer.baseAddress!
-            buffer.initializeMemory(as: UInt8.self, repeating: 0)
+            unsafe buffer.initializeMemory(as: UInt8.self, repeating: 0)
             var header = cmsghdr()
             header.cmsg_len = socklen_t(headerLength + dataLength)
             header.cmsg_level = SOL_SOCKET
             header.cmsg_type = SO_NET_SERVICE_TYPE
-            base.storeBytes(of: header, as: cmsghdr.self)
-            base.storeBytes(of: serviceType, toByteOffset: headerLength, as: CInt.self)
-            return try body(base, socklen_t(space))
+            unsafe base.storeBytes(of: header, as: cmsghdr.self)
+            unsafe base.storeBytes(of: serviceType, toByteOffset: headerLength, as: CInt.self)
+            return unsafe try body(base, socklen_t(space))
         }
     }
 
@@ -2389,7 +2394,7 @@ enum ControlMessages {
         guard let base = control.baseAddress else { return info }
         var offset = 0
         while offset + MemoryLayout<cmsghdr>.size <= control.count {
-            let header = base.loadUnaligned(fromByteOffset: offset, as: cmsghdr.self)
+            let header = unsafe base.loadUnaligned(fromByteOffset: offset, as: cmsghdr.self)
             let length = Int(header.cmsg_len)
             guard length >= headerLength, offset + length <= control.count else { break }
             let dataOffset = offset + headerLength
@@ -2398,9 +2403,9 @@ enum ControlMessages {
             func value() -> Int? {
                 switch dataLength {
                 case MemoryLayout<UInt8>.size:
-                    return Int(base.load(fromByteOffset: dataOffset, as: UInt8.self))
+                    return unsafe Int(base.load(fromByteOffset: dataOffset, as: UInt8.self))
                 case MemoryLayout<CInt>.size:
-                    return Int(base.loadUnaligned(fromByteOffset: dataOffset, as: CInt.self))
+                    return unsafe Int(base.loadUnaligned(fromByteOffset: dataOffset, as: CInt.self))
                 default:
                     return nil
                 }

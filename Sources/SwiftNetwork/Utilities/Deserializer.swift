@@ -216,7 +216,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
                 }
             }
         }
-        value = scratchSpace!.span.bytes.unsafeLoadUnaligned(as: T.self)
+        value = unsafe scratchSpace!.span.bytes.unsafeLoadUnaligned(as: T.self)
     }
 
     /// Reads a fixed-size value across span boundaries, with optional network-to-host byte order conversion.
@@ -243,7 +243,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             try readFragmented(&value)
             return
         }
-        value = currentSpan.unsafeLoadUnaligned(fromByteOffset: cursor, as: T.self)
+        value = unsafe currentSpan.unsafeLoadUnaligned(fromByteOffset: cursor, as: T.self)
         moveCursorUnchecked(length)
     }
 
@@ -323,11 +323,11 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
         #if !NETWORK_EMBEDDED
         return rhs.withUnsafeBytes { rhs in
             guard let lhsBytes = lhs.baseAddress,
-                let rhsBytes = rhs.baseAddress?.advanced(by: rhsOffset)
+                let rhsBytes = unsafe rhs.baseAddress?.advanced(by: rhsOffset)
             else {
                 return false
             }
-            return memcmp(lhsBytes, rhsBytes, count) == 0
+            return unsafe memcmp(lhsBytes, rhsBytes, count) == 0
 
         }
         #else
@@ -347,7 +347,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             try readFragmented(&actual)
             let matches = withUnsafeBytes(of: value) { expectedBytes in
                 withUnsafeBytes(of: actual) { actualBytes in
-                    expectedBytes.elementsEqual(actualBytes)
+                    unsafe expectedBytes.elementsEqual(actualBytes)
                 }
             }
             guard matches else {
@@ -357,7 +357,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
         }
 
         let matches = withUnsafeBytes(of: value) { expectedBytes in
-            Deserializer.valueMatches(lhs: expectedBytes, rhs: currentSpan, rhsOffset: cursor, count: length)
+            unsafe Deserializer.valueMatches(lhs: expectedBytes, rhs: currentSpan, rhsOffset: cursor, count: length)
         }
         guard matches else {
             try invalidate(.validationFailed)
@@ -693,9 +693,9 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             while filled < length {
                 let available = min(remaining, length - filled)
                 if available > 0 {
-                    let source = currentSpan.extracting(unchecked: cursor..<(cursor &+ available))
+                    let source = unsafe currentSpan.extracting(unchecked: cursor..<(cursor &+ available))
                     source.withUnsafeBytes { buffer in
-                        value.append(contentsOf: buffer)
+                        unsafe value.append(contentsOf: buffer)
                     }
                     try moveCursor(available)
                     filled += available
@@ -709,9 +709,9 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             return
         }
 
-        let source = currentSpan.extracting(unchecked: cursor..<(cursor &+ length))
+        let source = unsafe currentSpan.extracting(unchecked: cursor..<(cursor &+ length))
         source.withUnsafeBytes { buffer in
-            value.append(contentsOf: buffer)
+            unsafe value.append(contentsOf: buffer)
         }
         moveCursorUnchecked(length)
     }
@@ -730,11 +730,11 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             let available = min(remaining, length - matched)
             if available > 0 {
                 let matches = value.withUnsafeBytes { expectedBytes in
-                    let slice = UnsafeRawBufferPointer(
+                    let slice = unsafe UnsafeRawBufferPointer(
                         start: expectedBytes.baseAddress! + matched,
                         count: available
                     )
-                    return Deserializer.valueMatches(
+                    return unsafe Deserializer.valueMatches(
                         lhs: slice,
                         rhs: currentSpan,
                         rhsOffset: cursor,
@@ -769,7 +769,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
         }
 
         let matches = value.withUnsafeBytes { expectedBytes in
-            Deserializer.valueMatches(lhs: expectedBytes, rhs: currentSpan, rhsOffset: cursor, count: length)
+            unsafe Deserializer.valueMatches(lhs: expectedBytes, rhs: currentSpan, rhsOffset: cursor, count: length)
         }
         guard matches else {
             try invalidate(.validationFailed)
@@ -789,14 +789,14 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
         while filled < lengthToCopy {
             let available = min(remaining, lengthToCopy - filled)
             if available > 0 {
-                let source = currentSpan.extracting(unchecked: cursor..<(cursor &+ available))
+                let source = unsafe currentSpan.extracting(unchecked: cursor..<(cursor &+ available))
                 source.withUnsafeBytes { fromBuffer in
                     value.withUnsafeMutableBytes { toBuffer in
-                        let dest = UnsafeMutableRawBufferPointer(
+                        let dest = unsafe UnsafeMutableRawBufferPointer(
                             start: toBuffer.baseAddress! + filled,
                             count: available
                         )
-                        dest.copyMemory(from: fromBuffer)
+                        unsafe dest.copyMemory(from: fromBuffer)
                     }
                 }
                 try moveCursor(available)
@@ -833,10 +833,10 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             return
         }
 
-        let source = currentSpan.extracting(unchecked: cursor..<(cursor &+ lengthToCopy))
+        let source = unsafe currentSpan.extracting(unchecked: cursor..<(cursor &+ lengthToCopy))
         source.withUnsafeBytes { fromBuffer in
             value.withUnsafeMutableBytes { toBuffer in
-                toBuffer.copyMemory(from: fromBuffer)
+                unsafe toBuffer.copyMemory(from: fromBuffer)
             }
         }
 
@@ -872,7 +872,7 @@ public struct Deserializer<Factory: DeserializerSpanFactory & ~Copyable & ~Escap
             if remaining > 0 {
                 let source = currentSpan.extracting(droppingFirst: cursor)
                 source.withUnsafeBytes { buffer in
-                    value.append(contentsOf: buffer)
+                    unsafe value.append(contentsOf: buffer)
                 }
                 cursor = currentSpan.byteCount
             }

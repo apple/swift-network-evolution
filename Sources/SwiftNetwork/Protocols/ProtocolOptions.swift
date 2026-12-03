@@ -62,7 +62,7 @@ internal struct LegacyProtocolHandle: Equatable {
 
     /// The handle whose address is `bitPattern`, or nil if the address is zero.
     init?(bitPattern: UInt) {
-        guard let pointer = UnsafeRawPointer(bitPattern: bitPattern) else {
+        guard let pointer = unsafe UnsafeRawPointer(bitPattern: bitPattern) else {
             return nil
         }
         unsafe self.pointer = pointer

@@ -87,11 +87,11 @@ public struct FrameArray: ~Copyable {
         var buffer: UnsafeRawBufferPointer?
         peekFrame(at: index) { frame in
             frame.span?.withUnsafeBufferPointer { bytes in
-                buffer = UnsafeRawBufferPointer(bytes)
+                unsafe buffer = UnsafeRawBufferPointer(bytes)
             }
         }
-        if let buffer {
-            return _overrideLifetime(unsafe RawSpan(_unsafeBytes: buffer), borrowing: self)
+        if let buffer = unsafe buffer {
+            return unsafe _overrideLifetime(unsafe RawSpan(_unsafeBytes: buffer), borrowing: self)
         }
         return nil
     }
