@@ -22,7 +22,7 @@ import Synchronization
 @available(Network 0.1.0, *)
 extension Frame {
     fileprivate mutating func dropOwnership() {
-        self.buffer = .empty
+        unsafe self.buffer = .empty
     }
 }
 

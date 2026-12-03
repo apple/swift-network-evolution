@@ -703,6 +703,9 @@ public struct QUICConnectionProtocol: NetworkProtocol {
 
     // QUICConnectionMetadata -
 
+    // SAFETY: The metadata stores no pointer, only blocks that it retains. The one unsafe type among them is the
+    // pointer parameter of `injectPacketHandler`, so the block is safe to hold and only calling it is unsafe.
+    @safe
     public final class QUICConnectionMetadata: PerProtocolMetadata {
 
         internal var _applicationError: UInt64 = UInt64.max

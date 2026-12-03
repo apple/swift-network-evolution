@@ -30,9 +30,18 @@ internal import Logging
 internal import os
 #endif
 
+// SAFETY: The frame owns its `Buffer` value, but not the memory behind the custom cases, which belongs to the
+// owner or finalizer stored in the case. `buffer` is public, but `Buffer` is `@unsafe`, so every read or write
+// of it is marked where it happens. `~Copyable` keeps the value unique, `finalize(success:)` and
+// `extractBytes()` leave it `.empty`, and `deinit` traps if a frame is dropped unfinalized.
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
+@safe
 public struct Frame: ~Copyable {
+    /// The `customOwner` and `customFinalizer` cases carry a raw buffer pointer that the case does not own: the
+    /// memory belongs to the owner or finalizer stored with it. Keep a `Buffer` only inside its `Frame`, and use the
+    /// pointer only until that frame is finalized.
+    @unsafe
     public enum Buffer: ~Copyable {
         case empty
         case bytes  // Stored in _bytes, a UniqueArray
@@ -101,12 +110,12 @@ public struct Frame: ~Copyable {
     // MARK: - Initializers
 
     init() {
-        self.buffer = .empty
+        unsafe self.buffer = .empty
         self.effectiveBufferLength = 0
     }
 
     public init(customBuffer: UnsafeMutableRawBufferPointer, owner: AnyObject) {
-        self.buffer = unsafe .customOwner(buffer: customBuffer, owner: owner)
+        unsafe self.buffer = .customOwner(buffer: customBuffer, owner: owner)
         self.effectiveBufferLength = self.bufferLength
     }
 
@@ -114,28 +123,28 @@ public struct Frame: ~Copyable {
         buffer: UnsafeMutableRawBufferPointer,
         finalizer: @escaping (UnsafeMutableRawBufferPointer) -> Void
     ) {
-        self.buffer = unsafe .customFinalizer(buffer: buffer, finalizer: finalizer)
+        unsafe self.buffer = .customFinalizer(buffer: buffer, finalizer: finalizer)
         self.effectiveBufferLength = self.bufferLength
     }
 
     public init(copyBuffer: [UInt8]) {
         self._bytes = .init(minimumCapacity: copyBuffer.count)
         self._bytes.append(copying: copyBuffer.span)
-        self.buffer = .bytes
+        unsafe self.buffer = .bytes
         self.effectiveBufferLength = self.bufferLength
     }
 
     public init(copyBuffer: Span<UInt8>) {
         self._bytes = .init(minimumCapacity: copyBuffer.count)
         self._bytes.append(copying: copyBuffer)
-        self.buffer = .bytes
+        unsafe self.buffer = .bytes
         self.effectiveBufferLength = self.bufferLength
     }
 
     init(copyBuffer: UnsafeRawBufferPointer) {
         self._bytes = .init(minimumCapacity: copyBuffer.count)
         unsafe self._bytes.append(copying: copyBuffer)
-        self.buffer = .bytes
+        unsafe self.buffer = .bytes
         self.effectiveBufferLength = self.bufferLength
     }
 
@@ -146,7 +155,7 @@ public struct Frame: ~Copyable {
             count = 0
         }
         self._bytes = .init(repeating: 0, count: count)
-        self.buffer = .bytes
+        unsafe self.buffer = .bytes
         self.effectiveBufferLength = self.bufferLength
     }
 
@@ -156,12 +165,12 @@ public struct Frame: ~Copyable {
     /// bytes out of one frame and put them into another without copying.
     public init(bytes: consuming UniqueArray<UInt8>) {
         self._bytes = bytes
-        self.buffer = .bytes
+        unsafe self.buffer = .bytes
         self.effectiveBufferLength = self.bufferLength
     }
 
     deinit {
-        guard case .empty = buffer else {
+        guard case .empty = unsafe buffer else {
             preconditionFailure("Frame was released without being finalized")
         }
     }
@@ -181,7 +190,7 @@ public struct Frame: ~Copyable {
         @_lifetime(borrow self)
         get {
             guard isValid else { return nil }
-            switch buffer {
+            switch unsafe buffer {
             case .bytes:
                 return _bytes.span.extracting(startOffset..<(effectiveBufferLength &- endOffset))
             default:
@@ -200,7 +209,7 @@ public struct Frame: ~Copyable {
         @_lifetime(borrow self)
         get {
             guard isValid else { return nil }
-            switch buffer {
+            switch unsafe buffer {
             case .bytes:
                 return _bytes.span.extracting(startOffset..<(effectiveBufferLength - endOffset)).bytes
             default:
@@ -218,7 +227,7 @@ public struct Frame: ~Copyable {
         @_lifetime(&self)
         mutating get {
             guard isValid else { return nil }
-            switch buffer {
+            switch unsafe buffer {
             case .bytes:
                 let start = startOffset
                 let end = effectiveBufferLength - endOffset
@@ -238,7 +247,7 @@ public struct Frame: ~Copyable {
     @inline(always)
     var allBytes: RawSpan? {
         guard isValid else { return nil }
-        switch buffer {
+        switch unsafe buffer {
         case .bytes:
             return _bytes.span.bytes
         default:
@@ -250,7 +259,7 @@ public struct Frame: ~Copyable {
     }
 
     public var bufferLength: Int {
-        switch buffer {
+        switch unsafe buffer {
         case .bytes:
             return _bytes.count
         default:
@@ -267,7 +276,7 @@ public struct Frame: ~Copyable {
     @inline(always)
     var firstUnclaimedByteIsZero: Bool {
         guard isValid, unclaimedLength > 0 else { return false }
-        switch buffer {
+        switch unsafe buffer {
         case .empty:
             return false
         case .bytes:
@@ -282,7 +291,7 @@ public struct Frame: ~Copyable {
     // Only unclaimed bytes in frame, for unsafe types
     @usableFromInline
     var unsafeUnclaimedBuffer: UnsafeMutableRawBufferPointer? {
-        switch buffer {
+        switch unsafe buffer {
         case .empty:
             return nil
         case .bytes:
@@ -303,7 +312,7 @@ public struct Frame: ~Copyable {
     // All bytes in frame, including claimed bytes, for unsafe types
     @usableFromInline
     var unsafeBuffer: UnsafeMutableRawBufferPointer? {
-        switch buffer {
+        switch unsafe buffer {
         case .empty:
             return nil
         case .bytes:
@@ -317,13 +326,13 @@ public struct Frame: ~Copyable {
 
     @inline(always)
     public var isValid: Bool {
-        switch buffer {
+        switch unsafe buffer {
         default: return true
         }
     }
 
     var bufferTypeDescription: String {
-        switch buffer {
+        switch unsafe buffer {
         case .empty: return "empty"
         case .bytes: return "bytes"
         case .customOwner: return "customOwner"
@@ -402,7 +411,7 @@ public struct Frame: ~Copyable {
         if endOffset > 0 {
             var unsafeBuffer: UnsafeMutableRawBufferPointer?
             var accessBytes = false
-            switch buffer {
+            switch unsafe buffer {
             case .bytes:
                 accessBytes = true
             default:
@@ -451,7 +460,7 @@ public struct Frame: ~Copyable {
     }
 
     private mutating func ensureStorageAsBytes() {
-        switch buffer {
+        switch unsafe buffer {
         case .bytes:
             // Already stored as bytes!
             return
@@ -464,7 +473,7 @@ public struct Frame: ~Copyable {
             unsafe _bytes.append(copying: unsafeUnclaimedBuffer)
         }
         finalizeBufferOnly(success: true)
-        buffer = .bytes
+        unsafe buffer = .bytes
         startOffset = 0
         endOffset = 0
         effectiveBufferLength = _bytes.count
@@ -473,7 +482,7 @@ public struct Frame: ~Copyable {
     // Copies if necessary into local storage. Custom owner bytes is allowed.
     // This may lose any claimed bytes.
     mutating func takeOwnershipOfBytes() {
-        switch buffer {
+        switch unsafe buffer {
         case .bytes:
             // Already owned bytes!
             return
@@ -497,7 +506,7 @@ public struct Frame: ~Copyable {
         let effectiveBufferLength = self.effectiveBufferLength
         var extractedBytes = UniqueArray<UInt8>()
         swap(&_bytes, &extractedBytes)
-        buffer = .empty
+        unsafe buffer = .empty
 
         if extractedBytes.count > effectiveBufferLength {
             extractedBytes.removeLast(extractedBytes.count - effectiveBufferLength)
@@ -510,7 +519,7 @@ public struct Frame: ~Copyable {
     }
 
     private mutating func finalizeBufferOnly(success: Bool) {
-        switch buffer {
+        switch unsafe buffer {
         case .empty:
             // Already empty!
             break
@@ -521,7 +530,7 @@ public struct Frame: ~Copyable {
         case .customFinalizer(let buffer, let finalizer):
             unsafe finalizer(buffer)
         }
-        self.buffer = .empty
+        unsafe self.buffer = .empty
     }
 
     public mutating func finalize(success: Bool) {
