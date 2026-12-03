@@ -2296,10 +2296,8 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
         let box = SocketHandleBox(socket: socket)
         let handle = RetainedSocketHandle(retaining: box)
         let metadata = TCPProtocol.TCPMetadata()
-        metadata.handle = unsafe handle.pointer
-        socketHandle = consume handle
-
-        metadata.callbacks = TCPProtocol.TCPMetadata.TCPOptionCallbacks(
+        metadata.callbacks = unsafe TCPProtocol.TCPMetadata.TCPOptionCallbacks(
+            handle: handle.pointer,
             get_receive_buffer_size: socketGetUnreadByteCount,
             get_send_buffer_size: socketGetUnsentByteCount,
             reset_keepalives: socketResetKeepalives,
@@ -2308,6 +2306,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
             set_no_wake_from_sleep: socketSetNoWakeFromSleep,
             set_max_pacing_rate: socketSetMaxPacingRate
         )
+        socketHandle = consume handle
         protocolMetadata = ProtocolMetadata<TCPProtocol>(
             protocolIdentifier: TCPProtocol.identifier,
             perProtocolMetadata: metadata,
@@ -2317,7 +2316,6 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
 
     private func releaseSocketHandle() {
         if let perMetadata = protocolMetadata?.perProtocolMetadata {
-            perMetadata.handle = nil
             perMetadata.callbacks = nil
         }
         protocolMetadata = nil
