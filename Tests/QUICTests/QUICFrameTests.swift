@@ -31,7 +31,7 @@ extension Frame {
     var allBytesCopy: [UInt8]? {
         guard let allBytes = self.allBytes else { return nil }
         return allBytes.withUnsafeBytes { buffer in
-            [UInt8](buffer)
+            unsafe [UInt8](buffer)
         }
     }
 }

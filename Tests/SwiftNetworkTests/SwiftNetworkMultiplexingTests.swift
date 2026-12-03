@@ -160,10 +160,10 @@ final class SwiftNetworkMultiplexingTests: NetTestCase {
                 return
             }
 
-            let expectedPacketData = outputMessage.withUnsafeBytes { [UInt8]($0) }
+            let expectedPacketData = outputMessage.withUnsafeBytes { unsafe [UInt8]($0) }
             XCTAssertEqual(lastPacketData, expectedPacketData, "Failed to generate expected multiplexed output packet")
 
-            let inputPacketData = inputMessage.withUnsafeBytes { [UInt8]($0) }
+            let inputPacketData = inputMessage.withUnsafeBytes { unsafe [UInt8]($0) }
             lowerHarness.setNextInboundPacket(inputPacketData)
 
             let readApplicationBytes = upperHarness1.read()
@@ -172,7 +172,7 @@ final class SwiftNetworkMultiplexingTests: NetTestCase {
                 return
             }
 
-            let readApplicationData = readApplicationBytes.withUnsafeBytes { [UInt8]($0) }
+            let readApplicationData = readApplicationBytes.withUnsafeBytes { unsafe [UInt8]($0) }
             XCTAssertEqual(inputPacketData, readApplicationData, "Failed to read expected multiplexed input data")
 
             // Reading the datagram serviced it once. The read that found nothing more must not service

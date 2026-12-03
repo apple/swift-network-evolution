@@ -92,7 +92,7 @@ final class SwiftNetworkChecksumTests: NetTestCase {
             4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
         ]
         let expectedValue = UInt16(32864)
-        let checksum = buffer.withUnsafeBytes { $0.checksum16() }
+        let checksum = buffer.withUnsafeBytes { unsafe $0.checksum16() }
         XCTAssertEqual(checksum, expectedValue, "Checksum didn't match (\(checksum) != \(expectedValue))")
     }
 
@@ -100,28 +100,28 @@ final class SwiftNetworkChecksumTests: NetTestCase {
         var string: String =
             "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Quisque ultrices maximus ipsum, id placerat ante gravida in. Nullam velit orci, imperdiet at magna consequat, faucibus sagittis urna. Sed nibh dui, vulputate at malesuada interdum, dictum a eros. Aliquam erat volutpat. Mauris molestie, est nec varius lobortis, eros ante accumsan elit, sed molestie velit enim sit amet magna. Donec sed ligula lacinia nisi ullamcorper pretium. Mauris tincidunt gravida quam luctus convallis. Integer non ex ac augue blandit pellentesque eget quis neque. Ut ligula velit, interdum a rutrum sit amet, mattis eget odio. Nam rhoncus eros eget lectus hendrerit, vel mollis odio interdum. Quisque eget pretium dolor. Duis volutpat nisl a porttitor commodo. Pellentesque ultricies lorem posuere mauris porttitor auctor. Pellentesque habitant morbi tristique senectus et netus et malesuada fames ac turpis egestas. Nunc ipsum nisl, sollicitudin efficitur aliquet vulputate, iaculis nec urna. Vivamus efficitur accumsan fringilla. Quisque venenatis, tellus semper mattis efficitur, libero tellus eleifend sapien, commodo semper urna tortor non nibh."
         let expectedValue = UInt16(22664)
-        let checksum = string.withUTF8 { $0.withUnsafeBytes { $0.checksum16() } }
+        let checksum = string.withUTF8 { unsafe $0.withUnsafeBytes { unsafe $0.checksum16() } }
         XCTAssertEqual(checksum, expectedValue, "Checksum didn't match (\(checksum) != \(expectedValue))")
     }
 
     func testChecksum16EmptyBuffer() {
         let buffer: [UInt8] = []
         let expectedValue = UInt16(0)
-        let checksum = buffer.withUnsafeBytes { $0.checksum16() }
+        let checksum = buffer.withUnsafeBytes { unsafe $0.checksum16() }
         XCTAssertEqual(checksum, expectedValue, "Checksum didn't match (\(checksum) != \(expectedValue))")
     }
 
     func testChecksum16SingleByte() {
         let buffer: [UInt8] = [0xAB]
         let expectedValue = UInt16(0x00AB)
-        let checksum = buffer.withUnsafeBytes { $0.checksum16() }
+        let checksum = buffer.withUnsafeBytes { unsafe $0.checksum16() }
         XCTAssertEqual(checksum, expectedValue, "Checksum didn't match (\(checksum) != \(expectedValue))")
     }
 
     func testChecksum16SingleWord() {
         let buffer: [UInt8] = [0x12, 0x34]
         let expectedValue = UInt16(0x3412)
-        let checksum = buffer.withUnsafeBytes { $0.checksum16() }
+        let checksum = buffer.withUnsafeBytes { unsafe $0.checksum16() }
         XCTAssertEqual(checksum, expectedValue, "Checksum didn't match (\(checksum) != \(expectedValue))")
     }
 
@@ -129,14 +129,14 @@ final class SwiftNetworkChecksumTests: NetTestCase {
         // This makes sure that the remainder calculates
         let buffer: [UInt8] = [0x01, 0x02, 0x03]
         let expectedValue = UInt16(0x0204)
-        let checksum = buffer.withUnsafeBytes { $0.checksum16() }
+        let checksum = buffer.withUnsafeBytes { unsafe $0.checksum16() }
         XCTAssertEqual(checksum, expectedValue, "Checksum didn't match (\(checksum) != \(expectedValue))")
     }
 
     func testChecksum16evenAllOnesFoldsToUInt16Max() {
         let buffer: [UInt8] = Array(repeating: 0xFF, count: 8)
         let expectedValue = UInt16(0xFFFF)
-        let checksum = buffer.withUnsafeBytes { $0.checksum16() }
+        let checksum = buffer.withUnsafeBytes { unsafe $0.checksum16() }
         XCTAssertEqual(checksum, expectedValue, "Checksum didn't match (\(checksum) != \(expectedValue))")
         XCTAssertEqual(checksum, UInt16.max, "Checksum didn't match (\(checksum) != \(UInt16.max))")
     }
@@ -145,21 +145,21 @@ final class SwiftNetworkChecksumTests: NetTestCase {
         // The double fold lands on a 0x00FF
         let buffer: [UInt8] = Array(repeating: 0xFF, count: 9)
         let expectedValue = UInt16(0x00FF)
-        let checksum = buffer.withUnsafeBytes { $0.checksum16() }
+        let checksum = buffer.withUnsafeBytes { unsafe $0.checksum16() }
         XCTAssertEqual(checksum, expectedValue, "Checksum didn't match (\(checksum) != \(expectedValue))")
     }
 
     func testChecksum16AllZeros() {
         let buffer: [UInt8] = Array(repeating: 0x00, count: 16)
         let expectedValue = UInt16(0)
-        let checksum = buffer.withUnsafeBytes { $0.checksum16() }
+        let checksum = buffer.withUnsafeBytes { unsafe $0.checksum16() }
         XCTAssertEqual(checksum, expectedValue, "Checksum didn't match (\(checksum) != \(expectedValue))")
     }
 
     func testChecksum16MixedOddLength() {
         let buffer: [UInt8] = [0xDE, 0xAD, 0xBE, 0xEF, 0x01]
         let expectedValue = UInt16(0x9D9E)
-        let checksum = buffer.withUnsafeBytes { $0.checksum16() }
+        let checksum = buffer.withUnsafeBytes { unsafe $0.checksum16() }
         XCTAssertEqual(checksum, expectedValue, "Checksum didn't match (\(checksum) != \(expectedValue))")
     }
 
@@ -169,8 +169,8 @@ final class SwiftNetworkChecksumTests: NetTestCase {
         var sum: UInt64 = 0
         var offset = 0
         while offset < buffer.count {
-            let pair: (UInt8, UInt8) = (buffer[offset], offset + 1 < buffer.count ? buffer[offset + 1] : 0)
-            sum += UInt64(withUnsafeBytes(of: pair) { $0.loadUnaligned(as: UInt16.self) })
+            let pair: (UInt8, UInt8) = unsafe (buffer[offset], offset + 1 < buffer.count ? buffer[offset + 1] : 0)
+            sum += UInt64(withUnsafeBytes(of: pair) { unsafe $0.loadUnaligned(as: UInt16.self) })
             offset += 2
         }
         while sum > 0xffff {
@@ -193,9 +193,9 @@ final class SwiftNetworkChecksumTests: NetTestCase {
             bytes.withUnsafeBytes { storage in
                 for offset in 0..<16 {
                     for length in lengths {
-                        let buffer = UnsafeRawBufferPointer(rebasing: storage[offset..<(offset + length)])
-                        let expectedValue = wordByWordChecksum(buffer)
-                        let checksum = buffer.checksum16()
+                        let buffer = unsafe UnsafeRawBufferPointer(rebasing: storage[offset..<(offset + length)])
+                        let expectedValue = unsafe wordByWordChecksum(buffer)
+                        let checksum = unsafe buffer.checksum16()
                         XCTAssertEqual(
                             checksum,
                             expectedValue,
@@ -211,19 +211,19 @@ final class SwiftNetworkChecksumTests: NetTestCase {
         // A sum of 150,000 words of 0xffff overflows 32 bits; the carries must still be folded back in, or the
         // result is no longer 0xffff.
         let even = [UInt8](repeating: 0xff, count: 300_000)
-        let evenChecksum = even.withUnsafeBytes { $0.checksum16() }
+        let evenChecksum = even.withUnsafeBytes { unsafe $0.checksum16() }
         XCTAssertEqual(evenChecksum, 0xffff, "Checksum didn't match (\(evenChecksum) != \(UInt16(0xffff)))")
 
         let odd = [UInt8](repeating: 0xff, count: 300_001)
-        let oddChecksum = odd.withUnsafeBytes { $0.checksum16() }
+        let oddChecksum = odd.withUnsafeBytes { unsafe $0.checksum16() }
         XCTAssertEqual(oddChecksum, 0x00ff, "Checksum didn't match (\(oddChecksum) != \(UInt16(0x00ff)))")
     }
 
     func testChecksum16OrderIndependent() {
         let buffer: [UInt8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
         let reordered: [UInt8] = [0x07, 0x08, 0x03, 0x04, 0x01, 0x02, 0x05, 0x06]
-        let checksum = buffer.withUnsafeBytes { $0.checksum16() }
-        let reorderedChecksum = reordered.withUnsafeBytes { $0.checksum16() }
+        let checksum = buffer.withUnsafeBytes { unsafe $0.checksum16() }
+        let reorderedChecksum = reordered.withUnsafeBytes { unsafe $0.checksum16() }
         XCTAssertEqual(
             checksum,
             reorderedChecksum,

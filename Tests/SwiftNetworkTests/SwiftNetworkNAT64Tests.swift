@@ -195,7 +195,7 @@ final class NAT64AddressTests: NetTestCase {
 
     func testWellKnownPrefix_addressBytes() {
         XCTAssertEqual(
-            withUnsafeBytes(of: NAT64Prefix.wellKnownPrefix.address.address) { Data($0) },
+            withUnsafeBytes(of: NAT64Prefix.wellKnownPrefix.address.address) { unsafe Data($0) },
             Data([0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         )
     }
@@ -379,13 +379,13 @@ final class NAT64AddressTests: NetTestCase {
         for (prefix, expected) in cases {
             let result = IPv6Address.synthesized(from: ipv4Ref, prefix: prefix)
             XCTAssertEqual(
-                result.map { withUnsafeBytes(of: $0.address) { Data($0) } },
+                result.map { withUnsafeBytes(of: $0.address) { unsafe Data($0) } },
                 expected,
                 "synthesis mismatch for \(prefix.length)"
             )
             if prefix.length != .prefixLength96 {
                 XCTAssertEqual(
-                    result.map { withUnsafeBytes(of: $0.address) { Data($0)[8] } },
+                    result.map { withUnsafeBytes(of: $0.address) { unsafe Data($0)[8] } },
                     0,
                     "byte 8 must be zero for \(prefix.length)"
                 )
@@ -402,7 +402,7 @@ final class NAT64AddressTests: NetTestCase {
             let result = IPv6Address.synthesized(from: ipv4, prefix: prefix)
             XCTAssertNotNil(result)
             XCTAssertEqual(
-                withUnsafeBytes(of: result!.address) { $0[8] },
+                withUnsafeBytes(of: result!.address) { unsafe $0[8] },
                 0,
                 "byte 8 must be zero for prefix \(prefix.length)"
             )
@@ -414,7 +414,7 @@ final class NAT64AddressTests: NetTestCase {
     func testSynthesized_prefixBytesWrittenCorrectly() {
         let result = IPv6Address.synthesized(from: ipv4Ref, prefix: prefix48)
         XCTAssertNotNil(result)
-        let bytes: [UInt8] = withUnsafeBytes(of: result!.address) { Array($0) }
+        let bytes: [UInt8] = withUnsafeBytes(of: result!.address) { unsafe Array($0) }
         XCTAssertEqual(bytes[0], 0x20)
         XCTAssertEqual(bytes[1], 0x01)
         XCTAssertEqual(bytes[2], 0x0d)
@@ -479,7 +479,7 @@ final class NAT64AddressTests: NetTestCase {
         XCTAssertNotNil(result)
         // 64:ff9b::c000:00aa
         XCTAssertEqual(
-            withUnsafeBytes(of: result!.address) { Data($0) },
+            withUnsafeBytes(of: result!.address) { unsafe Data($0) },
             Data([0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0x00, 0x00, 0xAA])
         )
     }
@@ -489,7 +489,7 @@ final class NAT64AddressTests: NetTestCase {
         XCTAssertNotNil(result)
         // 64:ff9b::c000:00ab
         XCTAssertEqual(
-            withUnsafeBytes(of: result!.address) { Data($0) },
+            withUnsafeBytes(of: result!.address) { unsafe Data($0) },
             Data([0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0x00, 0x00, 0xAB])
         )
     }
@@ -593,7 +593,7 @@ final class NAT64AddressTests: NetTestCase {
             ),
         ]
         for (ipv6, prefix) in bases {
-            var corrupted: [UInt8] = withUnsafeBytes(of: ipv6.address) { Array($0) }
+            var corrupted: [UInt8] = withUnsafeBytes(of: ipv6.address) { unsafe Array($0) }
             corrupted[8] = 0xFF
             let corruptedIPv6 = IPv6Address(corrupted)!
             XCTAssertEqual(
@@ -806,7 +806,7 @@ final class NAT64AddressTests: NetTestCase {
             0xAB, 0xAB, 0xAB, 0xAB,
         ])!
         let prefix = NAT64Prefix(length: .prefixLength32, address: dirty)
-        let bytes: [UInt8] = withUnsafeBytes(of: prefix.address.address) { Array($0) }
+        let bytes: [UInt8] = withUnsafeBytes(of: prefix.address.address) { unsafe Array($0) }
         // First 4 bytes preserved
         XCTAssertEqual(bytes[0], 0xAA)
         XCTAssertEqual(bytes[1], 0xBB)
@@ -823,7 +823,7 @@ final class NAT64AddressTests: NetTestCase {
             0xAB, 0xAB, 0xAB,
         ])!
         let prefix = NAT64Prefix(length: .prefixLength40, address: dirty)
-        let bytes: [UInt8] = withUnsafeBytes(of: prefix.address.address) { Array($0) }
+        let bytes: [UInt8] = withUnsafeBytes(of: prefix.address.address) { unsafe Array($0) }
         XCTAssertEqual(bytes[4], 0x55)
         for i in 5..<16 { XCTAssertEqual(bytes[i], 0, "byte \(i) should be zero") }
     }
@@ -836,7 +836,7 @@ final class NAT64AddressTests: NetTestCase {
             0xAB, 0xAB, 0xAB, 0xAB,
         ])!
         let prefix = NAT64Prefix(length: .prefixLength96, address: dirty)
-        let bytes: [UInt8] = withUnsafeBytes(of: prefix.address.address) { Array($0) }
+        let bytes: [UInt8] = withUnsafeBytes(of: prefix.address.address) { unsafe Array($0) }
         for i in 0..<12 { XCTAssertNotEqual(bytes[i], 0, "byte \(i) unexpectedly zero") }
         for i in 12..<16 { XCTAssertEqual(bytes[i], 0, "byte \(i) should be zero") }
     }

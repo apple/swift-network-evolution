@@ -260,7 +260,7 @@ final class QUICConnectionTests: XCTestCase {
             testData.withUnsafeBufferPointer { bufferPointer in
                 let rawBufferPointer = UnsafeRawBufferPointer(bufferPointer)
                 routingHeader =
-                    QUICConnectionUtilities
+                    unsafe QUICConnectionUtilities
                     .parseInboundPacket(
                         rawBufferPointer,
                         shortHeaderDestinationCIDLength: vector.expectedDCID?.length ?? 0
