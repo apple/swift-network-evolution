@@ -89,13 +89,13 @@ final class QLogTests: XCTestCase {
             }
             """.filter { $0 != " " && $0 != "\n" && $0 != "\t" }
 
-        let mutableFileName = strdup("/tmp/qlog.XXXXXX")!
-        close(mkstemp(mutableFileName))
+        let mutableFileName = unsafe strdup("/tmp/qlog.XXXXXX")!
+        unsafe close(mkstemp(mutableFileName))
         defer {
-            unlink(mutableFileName)
-            free(mutableFileName)
+            unsafe unlink(mutableFileName)
+            unsafe free(mutableFileName)
         }
-        let fileName = String(cString: mutableFileName)
+        let fileName = unsafe String(cString: mutableFileName)
 
         qlog.dumpJSONToFile(atPath: fileName, forFlowType: .client)
         let resultData = FileManager.default.contents(atPath: fileName)

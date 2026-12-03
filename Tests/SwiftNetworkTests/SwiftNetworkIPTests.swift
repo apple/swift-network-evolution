@@ -552,7 +552,7 @@ final class SwiftNetworkIPTests: NetTestCase {
                 return
             }
 
-            let expectedPacketData = outputPacket.withUnsafeBytes { [UInt8]($0) }
+            let expectedPacketData = outputPacket.withUnsafeBytes { unsafe [UInt8]($0) }
 
             if case .address(let address) = localEndpoint.type,
                 case .v6 = address.type

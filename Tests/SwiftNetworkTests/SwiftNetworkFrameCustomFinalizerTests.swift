@@ -32,10 +32,10 @@ final class SwiftNetworkFrameCustomFinalizerTests: NetTestCase {
     private let bufferSize = 128
 
     func testCustomFinalizerCreation() {
-        let buf = allocateAndFillBuffer(size: bufferSize)
-        var frame = Frame(
+        let buf = unsafe allocateAndFillBuffer(size: bufferSize)
+        var frame = unsafe Frame(
             buffer: buf,
-            finalizer: { $0.baseAddress?.deallocate() }
+            finalizer: { unsafe $0.baseAddress?.deallocate() }
         )
         XCTAssertEqual(frame.bufferLength, bufferSize)
         XCTAssertEqual(frame.unclaimedLength, bufferSize)
@@ -45,12 +45,12 @@ final class SwiftNetworkFrameCustomFinalizerTests: NetTestCase {
 
     func testCustomFinalizerFinalization() {
         let tracker = Mutex<Bool>(false)
-        let buf = allocateAndFillBuffer(size: bufferSize)
-        var frame = Frame(
+        let buf = unsafe allocateAndFillBuffer(size: bufferSize)
+        var frame = unsafe Frame(
             buffer: buf,
             finalizer: { ptr in
                 tracker.withLock { $0 = true }
-                ptr.baseAddress?.deallocate()
+                unsafe ptr.baseAddress?.deallocate()
             }
         )
         XCTAssertFalse(tracker.withLock { $0 })
@@ -60,48 +60,48 @@ final class SwiftNetworkFrameCustomFinalizerTests: NetTestCase {
 
     func testCustomFinalizerDisarmedByReplacingWithEmpty() {
         let tracker = Mutex<Bool>(false)
-        let buf = allocateAndFillBuffer(size: bufferSize)
-        var frame = Frame(
+        let buf = unsafe allocateAndFillBuffer(size: bufferSize)
+        var frame = unsafe Frame(
             buffer: buf,
             finalizer: { ptr in
                 tracker.withLock { $0 = true }
-                ptr.baseAddress?.deallocate()
+                unsafe ptr.baseAddress?.deallocate()
             }
         )
         frame.dropOwnership()
         frame.finalize(success: true)
         XCTAssertFalse(tracker.withLock { $0 })
-        buf.baseAddress?.deallocate()
+        unsafe buf.baseAddress?.deallocate()
     }
 
     func testCustomFinalizerSpanAndClaim() {
-        let buf = allocateAndFillBuffer(size: bufferSize)
-        var frame = Frame(
+        let buf = unsafe allocateAndFillBuffer(size: bufferSize)
+        var frame = unsafe Frame(
             buffer: buf,
-            finalizer: { $0.baseAddress?.deallocate() }
+            finalizer: { unsafe $0.baseAddress?.deallocate() }
         )
 
         XCTAssertEqual(frame.unclaimedLength, bufferSize)
         XCTAssert(frame.span != nil)
         frame.span?.withUnsafeBufferPointer { ptr in
             XCTAssertEqual(ptr.count, bufferSize)
-            XCTAssertEqual(ptr[0], 0)
-            XCTAssertEqual(ptr[9], 9)
+            unsafe XCTAssertEqual(ptr[0], 0)
+            unsafe XCTAssertEqual(ptr[9], 9)
         }
 
         XCTAssertTrue(frame.claim(fromStart: 2))
         XCTAssertEqual(frame.unclaimedLength, bufferSize - 2)
         frame.span?.withUnsafeBufferPointer { ptr in
             XCTAssertEqual(ptr.count, bufferSize - 2)
-            XCTAssertEqual(ptr[0], 2)
+            unsafe XCTAssertEqual(ptr[0], 2)
         }
 
         XCTAssertTrue(frame.claim(fromStart: 0, fromEnd: 3))
         XCTAssertEqual(frame.unclaimedLength, bufferSize - (2 + 3))
         frame.span?.withUnsafeBufferPointer { ptr in
             XCTAssertEqual(ptr.count, bufferSize - (2 + 3))
-            XCTAssertEqual(ptr[0], 2)
-            XCTAssertEqual(ptr[4], 6)
+            unsafe XCTAssertEqual(ptr[0], 2)
+            unsafe XCTAssertEqual(ptr[4], 6)
         }
 
         frame.finalize(success: true)
@@ -111,10 +111,10 @@ final class SwiftNetworkFrameCustomFinalizerTests: NetTestCase {
 
     private func allocateAndFillBuffer(size: Int) -> UnsafeMutableRawBufferPointer {
         let ptr = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: MemoryLayout<UInt8>.alignment)
-        let buf = UnsafeMutableRawBufferPointer(start: ptr, count: size)
+        let buf = unsafe UnsafeMutableRawBufferPointer(start: ptr, count: size)
         for i in 0..<size {
-            buf[i] = UInt8(i)
+            unsafe buf[i] = UInt8(i)
         }
-        return buf
+        return unsafe buf
     }
 }
