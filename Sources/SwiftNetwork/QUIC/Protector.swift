@@ -163,6 +163,9 @@ enum TLSCipherSuite: CaseIterable {
 ///
 /// Creating a cryptor costs several allocations, which `CCCrypt` would pay on every packet. ECB carries no state from
 /// one block to the next, so a single cryptor can encrypt every sample its key protects.
+// SAFETY: `cryptor` is created in `init` and released in `deinit`. It is a private `let` and the type
+// is `~Copyable`, so no copy can outlive it or release it twice.
+@safe
 struct HeaderProtectionCryptor: ~Copyable {
     private let cryptor: CCCryptorRef?
 

@@ -3043,6 +3043,9 @@ final class SwiftNetworkSerializerTests: NetTestCase {
 
     // MARK: - InPlaceSerializer factory tests
 
+    // SAFETY: The factory allocates `allocations` in `init` and deallocates them in `deinit`. It is `~Copyable`, and
+    // the spans it hands out are bound to its lifetime.
+    @safe
     struct TestMutableSpanFactory: ~Copyable, SerializerSpanFactory {
         var allocations: [UnsafeMutableBufferPointer<UInt8>]
         var index = 0

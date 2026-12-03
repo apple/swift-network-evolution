@@ -592,6 +592,9 @@ final class SwiftNetworkConnectionTests: NetTestCase {
         )
     }
 
+    // SAFETY: `init` allocates `buffer` and `deinit` deallocates it. `buffer` is a `var`, but no test reassigns
+    // it, so the memory lives as long as the object.
+    @safe
     class TestWrappedBuffer {
         var buffer: UnsafeMutableRawBufferPointer
         init(capacity: Int) {
