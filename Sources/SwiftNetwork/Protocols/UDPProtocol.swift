@@ -526,6 +526,18 @@ public struct UDPProtocol: NetworkProtocol {
                             }
                         }
                     }
+                } else if isIPv4 && self.flags.contains(.noChecksum) {
+                    let checksumOffset = MemoryLayout<UInt16>.size * 3
+                    let result = Serializer.serialize(&frame, claim: false) {
+                        write throws(SerializationError) in
+                        try write.skip(checksumOffset)
+                        try write.uint16(0)
+                    }
+                    if !result.isValid {
+                        log.error("Failed to serialize zero checksum")
+                        frame.finalize(success: false)
+                        return .removeFrameAndContinue
+                    }
                 }
                 transmitByteCount += length - UDPProtocol.headerLength
                 recordStatsEvent(stat: .addNetControlProtocolBytesSent, value: frame.unclaimedLength)
