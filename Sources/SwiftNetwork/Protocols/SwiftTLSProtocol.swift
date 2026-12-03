@@ -97,6 +97,8 @@ public struct SwiftTLSProtocol: NetworkProtocol {
             var trustedRawPublicKeyCertificates: [[UInt8]]?
             var rawPrivateKey: [UInt8]?
             var enableEarlyData: Bool = false
+            var sessionState: [UInt8]?
+            var newSessionTicketRequestCount: UInt8 = 0
             var clientAuthRequired: Bool = false
             var externalPSKIdentity: [UInt8]?
             var externalPSKData: [UInt8]?
@@ -111,6 +113,8 @@ public struct SwiftTLSProtocol: NetworkProtocol {
                 tlsOptions.trustedRawPublicKeyCertificates = _tlsOptions.trustedRawPublicKeyCertificates
                 tlsOptions.rawPrivateKey = _tlsOptions.rawPrivateKey
                 tlsOptions.enableEarlyData = _tlsOptions.enableEarlyData
+                tlsOptions.sessionState = _tlsOptions.sessionState
+                tlsOptions.newSessionTicketRequestCount = _tlsOptions.newSessionTicketRequestCount
                 tlsOptions.clientAuthRequired = _tlsOptions.clientAuthRequired
                 #if IMPORT_SWIFTTLS
                 if let externalPSKIdentity = _tlsOptions.externalPSKIdentity,
@@ -131,6 +135,8 @@ public struct SwiftTLSProtocol: NetworkProtocol {
                 _tlsOptions.trustedRawPublicKeyCertificates = newValue.trustedRawPublicKeyCertificates
                 _tlsOptions.rawPrivateKey = newValue.rawPrivateKey
                 _tlsOptions.enableEarlyData = newValue.enableEarlyData
+                _tlsOptions.sessionState = newValue.sessionState
+                _tlsOptions.newSessionTicketRequestCount = newValue.newSessionTicketRequestCount
                 _tlsOptions.clientAuthRequired = newValue.clientAuthRequired
             }
         }
@@ -176,6 +182,18 @@ public struct SwiftTLSProtocol: NetworkProtocol {
         public var clientAuthRequired: Bool {
             get { _tlsOptions.clientAuthRequired }
             set { _tlsOptions.clientAuthRequired = newValue }
+        }
+
+        // A serialized session ticket a client resumes from
+        public var sessionState: [UInt8]? {
+            get { _tlsOptions.sessionState }
+            set { _tlsOptions.sessionState = newValue }
+        }
+
+        // How many new session tickets a client asks the server for
+        public var newSessionTicketRequestCount: UInt8 {
+            get { _tlsOptions.newSessionTicketRequestCount }
+            set { _tlsOptions.newSessionTicketRequestCount = newValue }
         }
 
         // Resumed QUIC transport parameter state, set on clients
@@ -1451,6 +1469,8 @@ public struct SwiftTLSOptions {
     public var rawPrivateKey: [UInt8]?
     public var quicTransportParameters: [UInt8]?
     public var enableEarlyData: Bool = false
+    public var sessionState: [UInt8]?
+    public var newSessionTicketRequestCount: UInt8 = 0
     public var applicationProtocols: [String]?
     public var serverName: String? = nil
     public enum KeyExchangeGroup: UInt16 {

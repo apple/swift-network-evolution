@@ -436,6 +436,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     private(set) var pmtudInterval: NetworkDuration? = nil
 
     private(set) var earlyDataAccepted = false
+    private var earlyDataVerdictApplied = false
     private var drainingScheduled = false
 
     fileprivate var flowsHaveEverMarkedIdle = false
@@ -510,6 +511,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     var hasAdvertisedMaxData = false
     private(set) var waitingForOutstandingKeepAliveAcks = false
     private(set) var tlsOptions: SwiftTLSProtocol.Options?
+    #if !NETWORK_STANDALONE
+    private var sessionStateUpdateHandler: (([UInt8], [UInt8]) -> Bool)?
+    #endif
     private(set) var testSendingShortPackets = false
     private(set) var migrationSupported = false
     #if !NETWORK_EMBEDDED
@@ -797,6 +801,17 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             setupLocalTransportParameters(quicOptions: quicOptions)
 
             tlsOptions = quicOptions.tlsOptions
+            #if !NETWORK_STANDALONE
+            if let tlsState = quicConnectionOptions.tlsState {
+                tlsOptions?.sessionState = tlsState
+            }
+            if let quicState = quicConnectionOptions.quicState {
+                tlsOptions?.resumedQUICTransportParameters = quicState
+            }
+            sessionStateUpdateHandler = { quicState, tlsState in
+                quicConnectionOptions.executeSessionStateUpdateBlock(quicState: quicState, tlsState: tlsState)
+            }
+            #endif
         }
         #if QlogOutput
         // There are 2 ways to setup a Qlog directory, one through the configuration and one through Preferences
@@ -1126,6 +1141,24 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             return
         }
     }
+
+    #if !NETWORK_STANDALONE
+    /// Pairs each ticket with the transport parameters it may resume with.
+    func reportSessionTickets(_ tickets: [[UInt8]]) {
+        guard let handler = sessionStateUpdateHandler,
+            let remoteTransportParameters,
+            !remoteTransportParametersForEarlyData,
+            let quicState = try? remoteTransportParameters.serialize(forEarlyData: true)
+        else {
+            return
+        }
+        for ticket in tickets {
+            if !handler(quicState, ticket) {
+                return
+            }
+        }
+    }
+    #endif
 
     // Set the remote transport parameter values, received as part of the TLS handshake
     // Validation and application to the connection occurs later, when
@@ -1726,6 +1759,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         close(sendCloseFrame: false, in: &eventContext)
     }
 
+    func canConnectDuringEarlyData(flow flowID: MultiplexedFlowIdentifier) -> Bool {
+        guard !isServer, earlyDataSignalled, !hasSecondaryFlow(flowID) else { return false }
+        return withFlow(flowID) { (stream: inout Flow) in stream.streamID != nil } ?? false
+    }
+
     public func connect(flow flowID: MultiplexedFlowIdentifier, in eventContext: inout NetworkContext.EventContext) {
         log.debug(
             "Received connection start on flow \(flowID.debugDescription) (isServer: \(self.isServer))"
@@ -1890,6 +1928,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 log.fault("Pending Reassembly Dequeue is not empty")
             }
 
+            // The PTO timer is not armed while the server cannot send, and receiving bytes raises the
+            // budget; the timer must be set again once they are counted.
+            let wasLimitedByAntiAmplification = isAtAntiAmplificationLimit(
+                initialPacketsOnly: recovery.hasOnlyInitialAckElicitingPacketsInFlight
+            )
             receivingPathID = pathID
             // Handling the datagrams reaches the application, the handshake and the other paths, any
             // of which can look at this path, so the path is not borrowed for the whole of it. Take
@@ -1959,6 +2002,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     )
                 }
             }
+            if wasLimitedByAntiAmplification {
+                recovery.requestTimerReset()
+            }
             finishReceiving(in: &eventContext)
 
             // Note: inboundStopping() triggers any sendFrames*() as necessary due
@@ -1978,6 +2024,40 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         let sendLimit = path.pathStatistics[.rxBytes] * Constants.antiAmplificationFactor
         let alreadySent = path.pathStatistics[.txBytes]
         return max(sendLimit - alreadySent, 0)
+    }
+
+    // Until a server has received a Handshake packet it has not validated the client's address, and the
+    // connection as a whole may send at most three times the bytes it has received. This is the number of
+    // bytes it may still send, or nil when no such limit applies.
+    var antiAmplificationBudget: Int? {
+        // Reading `stats` through `self` costs a dynamic exclusivity check on every call, so only
+        // pay it when the limit applies: not for a client or for a server that has validated it.
+        if isServer, !receivedHandshakePacket {
+            return Self.antiAmplificationBudget(receivedBytes: stats[.rxBytes], sentBytes: stats[.txBytes])
+        }
+        return nil
+    }
+
+    // The bytes a server may still send before it has validated the client's address. It takes the two
+    // counts rather than the whole `Statistics`, which would be copied onto the stack at call sites where
+    // this is not inlined.
+    private static func antiAmplificationBudget(receivedBytes: Int, sentBytes: Int) -> Int {
+        max(receivedBytes * Constants.antiAmplificationFactor - sentBytes, 0)
+    }
+
+    // Whether a server is unable to send a probe because of the anti-amplification limit. A probe in the
+    // Initial space is padded to a full datagram, which the sender refuses unless the budget covers the
+    // path's MSS. A probe in any other space is not padded, so it can be sent with any budget left.
+    // `initialPacketsOnly` says that every ack-eliciting packet in flight is in the Initial space. It is
+    // an autoclosure because working it out walks every recovery state, and only a server that has not
+    // validated the client needs it.
+    func isAtAntiAmplificationLimit(initialPacketsOnly: @autoclosure () -> Bool) -> Bool {
+        guard let budget = antiAmplificationBudget else { return false }
+        if initialPacketsOnly() {
+            let pathMSS = currentPathState.mss
+            return budget < (pathMSS > 0 ? pathMSS : initialMSS)
+        }
+        return budget == 0
     }
 
     // A server that follows the peer onto a new path sends everything there, not only path
@@ -4338,7 +4418,19 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         on path: inout QUICPath,
         in eventContext: inout NetworkContext.EventContext
     ) {
-        path.serviceLowerSendQueue(in: &eventContext)
+        var noSpareBatch = FrameArray()
+        sendOutboundFrames(on: &path, adoptingStorageOf: &noSpareBatch, in: &eventContext)
+    }
+
+    // `spareBatch` should be empty; one that holds frames is not adopted. Its storage is spent once its frames
+    // have all become packets, and becomes the send queue's storage in place of storage allocated for the next
+    // batch.
+    private func sendOutboundFrames(
+        on path: inout QUICPath,
+        adoptingStorageOf spareBatch: inout FrameArray,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        path.serviceLowerSendQueue(adoptingStorageOf: &spareBatch, in: &eventContext)
     }
 
     // Shared by sendApplicationFrames and sendFramesInternal to build the datagram batch.
@@ -4594,7 +4686,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             pathStatistics: &path.pathStatistics,
             connectionStatistics: &stats
         )
-        sendOutboundFrames(on: &path, in: &eventContext)
+        sendOutboundFrames(on: &path, adoptingStorageOf: &datagramBatch, in: &eventContext)
         return true
     }
 
@@ -4842,7 +4934,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             pathStatistics: &path.pathStatistics,
             connectionStatistics: &stats
         )
-        sendOutboundFrames(on: &path, in: &eventContext)
+        sendOutboundFrames(on: &path, adoptingStorageOf: &datagramBatch, in: &eventContext)
         return true
     }
 
@@ -4877,14 +4969,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         // the client's address has been validated by receiving a handshake
         // packet. To enforce this constraint limit the congestion window to not send more 3x received.
         if isServer, !receivedHandshakePacket {
-            let totalReceivedBytes = stats[.rxBytes] * Constants.antiAmplificationFactor
-            let totalSentBytes = stats[.txBytes]
-            // Make sure totalReceivedBytes is greater
-            if totalReceivedBytes >= totalSentBytes {
-                availableCongestionWindow = UInt64(totalReceivedBytes - totalSentBytes)
-            } else {
-                availableCongestionWindow = 0
-            }
+            let budget = Self.antiAmplificationBudget(receivedBytes: stats[.rxBytes], sentBytes: stats[.txBytes])
+            availableCongestionWindow = UInt64(budget)
             log.debug(
                 "Setting available congestion window: \(availableCongestionWindow) until the client is validated"
             )
@@ -5780,6 +5866,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     }
 
     func updateEarlyDataAccepted(_ accepted: Bool, in eventContext: inout NetworkContext.EventContext) {
+        // TLS repeats the verdict; discarding the keys again would lose the 1-RTT ACK state
+        guard !earlyDataVerdictApplied else { return }
+        earlyDataVerdictApplied = true
         discardKeys(keyState: .earlyData, ack: &ack, protector: &protector)
         if accepted {
             earlyDataAccepted = true
