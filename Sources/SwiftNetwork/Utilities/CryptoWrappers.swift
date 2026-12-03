@@ -145,8 +145,8 @@ extension SymmetricKey {
         _read {
             // This hack only works when we're very careful to keep the key
             // alive in the caller.
-            let buffer = self.withUnsafeBytes { $0 }
-            yield buffer.bytes
+            let buffer = unsafe self.withUnsafeBytes { unsafe $0 }
+            yield unsafe buffer.bytes
         }
     }
 }
@@ -156,7 +156,7 @@ extension SymmetricKey {
 extension AES.GCM.Nonce {
     init(copying bytes: RawSpan) throws(CryptoKitMetaError) {
         self = try bytes.withUnsafeBytes { nonceBuffer throws(CryptoKitMetaError) in
-            try AES.GCM.Nonce(data: nonceBuffer)
+            unsafe try AES.GCM.Nonce(data: nonceBuffer)
         }
     }
 }
@@ -175,13 +175,13 @@ extension AES.GCM {
         let sealedBox = try message.withUnsafeBytes { messageBufferIn throws(CryptoKitMetaError) in
             let messageBuffer: any DataProtocol
             if messageBufferIn.count > 0 {
-                messageBuffer = messageBufferIn
+                messageBuffer = unsafe messageBufferIn
             } else {
                 messageBuffer = [UInt8]()
             }
             if let authenticatedData {
                 return try authenticatedData.withUnsafeBytes { authenticatedDataBuffer throws(CryptoKitMetaError) in
-                    try seal(messageBuffer, using: key, nonce: nonce, authenticating: authenticatedDataBuffer)
+                    unsafe try seal(messageBuffer, using: key, nonce: nonce, authenticating: authenticatedDataBuffer)
                 }
             } else {
                 return try seal(messageBuffer, using: key, nonce: nonce)
@@ -189,14 +189,14 @@ extension AES.GCM {
         }
 
         message.withUnsafeMutableBytes { messageBytes in
-            if messageBytes.isEmpty {
+            if unsafe messageBytes.isEmpty {
                 return
             }
-            sealedBox.ciphertext.copyBytes(to: messageBytes)
+            unsafe sealedBox.ciphertext.copyBytes(to: messageBytes)
         }
 
-        tag.withUnsafeMutableBytes { tagBuffer, initializedCount in
-            sealedBox.tag.copyBytes(to: tagBuffer)
+        unsafe tag.withUnsafeMutableBytes { tagBuffer, initializedCount in
+            unsafe sealedBox.tag.copyBytes(to: tagBuffer)
             initializedCount += sealedBox.tag.count
         }
     }
@@ -211,24 +211,24 @@ extension AES.GCM {
     ) throws(CryptoKitMetaError) {
         let sealedBox = try message.withUnsafeBytes { messageBuffer in
             try tag.withUnsafeBytes { tagBuffer throws(CryptoKitMetaError) in
-                try AES.GCM.SealedBox(nonce: nonce, ciphertext: messageBuffer, tag: tagBuffer)
+                unsafe try AES.GCM.SealedBox(nonce: nonce, ciphertext: messageBuffer, tag: tagBuffer)
             }
         }
 
         let plaintext: Data
         if let authenticatedData {
             plaintext = try authenticatedData.withUnsafeBytes { authenticatedDataBuffer throws(CryptoKitMetaError) in
-                try open(sealedBox, using: key, authenticating: authenticatedDataBuffer)
+                unsafe try open(sealedBox, using: key, authenticating: authenticatedDataBuffer)
             }
         } else {
             plaintext = try open(sealedBox, using: key)
         }
 
         message.withUnsafeMutableBytes { messageBuffer in
-            if messageBuffer.isEmpty {
+            if unsafe messageBuffer.isEmpty {
                 return
             }
-            plaintext.copyBytes(to: messageBuffer)
+            unsafe plaintext.copyBytes(to: messageBuffer)
         }
     }
 }
@@ -238,7 +238,7 @@ extension AES.GCM {
 extension ChaChaPoly.Nonce {
     init(copying bytes: RawSpan) throws(CryptoKitMetaError) {
         self = try bytes.withUnsafeBytes { nonceBuffer throws(CryptoKitMetaError) in
-            try ChaChaPoly.Nonce(data: nonceBuffer)
+            unsafe try ChaChaPoly.Nonce(data: nonceBuffer)
         }
     }
 }
@@ -257,13 +257,13 @@ extension ChaChaPoly {
         let sealedBox = try message.withUnsafeBytes { messageBufferIn throws(CryptoKitMetaError) in
             let messageBuffer: any DataProtocol
             if messageBufferIn.count > 0 {
-                messageBuffer = messageBufferIn
+                messageBuffer = unsafe messageBufferIn
             } else {
                 messageBuffer = [UInt8]()
             }
             if let authenticatedData {
                 return try authenticatedData.withUnsafeBytes { authenticatedDataBuffer throws(CryptoKitMetaError) in
-                    try seal(messageBuffer, using: key, nonce: nonce, authenticating: authenticatedDataBuffer)
+                    unsafe try seal(messageBuffer, using: key, nonce: nonce, authenticating: authenticatedDataBuffer)
                 }
             } else {
                 return try seal(messageBuffer, using: key, nonce: nonce)
@@ -271,11 +271,11 @@ extension ChaChaPoly {
         }
 
         _ = message.withUnsafeMutableBytes { messageBytes in
-            sealedBox.ciphertext.copyBytes(to: messageBytes)
+            unsafe sealedBox.ciphertext.copyBytes(to: messageBytes)
         }
 
-        tag.withUnsafeMutableBytes { tagBuffer, initializedCount in
-            sealedBox.tag.copyBytes(to: tagBuffer)
+        unsafe tag.withUnsafeMutableBytes { tagBuffer, initializedCount in
+            unsafe sealedBox.tag.copyBytes(to: tagBuffer)
             initializedCount += sealedBox.tag.count
         }
     }
@@ -290,21 +290,21 @@ extension ChaChaPoly {
     ) throws(CryptoKitMetaError) {
         let sealedBox = try message.withUnsafeBytes { messageBuffer in
             try tag.withUnsafeBytes { tagBuffer throws(CryptoKitMetaError) in
-                try ChaChaPoly.SealedBox(nonce: nonce, ciphertext: messageBuffer, tag: tagBuffer)
+                unsafe try ChaChaPoly.SealedBox(nonce: nonce, ciphertext: messageBuffer, tag: tagBuffer)
             }
         }
 
         let plaintext: Data
         if let authenticatedData {
             plaintext = try authenticatedData.withUnsafeBytes { authenticatedDataBuffer throws(CryptoKitMetaError) in
-                try open(sealedBox, using: key, authenticating: authenticatedDataBuffer)
+                unsafe try open(sealedBox, using: key, authenticating: authenticatedDataBuffer)
             }
         } else {
             plaintext = try open(sealedBox, using: key)
         }
 
         _ = message.withUnsafeMutableBytes { messageBuffer in
-            plaintext.copyBytes(to: messageBuffer)
+            unsafe plaintext.copyBytes(to: messageBuffer)
         }
     }
 }

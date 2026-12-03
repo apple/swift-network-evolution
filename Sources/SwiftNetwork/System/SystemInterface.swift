@@ -71,7 +71,7 @@ extension System {
         return try SystemInterface.if_nametoindex(name)
         #elseif !NETWORK_STANDALONE || NETWORK_DRIVERKIT
         // Darwin just has if_nametoindex exposed
-        let index = if_nametoindex(name)
+        let index = unsafe if_nametoindex(name)
         guard index > 0 else {
             throw NetworkError.posix(ENOENT)
         }

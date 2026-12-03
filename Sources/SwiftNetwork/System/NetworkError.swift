@@ -172,8 +172,8 @@ public struct NetworkPOSIXError: NetworkDomainSpecificError {
 
     public var description: String {
         #if !NETWORK_EMBEDDED
-        let tmp: UnsafeMutablePointer<CChar>? = strerror(errorCode)
-        return String(cString: tmp!)
+        let tmp: UnsafeMutablePointer<CChar>? = unsafe strerror(errorCode)
+        return unsafe String(cString: tmp!)
         #else
         return "POSIX error"
         #endif
