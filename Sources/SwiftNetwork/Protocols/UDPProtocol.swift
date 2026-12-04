@@ -463,6 +463,9 @@ public struct UDPProtocol: NetworkProtocol {
                     try write.uint16NetworkByteOrder(localPort)
                     try write.uint16NetworkByteOrder(remotePort)
                     try write.uint16NetworkByteOrder(UInt16(length))
+                    if isIPv4 && self.flags.contains(.noChecksum) {
+                        try write.uint16(0)
+                    }
                 }
 
                 guard result.isValid else {
@@ -525,18 +528,6 @@ public struct UDPProtocol: NetworkProtocol {
                                 return .removeFrameAndContinue
                             }
                         }
-                    }
-                } else {
-                    let checksumOffset = MemoryLayout<UInt16>.size * 3
-                    let result = Serializer.serialize(&frame, claim: false) {
-                        write throws(SerializationError) in
-                        try write.skip(checksumOffset)
-                        try write.uint16(0)
-                    }
-                    if !result.isValid {
-                        log.error("Failed to serialize zero checksum")
-                        frame.finalize(success: false)
-                        return .removeFrameAndContinue
                     }
                 }
                 transmitByteCount += length - UDPProtocol.headerLength
