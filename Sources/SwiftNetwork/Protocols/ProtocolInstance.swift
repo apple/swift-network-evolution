@@ -522,6 +522,12 @@ extension Parameters {
         {
             return options
         }
+        if let secondary = defaultStack.secondaryTransport,
+            secondary.matches(protocolInstance: instance),
+            case .udp(let options) = secondary
+        {
+            return options
+        }
         #if NETWORK_EMBEDDED
         return nil
         #else
