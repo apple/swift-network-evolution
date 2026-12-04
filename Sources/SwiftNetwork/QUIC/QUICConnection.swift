@@ -492,6 +492,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     // MARK: Flags
 
     private(set) var isServer = false
+    // Whether the peer chose a zero-length CID during the handshake, which it can never replace
+    var peerUsesZeroLengthCID = false
     private(set) var isCancelled = false
     var hasSentDataBlocked = false
     private(set) var versionReceived = false
@@ -2930,6 +2932,13 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
     @discardableResult
     func assignNewDCID(to path: inout QUICPath, in eventContext: inout NetworkContext.EventContext) -> Bool {
+        // A peer that chose a zero-length CID is reached with it on every path
+        if isServer, peerUsesZeroLengthCID, path.pathIdentifier != currentPathID {
+            log.notice("Using zero length CIDs during migration")
+            path.assignDCID(QUICConnectionID(0), in: &eventContext)
+            return true
+        }
+
         var eligibleCID: ManagedConnectionID?
 
         // Look for the preferred address CID if applicable
@@ -5906,12 +5915,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         // Exit early if we're already closed due to an error
         guard closeError == nil else { return }
 
+        peerUsesZeroLengthCID = (withCurrentPath({ (path: inout QUICPath) -> Int? in path.dcid?.length }) ?? nil) == 0
         if remoteTransportParameters[.disableActiveMigration] != nil {
             log.info("Peer asked us to disable active migration")
             migration.disableActiveMigration()
-        } else if !isServer,
-            (withCurrentPath({ (path: inout QUICPath) -> Int? in path.dcid?.length }) ?? nil) == 0
-        {
+        } else if !isServer, peerUsesZeroLengthCID {
             log.info("Disabling migration due to zero-length peer CID")
             migration.disableActiveMigration()
         } else {
