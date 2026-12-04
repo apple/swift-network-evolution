@@ -26,9 +26,10 @@ internal import DequeModule
 // `NetworkGappyArray` never issues generation zero, which is what keeps `.none` distinct from
 // every index it hands out.
 @available(Network 0.1.0, *)
-struct NetworkStateIndex: Hashable {
-    fileprivate let index: UInt32
-    fileprivate let generation: UInt32
+@usableFromInline
+struct NetworkStateIndex: Hashable, Sendable {
+    @usableFromInline let index: UInt32
+    @usableFromInline let generation: UInt32
 
     fileprivate init(index: UInt32, generation: UInt32) {
         self.index = index
@@ -45,7 +46,12 @@ struct NetworkStateIndex: Hashable {
     }
 
     // The position this index refers to, for use as a `NetworkGappyArray` offset.
-    fileprivate var slot: Int { Int(index) }
+    @usableFromInline var slot: Int { Int(index) }
+
+    init(rawValue: UInt64) {
+        self.index = UInt32(truncatingIfNeeded: rawValue)
+        self.generation = UInt32(truncatingIfNeeded: rawValue >> 32)
+    }
 
     // The absence of an index. Never equal to an index issued by a `NetworkGappyArray`.
     static let none = NetworkStateIndex()
@@ -61,7 +67,7 @@ struct NetworkStateIndex: Hashable {
 
     // Hashing the halves as one word rather than combining them separately; this makes hashing
     // as cheap as it would be for a single stored `UInt64`.
-    func hash(into hasher: inout Hasher) {
+    @usableFromInline func hash(into hasher: inout Hasher) {
         hasher.combine(rawValue)
     }
 }
@@ -78,6 +84,7 @@ struct NetworkStateIndex: Hashable {
 // The array holds at most `maximumCount` elements, so that a position always fits in the 32
 // bits `NetworkStateIndex` gives it.
 @available(Network 0.1.0, *)
+@usableFromInline
 struct NetworkGappyArray<Element: ~Copyable>: ~Copyable {
 
     // The most elements this array can hold. One below `UInt32.max` so that the top position
@@ -85,7 +92,7 @@ struct NetworkGappyArray<Element: ~Copyable>: ~Copyable {
     static var maximumCount: UInt32 { UInt32.max - 1 }
 
     // Array of elements, which may have gaps
-    fileprivate var elements = NetworkUniqueArray<Element?>()
+    @usableFromInline var elements = NetworkUniqueArray<Element?>()
 
     // Free slots in the elements array, reused last in, first out. A slot appears here exactly
     // when its element is `nil` and it is not the last slot.
@@ -107,6 +114,11 @@ struct NetworkGappyArray<Element: ~Copyable>: ~Copyable {
         }
     }
 
+    func isPresent(_ index: NetworkStateIndex) -> Bool {
+        let slot = index.slot
+        return slot < elements.count && elements[slot] != nil
+    }
+
     var count: Int { elements.count - freeSlots.count }
 
     var isEmpty: Bool { count == 0 }
@@ -125,6 +137,54 @@ struct NetworkGappyArray<Element: ~Copyable>: ~Copyable {
     // a test can reach that boundary without performing 2^32 insertions.
     internal mutating func setGenerationForTesting(_ generation: UInt32) {
         self.generation = generation
+    }
+
+    // MARK: Access by slot
+    //
+    // For a caller that treats a slot's position as the identity of what is in it, as the path entries do. These
+    // work with the position alone, without the generation that `NetworkStateIndex` carries.
+
+    // The number of slots, occupied or free. Slots are the positions `0..<slotCount`.
+    @inlinable
+    var slotCount: Int { elements.count }
+
+    // Whether `slot`, which must be below `slotCount`, holds an element.
+    @inlinable
+    func isOccupied(slot: Int) -> Bool { elements[slot] != nil }
+
+    // The element at an occupied `slot`.
+    @inlinable
+    subscript(slot slot: Int) -> Element {
+        _modify { yield &elements[slot]! }
+        _read { yield elements[slot]! }
+    }
+
+    // Lends out the element at an occupied `slot`, in place.
+    @inlinable
+    mutating func withElement<R: ~Copyable, E: Error>(
+        slot: Int,
+        _ body: (inout Element) throws(E) -> R
+    ) throws(E) -> R {
+        try body(&elements[slot]!)
+    }
+
+    // The slot the next `insert` will use.
+    var nextInsertionSlot: Int { freeSlots.last.map { Int($0) } ?? elements.count }
+
+    // Removes the element at `slot` and hands it back to the caller instead of destroying it. Returns `nil`, and
+    // changes nothing, if there is no element to take.
+    mutating func take(slot: Int) -> Element? {
+        guard slot >= 0, slot < elements.count, elements[slot] != nil else { return nil }
+        defer { cleanupGapsIfNecessary() }
+        if slot == elements.count - 1 {
+            // Removing last element
+            return elements.removeLast()
+        }
+
+        // Clear element and record the gap
+        let taken = elements[slot].take()
+        freeSlots.append(UInt32(truncatingIfNeeded: slot))
+        return taken
     }
 
     mutating func insert(_ element: consuming Element) -> NetworkStateIndex {
@@ -179,16 +239,7 @@ struct NetworkGappyArray<Element: ~Copyable>: ~Copyable {
     // Removes the element at `index` and hands it back to the caller instead of destroying it.
     // Returns `nil`, and changes nothing, if there is no element to take.
     mutating func take(index: NetworkStateIndex) -> Element? {
-        guard !index.isNone, index.slot < elements.count, elements[index.slot] != nil else { return nil }
-        defer { cleanupGapsIfNecessary() }
-        if index.slot == elements.count - 1 {
-            // Removing last element
-            return elements.removeLast()
-        }
-
-        // Clear element and record the gap
-        let taken = elements[index.slot].take()
-        freeSlots.append(UInt32(truncatingIfNeeded: index.slot))
-        return taken
+        guard !index.isNone else { return nil }
+        return take(slot: index.slot)
     }
 }

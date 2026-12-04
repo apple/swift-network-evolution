@@ -349,7 +349,7 @@ extension QUICCrypto {
             )
 
             parentConnection.earlyDataSignalled = true
-            parentConnection.readyAllOutboundStreams(in: &eventContext)
+            parentConnection.readyAllOutboundStreams(announcingHandshake: false, in: &eventContext)
         }
     }
 
@@ -358,7 +358,13 @@ extension QUICCrypto {
     }
 
     func updateSessionTickets(_ sessionTicketArray: [[UInt8]]) {
-        parentConnection?.log.debug("Got session tickets")
+        guard let parentConnection else {
+            return
+        }
+        parentConnection.log.debug("Got \(sessionTicketArray.count) session tickets")
+        #if !NETWORK_STANDALONE
+        parentConnection.reportSessionTickets(sessionTicketArray)
+        #endif
     }
 
     func updatePeerQUICTransportParameters(

@@ -301,6 +301,7 @@ class QUICTestHarness {
         clientOptions: ProtocolOptions<QUICProtocol> = QUICProtocol.options(),
         serverOptions: ProtocolOptions<QUICProtocol> = QUICProtocol.options(),
         bridgeObserveFirstByteHandler: BridgeObserveFirstByteHandler = nil,
+        clientBridgeObserveFirstByteHandler: BridgeObserveFirstByteHandler = nil,
         bridgeObserveFrameHandler: BridgeObserveFrameHandler = nil,
         clientMTU: Int = 1500,
         clientInterfaceMTU: Int? = nil,
@@ -340,7 +341,8 @@ class QUICTestHarness {
 
             let clientBridge = self.storage.createTestBridgeDatagramInstance()
             let clientBridgeOptions = BridgeDatagramProtocol.options()
-            clientBridgeOptions.observeFirstByteHandler = bridgeObserveFirstByteHandler
+            clientBridgeOptions.observeFirstByteHandler =
+                clientBridgeObserveFirstByteHandler ?? bridgeObserveFirstByteHandler
             clientBridgeOptions.observeFrameHandler = bridgeObserveFrameHandler
             clientBridgeOptions.setProtocolInstance(clientBridge.identifier)
             clientBridgeOptions.linkDelay = clientLinkDelay
@@ -1840,7 +1842,7 @@ class QUICTestHarness {
         onContext {
             let client = self.state?.clientInstance
             let sendState = client?.someFlowIdentifier.flatMap { flowID in
-                client?.withFlow(flowID) { $0.send.state }
+                client?.withFlow(flowID) { $0.sendState }
             }
             XCTAssertEqual(sendState, .resetReceived, "RESET_STREAM must be ACKed before the response")
         }
@@ -2005,7 +2007,7 @@ class QUICTestHarness {
         onContext {
             let client = self.state?.clientInstance
             let sendState = client?.someFlowIdentifier.flatMap { flowID in
-                client?.withFlow(flowID) { $0.send.state }
+                client?.withFlow(flowID) { $0.sendState }
             }
             XCTAssertEqual(sendState, .resetReceived, "RESET_STREAM must be ACKed before the peer resets")
         }
@@ -2347,21 +2349,29 @@ class QUICTestHarness {
 
         var initialMaximumSegmentSize = 0
         onContext {
-            initialMaximumSegmentSize = clientConnection.currentPath?.mss ?? 0
+            initialMaximumSegmentSize = clientConnection.withCurrentPath { (path: inout QUICPath) in path.mss } ?? 0
         }
 
         if startingSizeIsPathMaximum {
             onContext {
                 clientConnection.fromExternal { eventContext in
-                    guard let path = clientConnection.currentPath else {
+                    guard let currentPathID = clientConnection.currentPathID,
+                        clientConnection.withPathWorkFromRecovery(
+                            currentPathID,
+                            { (path: inout QUICPath) in
+                                path.withPMTUDState { (state: inout PMTUDState, path: inout QUICPath) in
+                                    state.packetTooBigReceived(
+                                        on: &path,
+                                        nextMTU: state.currentPathMTU,
+                                        in: &eventContext
+                                    )
+                                }
+                            }
+                        ) != nil
+                    else {
                         XCTFail("Client path missing")
                         return
                     }
-                    path.pmtudState.packetTooBigReceived(
-                        on: path,
-                        nextMTU: path.pmtudState.currentPathMTU,
-                        in: &eventContext
-                    )
                 }
             }
         }
@@ -2424,7 +2434,7 @@ class QUICTestHarness {
 
         var finalMaximumSegmentSize = 0
         onContext {
-            finalMaximumSegmentSize = clientConnection.currentPath?.mss ?? 0
+            finalMaximumSegmentSize = clientConnection.withCurrentPath { (path: inout QUICPath) in path.mss } ?? 0
         }
         stop()
         return (initialMaximumSegmentSize, finalMaximumSegmentSize)
@@ -2526,7 +2536,7 @@ class QUICTestHarness {
         // in .dataSent, or .dataReceived.
         if let serverConnection = state?.serverInstance,
             let serverFlowID = serverConnection.someFlowIdentifier,
-            let serverSendState = serverConnection.withFlow(serverFlowID, { $0.send.state })
+            let serverSendState = serverConnection.withFlow(serverFlowID, { $0.sendState })
         {
             XCTAssertTrue(
                 serverSendState == .dataSent || serverSendState == .dataReceived,
@@ -2852,7 +2862,8 @@ class QUICTestHarness {
             clientConnection.fromExternal { eventContext in
                 defer { attempted = true }
                 guard let flowID = clientConnection.someFlowIdentifier,
-                    let path = clientConnection.currentPath
+                    let currentPathID = clientConnection.currentPathID,
+                    clientConnection.hasPath(currentPathID)
                 else {
                     return
                 }
@@ -2871,11 +2882,13 @@ class QUICTestHarness {
                 }
 
                 var discardInitialRecoveryState = false
-                clientConnection.sendFramesFromRecovery(
-                    on: path,
-                    discardInitialRecoveryState: &discardInitialRecoveryState,
-                    in: &eventContext
-                )
+                _ = clientConnection.withPathWorkFromRecovery(currentPathID) { (path: inout QUICPath) in
+                    clientConnection.sendFramesFromRecovery(
+                        on: &path,
+                        discardInitialRecoveryState: &discardInitialRecoveryState,
+                        in: &eventContext
+                    )
+                }
             }
         }
 

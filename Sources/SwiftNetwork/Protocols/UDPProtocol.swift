@@ -463,6 +463,9 @@ public struct UDPProtocol: NetworkProtocol {
                     try write.uint16NetworkByteOrder(localPort)
                     try write.uint16NetworkByteOrder(remotePort)
                     try write.uint16NetworkByteOrder(UInt16(length))
+                    if isIPv4 && self.flags.contains(.noChecksum) {
+                        try write.uint16(0)
+                    }
                 }
 
                 guard result.isValid else {

@@ -1176,6 +1176,7 @@ public struct QUIC: MultiplexProtocol, @unchecked Sendable {
     private var rawPrivateKey: [UInt8]?
     private var idleTimeout: Int?
     private var maxPTODuration: Int?
+    private var pathRecoveryTimeout: Int?
     private var maxUDPPayloadSize: Int?
     private var initialMaxData: Int?
     private var initialMaxStreamDataBidirectionalRemote: Int?
@@ -1202,6 +1203,7 @@ public struct QUIC: MultiplexProtocol, @unchecked Sendable {
         if let rawPrivateKey { tlsOptions.rawPrivateKey = rawPrivateKey }
         if let idleTimeout { connectionOptions.idleTimeout = .milliseconds(idleTimeout) }
         if let maxPTODuration { connectionOptions.maxPTODuration = .milliseconds(maxPTODuration) }
+        if let pathRecoveryTimeout { connectionOptions.pathRecoveryTimeout = .milliseconds(pathRecoveryTimeout) }
         if let maxUDPPayloadSize { connectionOptions.maxUDPPayloadSize = UInt16(maxUDPPayloadSize) }
         if let initialMaxData { connectionOptions.initialMaxData = UInt64(initialMaxData) }
         if let initialMaxStreamDataBidirectionalRemote {
@@ -1275,12 +1277,24 @@ public struct QUIC: MultiplexProtocol, @unchecked Sendable {
     ///
     /// If the peer does not acknowledge any of the probes the connection sends
     /// for this long, the QUIC connection will be closed with `ETIMEDOUT`.
-    /// The default is two minutes; use a shorter limit to give up on an unresponsive peer sooner.
+    /// The default is 20 seconds; use a shorter limit to give up on an unresponsive peer sooner.
     ///
-    /// - Parameter duration: The longest time to stay in PTO recovery, in milliseconds.
+    /// - Parameter duration: The longest time to stay in PTO recovery, in milliseconds,
+    ///   or 0 to disable the limit.
     public func maxPTODuration(_ duration: Int) -> Self {
         var mutableSelf = self
         mutableSelf.maxPTODuration = duration
+        return mutableSelf
+    }
+
+    /// Set how long a QUIC client may wait for a usable path while it has data to send, in milliseconds.
+    ///
+    /// If no usable path comes back within this time, the QUIC connection will be closed with `ETIMEDOUT`.
+    ///
+    /// - Parameter timeout: The path recovery timeout, in milliseconds, or 0 to disable it.
+    public func pathRecoveryTimeout(_ timeout: Int) -> Self {
+        var mutableSelf = self
+        mutableSelf.pathRecoveryTimeout = timeout
         return mutableSelf
     }
 
@@ -1869,17 +1883,43 @@ public class NetworkChannelBase: EndpointFlowParent {
 
     /// Whether a call already holds `endpointFlow` exclusively.
     ///
-    /// The stack can record an event and ask the flow to drain from deep inside a call the flow
+    /// A flush task that finds the flow borrowed records that the call holding it has to flush
+    /// as it returns. The stack can record an event and ask the flow to drain from deep inside a call the flow
     /// itself made, so `withFlow` has to be re-entrancy safe. Taking the flow a second time would
     /// be an exclusivity violation; skipping is correct because the events stay recorded on the
     /// flow protocol and the call already running drains them on its way out.
-    private var flowIsBorrowed = false
+    private var flowBorrow = FlowBorrow.available
+
+    private enum FlowBorrow {
+        case available
+        /// `flushPending` is set when a flush task ran during the borrow and left its flush to
+        /// the borrower.
+        case borrowed(flushPending: Bool)
+    }
 
     final func withFlow<R>(_ body: (inout EndpointFlow) -> R) -> R? {
-        guard !flowIsBorrowed else { return nil }
-        flowIsBorrowed = true
-        defer { flowIsBorrowed = false }
+        guard case .available = flowBorrow else { return nil }
+        flowBorrow = .borrowed(flushPending: false)
+        defer { releaseFlow() }
         return body(&endpointFlow)
+    }
+
+    final func deferWriteFlush() {
+        guard case .borrowed = flowBorrow else {
+            preconditionFailure("a flush can only be deferred to a call holding the flow")
+        }
+        flowBorrow = .borrowed(flushPending: true)
+    }
+
+    /// Ends the flow borrow, first flushing writes a flush task could not run because the borrow
+    /// was held. A flush task can run inline during a flush and defer again, so this repeats
+    /// until none is left.
+    private func releaseFlow() {
+        while case .borrowed(flushPending: true) = flowBorrow {
+            flowBorrow = .borrowed(flushPending: false)
+            endpointFlow.flushWrites()
+        }
+        flowBorrow = .available
     }
 
     /// Runs `body` with exclusive access to the owned flow, handing it a non-copyable value.
@@ -1891,9 +1931,11 @@ public class NetworkChannelBase: EndpointFlowParent {
         _ value: consuming T,
         _ body: (inout EndpointFlow, consuming T) -> R
     ) -> R {
-        precondition(!flowIsBorrowed, "flow entry point taking a request called re-entrantly")
-        flowIsBorrowed = true
-        defer { flowIsBorrowed = false }
+        guard case .available = flowBorrow else {
+            preconditionFailure("flow entry point taking a request called re-entrantly")
+        }
+        flowBorrow = .borrowed(flushPending: false)
+        defer { releaseFlow() }
         return body(&endpointFlow, value)
     }
 

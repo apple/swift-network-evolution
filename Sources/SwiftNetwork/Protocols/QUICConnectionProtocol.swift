@@ -140,17 +140,15 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         #endif
 
         #if !NETWORK_STANDALONE
-        var quicState: DispatchData? = nil
-        var tlsState: DispatchData? = nil
+        var quicState: [UInt8]? = nil
+        var tlsState: [UInt8]? = nil
         #endif
 
         public var sourceConnectionID: [UInt8]? = nil
         public var destinationConnectionID: [UInt8]? = nil
         // NOTE: sessionUpdateBlock is not supported in Embedded
-        #if os(Linux) || os(Android)
-        var sessionStateUpdateBlock: (@Sendable @convention(block) ([UInt8]?, [UInt8]?) -> Void)?
-        #elseif !NETWORK_STANDALONE && canImport(Darwin)
-        var sessionStateUpdateBlock: (@Sendable @convention(block) (DispatchData?, DispatchData?) -> Void)? = nil
+        #if os(Linux) || os(Android) || (!NETWORK_STANDALONE && canImport(Darwin))
+        var sessionStateUpdateBlock: (@Sendable ([UInt8]?, [UInt8]?) -> Void)? = nil
         #endif
         #if !NETWORK_STANDALONE && !NETWORK_EMBEDDED
         var sessionStateUpdateQueue: DispatchQueue? = nil
@@ -209,13 +207,32 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             set { self._idleTimeout = newValue }
         }
 
-        internal var _maxPTODuration: NetworkDuration = .minutes(2)
+        internal var _maxPTODuration: NetworkDuration = .seconds(20)
         /// How long the connection may stay in PTO recovery
         /// before it is closed with ETIMEDOUT.
+        /// The default is 20 seconds; `.zero` disables the limit.
         public var maxPTODuration: NetworkDuration {
             get { self._maxPTODuration }
             set { self._maxPTODuration = newValue }
         }
+
+        internal var _pathRecoveryTimeout: NetworkDuration = .seconds(20)
+        /// How long a client may wait for a usable path while it has data to send
+        /// before it is closed with ETIMEDOUT.
+        /// The default is 20 seconds; `.zero` disables it.
+        public var pathRecoveryTimeout: NetworkDuration {
+            get { self._pathRecoveryTimeout }
+            set { self._pathRecoveryTimeout = newValue }
+        }
+
+        #if !NETWORK_EMBEDDED
+        internal var _trafficAnalysisDefenses = TrafficAnalysisDefenses()
+        /// Padding and chaff for this connection. Off by default.
+        public var trafficAnalysisDefenses: TrafficAnalysisDefenses {
+            get { self._trafficAnalysisDefenses }
+            set { self._trafficAnalysisDefenses = newValue }
+        }
+        #endif
 
         // nil = default
         // true = enabled
@@ -542,6 +559,12 @@ public struct QUICConnectionProtocol: NetworkProtocol {
                     return false
                 }
 
+                #if !NETWORK_EMBEDDED
+                guard self.trafficAnalysisDefenses == other.trafficAnalysisDefenses else {
+                    return false
+                }
+                #endif
+
                 #if NETWORK_PRIVATE || NETWORK_DRIVERKIT
                 guard self.privateStorage == other.privateStorage else {
                     return false
@@ -553,6 +576,11 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         }
 
         public static func == (lhs: QUICConnectionOptions, rhs: QUICConnectionOptions) -> Bool {
+            #if !NETWORK_EMBEDDED
+            guard lhs.trafficAnalysisDefenses == rhs.trafficAnalysisDefenses else {
+                return false
+            }
+            #endif
             // Only pick a subsection of the state because certain properties are not comparable
             if lhs.initialMaxData == rhs.initialMaxData
                 && lhs.initialMaxStreamDataBidirectionalLocal == rhs.initialMaxStreamDataBidirectionalLocal
@@ -585,6 +613,7 @@ public struct QUICConnectionProtocol: NetworkProtocol {
                 && lhs.probeSimultaneously == rhs.probeSimultaneously
                 && lhs.phoneCallRelayOptimization == rhs.phoneCallRelayOptimization
                 && lhs.ignorePathErrors == rhs.ignorePathErrors && lhs.setupPlaceholder == rhs.setupPlaceholder
+                && lhs.pathRecoveryTimeout == rhs.pathRecoveryTimeout
                 && lhs.disableAutomaticNewConnectionIDs == rhs.disableAutomaticNewConnectionIDs
                 && lhs.testSendingShortPackets == rhs.testSendingShortPackets
                 && lhs.supportWebTransport == rhs.supportWebTransport
@@ -600,25 +629,17 @@ public struct QUICConnectionProtocol: NetworkProtocol {
 
         #if !NETWORK_STANDALONE
         mutating func setSessionState(
-            quicState: DispatchData,
-            tlsState: DispatchData
+            quicState: [UInt8],
+            tlsState: [UInt8]
         ) {
             self.tlsState = tlsState
             self.quicState = quicState
         }
         #endif
 
-        #if os(Linux) || os(Android)
+        #if os(Linux) || os(Android) || (!NETWORK_STANDALONE && canImport(Darwin))
         mutating func setSessionStateUpdateBlock(
-            _ sessionStateUpdateBlock: (@Sendable @convention(block) ([UInt8]?, [UInt8]?) -> Void)?,
-            queue: DispatchQueue
-        ) {
-            self.sessionStateUpdateBlock = sessionStateUpdateBlock
-            self.sessionStateUpdateQueue = queue
-        }
-        #elseif !NETWORK_STANDALONE && canImport(Darwin)
-        mutating func setSessionStateUpdateBlock(
-            _ sessionStateUpdateBlock: (@Sendable @convention(block) (DispatchData?, DispatchData?) -> Void)?,
+            _ sessionStateUpdateBlock: (@Sendable ([UInt8]?, [UInt8]?) -> Void)?,
             queue: DispatchQueue
         ) {
             self.sessionStateUpdateBlock = sessionStateUpdateBlock
@@ -627,20 +648,14 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         #endif
 
         #if !NETWORK_STANDALONE
-        func executeSessionStateUpdateBlock(quicState: DispatchData, tlsState: DispatchData) -> Bool {
+        func executeSessionStateUpdateBlock(quicState: [UInt8], tlsState: [UInt8]) -> Bool {
             guard let sessionUpdateBlock = self.sessionStateUpdateBlock,
                 let sessionQueue = self.sessionStateUpdateQueue
             else {
                 return false
             }
             // NOTE: sessionUpdateBlock is not supported in Embedded
-            #if os(Linux) || os(Android)
-            let tlsBytes = Array(tlsState[tlsState.startIndex..<tlsState.endIndex])
-            let quicStateBytes = Array(quicState[quicState.startIndex..<quicState.endIndex])
-            sessionQueue.async {
-                sessionUpdateBlock(quicStateBytes, tlsBytes)
-            }
-            #elseif !NETWORK_EMBEDDED && canImport(Darwin)
+            #if os(Linux) || os(Android) || (!NETWORK_EMBEDDED && canImport(Darwin))
             sessionQueue.async {
                 sessionUpdateBlock(quicState, tlsState)
             }

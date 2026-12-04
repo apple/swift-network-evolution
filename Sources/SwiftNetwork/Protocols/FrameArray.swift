@@ -77,11 +77,35 @@ public struct FrameArray: ~Copyable {
     }
 
     #if !NETWORK_EMBEDDED
+    #if compiler(<6.5)
+    @_lifetime(borrow self)
+    func bytes(at index: Int) -> RawSpan? {
+        // The Lifetimes feature can't propagate dependence out of UniqueDeque's borrow
+        // subscript, so extract the frame's heap pointer inside a single borrow expression
+        // and rebuild the span unchecked. The frame storage is heap-allocated and owned by
+        // self, so the pointer stays valid for the borrow of self.
+        var buffer: UnsafeRawBufferPointer?
+        peekFrame(at: index) { frame in
+            frame.span?.withUnsafeBufferPointer { bytes in
+                buffer = UnsafeRawBufferPointer(bytes)
+            }
+        }
+        if let buffer {
+            return _overrideLifetime(unsafe RawSpan(_unsafeBytes: buffer), borrowing: self)
+        }
+        return nil
+    }
+    #else
     @_lifetime(borrow self)
     func bytes(at index: Int) -> RawSpan? {
         frames[index].bytes
     }
     #endif
+    #endif
+
+    func peekFrame<R>(at index: Int, _ access: (borrowing Frame) -> R) -> R {
+        access(frames[index])
+    }
 
     @_optimize(speed)
     public mutating func popFirst() -> Frame? {
@@ -106,13 +130,26 @@ public struct FrameArray: ~Copyable {
     }
 
     @_optimize(speed)
-    public mutating func iterateMutableFrames(_ enumerator: (inout Frame) -> Bool) {
+    public mutating func iterateMutableFrames(startingAt startIndex: Int = 0, _ enumerator: (inout Frame) -> Bool) {
         let count = frames.count
-        for index in 0..<count {
+        var index = startIndex
+        while index < count {
             if !enumerator(&frames[index]) {
                 return
             }
+            index &+= 1
         }
+    }
+
+    /// Finalizes the frames from `startIndex` to the end as failed, and removes them.
+    mutating func finalizeFramesAsFailed(startingAt startIndex: Int) {
+        let count = frames.count
+        var index = startIndex
+        while index < count {
+            frames[index].finalize(success: false)
+            index &+= 1
+        }
+        frames.removeLast(count - startIndex)
     }
 
     public enum FrameIterationResult: ~Copyable {
@@ -170,7 +207,7 @@ public struct FrameArray: ~Copyable {
             if !enumerator(index, frames[index]) {
                 return
             }
-            index += 1
+            index &+= 1
         }
     }
 
@@ -179,6 +216,33 @@ public struct FrameArray: ~Copyable {
         let returnArray = self
         self = FrameArray(capacity: count)
         return returnArray
+    }
+
+    /// Removes and returns every frame. This array takes over the storage of `spareStorage`, which is left without
+    /// storage, so a drain allocates nothing. A `spareStorage` that holds frames, or cannot hold as many frames as
+    /// were drained, is left untouched and this array allocates storage of the drained size instead, as
+    /// `drainArrayKeepingCapacity()` does; adopting it would drop its frames unfinalized, or make the next drain of
+    /// that size grow this array.
+    public mutating func drainArray(adoptingStorageOf spareStorage: inout FrameArray) -> FrameArray {
+        if !spareStorage.isEmpty || spareStorage.capacity < self.count {
+            return drainArrayKeepingCapacity()
+        }
+
+        var returnArray = FrameArray()
+        swap(&returnArray, &self)
+        swap(&self, &spareStorage)
+        return returnArray
+    }
+
+    /// Returns this array's storage if it is empty and holds at least `minimumCapacity` frames, leaving this array
+    /// without storage. Otherwise returns a new array with room for `minimumCapacity` frames.
+    mutating func takeEmptyStorage(minimumCapacity: Int) -> FrameArray {
+        if self.isEmpty, self.capacity >= minimumCapacity {
+            var storage = FrameArray()
+            swap(&storage, &self)
+            return storage
+        }
+        return FrameArray(capacity: minimumCapacity)
     }
 
     public mutating func drainArray(maximumFrameCount: Int? = nil) -> FrameArray {
