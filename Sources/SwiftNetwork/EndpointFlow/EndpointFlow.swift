@@ -225,6 +225,17 @@ struct EndpointFlow: ~Copyable {
         case inboundDatagram(InboundDatagramEndpointFlowProtocol)
         case passthroughStream(PassthroughStreamEndpointFlowProtocol)
         case passthroughDatagram(PassthroughDatagramEndpointFlowProtocol)
+
+        var identifier: InstanceIdentifier {
+            switch self {
+            case .stream(let flowProtocol): return flowProtocol.identifier
+            case .datagram(let flowProtocol): return flowProtocol.identifier
+            case .inboundStream(let flowProtocol): return flowProtocol.identifier
+            case .inboundDatagram(let flowProtocol): return flowProtocol.identifier
+            case .passthroughStream(let flowProtocol): return flowProtocol.identifier
+            case .passthroughDatagram(let flowProtocol): return flowProtocol.identifier
+            }
+        }
     }
 
     /// The metadata published by a protocol in this flow's stack, or `nil` if that protocol is not
@@ -1043,25 +1054,31 @@ struct EndpointFlow: ~Copyable {
 
         /// Tears each instance down. This is an external entry point; see `teardown(in:)`.
         func teardown() {
-            // Any one of the instances can acquire the event context; they share a context.
-            switch flowProtocol {
-            case .stream(let flowProtocol):
-                flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
-            case .datagram(let flowProtocol):
-                flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
-            case .inboundStream(let flowProtocol):
-                flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
-            case .passthroughStream(let flowProtocol):
-                flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
-            case .inboundDatagram(let flowProtocol):
-                flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
-            case .passthroughDatagram(let flowProtocol):
-                flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
-            case .none:
-                #if !NETWORK_NO_SWIFT_QUIC
-                datagramConnectionFlow?.fromExternal { eventContext in self.teardown(in: &eventContext) }
-                #endif
+            // An instance may have handed its event state back already, such as one torn down by the
+            // protocol that failed to attach above it. Any one that is still registered can acquire the
+            // event context; they share one.
+            if let flowProtocol, !flowProtocol.identifier.isNone {
+                switch flowProtocol {
+                case .stream(let flowProtocol):
+                    flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
+                case .datagram(let flowProtocol):
+                    flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
+                case .inboundStream(let flowProtocol):
+                    flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
+                case .passthroughStream(let flowProtocol):
+                    flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
+                case .inboundDatagram(let flowProtocol):
+                    flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
+                case .passthroughDatagram(let flowProtocol):
+                    flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
+                }
+                return
             }
+            #if !NETWORK_NO_SWIFT_QUIC
+            if let datagramConnectionFlow, !datagramConnectionFlow.identifier.isNone {
+                datagramConnectionFlow.fromExternal { eventContext in self.teardown(in: &eventContext) }
+            }
+            #endif
         }
     }
 
