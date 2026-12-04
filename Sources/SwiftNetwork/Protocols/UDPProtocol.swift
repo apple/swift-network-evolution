@@ -526,7 +526,7 @@ public struct UDPProtocol: NetworkProtocol {
                             }
                         }
                     }
-                } else if isIPv4 && self.flags.contains(.noChecksum) {
+                } else {
                     let checksumOffset = MemoryLayout<UInt16>.size * 3
                     let result = Serializer.serialize(&frame, claim: false) {
                         write throws(SerializationError) in
