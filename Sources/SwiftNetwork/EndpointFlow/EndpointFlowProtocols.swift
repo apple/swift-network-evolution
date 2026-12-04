@@ -143,6 +143,27 @@ class EndpointFlowProtocol<LinkageFamily: DataLinkageFamily>: TopDatapathProtoco
         self.identifier = .init(context: context, eventManager: &self.eventManager)
     }
 
+    /// The data transfer counters of the protocols beneath this flow, or nil when the stack reports none. This is an
+    /// external entry point; see `dataTransferSnapshot(in:)`.
+    func dataTransferSnapshot() -> DataTransferSnapshot? {
+        fromExternal { eventContext in
+            dataTransferSnapshot(in: &eventContext)
+        }
+    }
+
+    func dataTransferSnapshot(
+        in eventContext: inout NetworkContext.EventContext
+    ) -> DataTransferSnapshot? {
+        guard
+            case .dataTransferSnapshot(let snapshot)? = lower.invokeGetMetrics(
+                requestedNetworkMetric: .dataTransferSnapshot,
+                for: identifier,
+                in: &eventContext
+            )
+        else { return nil }
+        return snapshot
+    }
+
     func handleConnectedEvent(in eventContext: inout NetworkContext.EventContext) {
         log.debug("Received connected event")
         recordEvent(in: &eventContext) { $0.connected = .some(nil) }
@@ -556,6 +577,27 @@ final class PassthroughStreamEndpointFlowProtocol: OneToOneStreamProtocol {
         }
     }
 
+    /// The data transfer counters of the protocols beneath this flow, or nil when the stack reports none. This is an
+    /// external entry point; see `dataTransferSnapshot(in:)`.
+    func dataTransferSnapshot() -> DataTransferSnapshot? {
+        fromExternal { eventContext in
+            dataTransferSnapshot(in: &eventContext)
+        }
+    }
+
+    func dataTransferSnapshot(
+        in eventContext: inout NetworkContext.EventContext
+    ) -> DataTransferSnapshot? {
+        guard
+            case .dataTransferSnapshot(let snapshot)? = lower.invokeGetMetrics(
+                requestedNetworkMetric: .dataTransferSnapshot,
+                for: identifier,
+                in: &eventContext
+            )
+        else { return nil }
+        return snapshot
+    }
+
     /// Detaches from the stack below, and hands this instance's event state back.
     func teardown(in eventContext: inout NetworkContext.EventContext) {
         guard !identifier.isNone else { return }
@@ -787,6 +829,27 @@ final class PassthroughDatagramEndpointFlowProtocol: OneToOneDatagramProtocol {
         fromExternal { eventContext in
             lower.invokeGetMetadata(for: identifier, in: &eventContext)
         }
+    }
+
+    /// The data transfer counters of the protocols beneath this flow, or nil when the stack reports none. This is an
+    /// external entry point; see `dataTransferSnapshot(in:)`.
+    func dataTransferSnapshot() -> DataTransferSnapshot? {
+        fromExternal { eventContext in
+            dataTransferSnapshot(in: &eventContext)
+        }
+    }
+
+    func dataTransferSnapshot(
+        in eventContext: inout NetworkContext.EventContext
+    ) -> DataTransferSnapshot? {
+        guard
+            case .dataTransferSnapshot(let snapshot)? = lower.invokeGetMetrics(
+                requestedNetworkMetric: .dataTransferSnapshot,
+                for: identifier,
+                in: &eventContext
+            )
+        else { return nil }
+        return snapshot
     }
 
     /// Detaches from the stack below, and hands this instance's event state back.
