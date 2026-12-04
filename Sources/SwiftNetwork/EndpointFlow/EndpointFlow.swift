@@ -1065,6 +1065,17 @@ struct EndpointFlow: ~Copyable {
         }
     }
 
+    /// The data transfer counters of the protocols this flow's stack is made of, or nil when it has no stack.
+    mutating func dataTransferSnapshot() -> DataTransferSnapshot? {
+        switch self.flowProtocol {
+        case .stream(let flow): return flow.dataTransferSnapshot()
+        case .datagram(let flow): return flow.dataTransferSnapshot()
+        case .passthroughStream(let flow): return flow.dataTransferSnapshot()
+        case .passthroughDatagram(let flow): return flow.dataTransferSnapshot()
+        case .inboundStream, .inboundDatagram, .none: return nil
+        }
+    }
+
     /// Fail and finalize any pending write and read requests.
     private mutating func failPendingRequests() {
         while var writeRequest = self.writeRequests.popFirst() {
