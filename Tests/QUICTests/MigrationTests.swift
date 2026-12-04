@@ -286,6 +286,37 @@ final class MigrationTests: XCTestCase {
         }
     }
 
+    // A peer that chose a zero-length CID has no others to issue, so a server follows it onto a new
+    // path with the zero-length CID, on any link.
+    func testServerUsesTheZeroLengthCIDOnANewPath() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            self.becomeServer()
+            self.connection.peerUsesZeroLengthCID = true
+            let zeroLengthCID = QUICConnectionID([])!
+            let oldPath = self.makePath(dcid: zeroLengthCID, sequenceNumber: 0, validated: true, registerCID: false)
+            let newPath = self.makePath(
+                dcid: Self.newCID,
+                sequenceNumber: 1,
+                validated: false,
+                assignCID: false,
+                registerCID: false
+            )
+            self.connection.currentPathID = oldPath
+
+            self.peerSentPacket(number: 10, on: newPath)
+            XCTAssertEqual(
+                self.connection.testPath(newPath) { $0.dcid },
+                zeroLengthCID,
+                "Zero-length CID not used on the new path"
+            )
+            XCTAssertEqual(self.connection.currentPathID, newPath, "Did not follow the peer")
+
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
     // A probing packet on a new path gets that path a CID and validated, but does not move the
     // server.
     func testServerValidatesPathThePeerProbes() {
