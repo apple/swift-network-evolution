@@ -57,13 +57,14 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
     enum ProtocolType {
         case unknown
         case endpointFlowPassthrough(ProtocolInstanceBox<PassthroughDatagramEndpointFlowProtocol>)
+        case standalone
         case udp(NetworkStateIndex)
         case ip(NetworkStateIndex)
         case tcp(NetworkStateIndex)
         case demux(NetworkStateIndex)
         case datagramEndpointFlow(ProtocolInstanceBox<DatagramEndpointFlowProtocol>)
         #if !NETWORK_NO_SWIFT_QUIC
-        case quicPath(ProtocolInstanceBox<QUICPath>)
+        case quicPath(NetworkStateIndex, MultiplexingPathIdentifier)
         #endif
         // A protocol from outside the framework, reached through one class call.
         #if !NETWORK_EMBEDDED
@@ -91,10 +92,26 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
             var flow = box.instance
             overrideUpperLinkage = try flow.attachLowerProtocol(lowerProtocol)
         #if !NETWORK_NO_SWIFT_QUIC
-        case .quicPath(let box):
-            var path = box.instance
-            overrideUpperLinkage = try path.attachLowerProtocol(lowerProtocol)
+        case .quicPath(let index, let pathID):
+            let connection = storage!.quicInstances[index]
+            let attached = try connection.withPath(pathID) { (path: inout QUICPath) throws(NetworkError) in
+                try path.attachLowerProtocol(lowerProtocol)
+            }
+            // `nil` means the path is gone or its entries are borrowed. Either way it cannot be reached now, which is
+            // what the other QUIC branches report as not connected.
+            guard let attached else { throw NetworkError.posix(ENOTCONN) }
+            overrideUpperLinkage = attached
         #endif
+        case .standalone:
+            guard let context = parameters?.context else { throw NetworkError.posix(EINVAL) }
+            try StandaloneFlowLink(resolving: identifier, context: context).invokeAttachLowerProtocol(
+                lowerProtocol,
+                remote: remote,
+                local: local,
+                parameters: parameters,
+                path: path
+            )
+            return
         #if !NETWORK_EMBEDDED
         case .external(let external):
             // The foreign protocol owns the pairing: it knows which of its own linkages to hand
@@ -134,9 +151,15 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
         case .datagramEndpointFlow(let box):
             box.instance.handleConnectedEvent(for: instance, in: &eventContext)
         #if !NETWORK_NO_SWIFT_QUIC
-        case .quicPath(let box):
-            box.instance.handleConnectedEvent(for: instance, in: &eventContext)
+        case .quicPath(let index, let pathID):
+            let connection = storage!.quicInstances[index]
+            connection.handleConnectedEvent(path: pathID, for: instance, in: &eventContext)
         #endif
+        case .standalone:
+            StandaloneFlowLink(resolving: identifier, in: &eventContext).handleConnectedEvent(
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleConnectedEvent(for: instance, in: &eventContext)
         #endif
@@ -163,9 +186,16 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
         case .datagramEndpointFlow(let box):
             box.instance.handleDisconnectedEvent(error: error, for: instance, in: &eventContext)
         #if !NETWORK_NO_SWIFT_QUIC
-        case .quicPath(let box):
-            box.instance.handleDisconnectedEvent(error: error, for: instance, in: &eventContext)
+        case .quicPath(let index, let pathID):
+            let connection = storage!.quicInstances[index]
+            connection.handleDisconnectedEvent(path: pathID, error: error, for: instance, in: &eventContext)
         #endif
+        case .standalone:
+            StandaloneFlowLink(resolving: identifier, in: &eventContext).handleDisconnectedEvent(
+                error: error,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             external.handleDisconnectedEvent(error: error, for: instance, in: &eventContext)
@@ -193,10 +223,16 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
         case .datagramEndpointFlow(let box):
             box.instance.handleNetworkProtocolEvent(event: event, for: instance, in: &eventContext)
         #if !NETWORK_NO_SWIFT_QUIC
-        case .quicPath(let box):
-            var protocolInstance = box.instance
-            protocolInstance.handleNetworkProtocolEvent(event: event, for: instance, in: &eventContext)
+        case .quicPath(let index, let pathID):
+            let connection = storage!.quicInstances[index]
+            connection.handleNetworkProtocolEvent(path: pathID, event: event, for: instance, in: &eventContext)
         #endif
+        case .standalone:
+            StandaloneFlowLink(resolving: identifier, in: &eventContext).handleNetworkProtocolEvent(
+                event: event,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             external.handleNetworkProtocolEvent(event: event, for: instance, in: &eventContext)
@@ -223,10 +259,15 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
         case .datagramEndpointFlow(let box):
             box.instance.handleInboundDataAvailableEvent(for: instance, in: &eventContext)
         #if !NETWORK_NO_SWIFT_QUIC
-        case .quicPath(let box):
-            var protocolInstance = box.instance
-            protocolInstance.handleInboundDataAvailableEvent(for: instance, in: &eventContext)
+        case .quicPath(let index, let pathID):
+            let connection = storage!.quicInstances[index]
+            connection.handleInboundDataAvailableEvent(path: pathID, for: instance, in: &eventContext)
         #endif
+        case .standalone:
+            StandaloneFlowLink(resolving: identifier, in: &eventContext).handleInboundDataAvailableEvent(
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             external.handleInboundDataAvailableEvent(for: instance, in: &eventContext)
@@ -253,10 +294,15 @@ public struct BaseInboundDatagramLinkage: InboundDatagramLinkage {
         case .datagramEndpointFlow(let box):
             box.instance.handleOutboundRoomAvailableEvent(for: instance, in: &eventContext)
         #if !NETWORK_NO_SWIFT_QUIC
-        case .quicPath(let box):
-            var protocolInstance = box.instance
-            protocolInstance.handleOutboundRoomAvailableEvent(for: instance, in: &eventContext)
+        case .quicPath(let index, let pathID):
+            let connection = storage!.quicInstances[index]
+            connection.handleOutboundRoomAvailableEvent(path: pathID, for: instance, in: &eventContext)
         #endif
+        case .standalone:
+            StandaloneFlowLink(resolving: identifier, in: &eventContext).handleOutboundRoomAvailableEvent(
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             external.handleOutboundRoomAvailableEvent(for: instance, in: &eventContext)
@@ -308,6 +354,8 @@ public struct BaseOutboundDatagramLinkage: OutboundDatagramLinkage {
     enum ProtocolType {
         case unknown
         case endpointFlowPassthrough(ProtocolInstanceBox<PassthroughDatagramEndpointFlowProtocol>)
+        case standalone
+        case standaloneSuppliedUpper
         case udp(NetworkStateIndex)
         case ip(NetworkStateIndex)
         case demux(NetworkStateIndex)
@@ -383,6 +431,12 @@ public struct BaseOutboundDatagramLinkage: OutboundDatagramLinkage {
             case .none: return nil
             }
         #endif
+        case .standalone, .standaloneSuppliedUpper:
+            return try StandaloneLowerLink(resolving: identifier, in: &eventContext).receiveDatagrams(
+                maximumDatagramCount: maximumDatagramCount,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             return try external.receiveDatagrams(
@@ -464,6 +518,13 @@ public struct BaseOutboundDatagramLinkage: OutboundDatagramLinkage {
             case .none: return nil
             }
         #endif
+        case .standalone, .standaloneSuppliedUpper:
+            return try StandaloneLowerLink(resolving: identifier, in: &eventContext).getDatagramsToSend(
+                maximumDatagramCount: maximumDatagramCount,
+                minimumDatagramSize: minimumDatagramSize,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             return try external.getDatagramsToSend(
@@ -511,6 +572,12 @@ public struct BaseOutboundDatagramLinkage: OutboundDatagramLinkage {
                 throw NetworkError.posix(ENOTCONN)
             }
         #endif
+        case .standalone, .standaloneSuppliedUpper:
+            try StandaloneLowerLink(resolving: identifier, in: &eventContext).sendDatagrams(
+                datagrams,
+                from: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             try external.sendDatagrams(datagrams, from: instance, in: &eventContext)
@@ -551,6 +618,8 @@ public struct BaseOutboundDatagramLinkage: OutboundDatagramLinkage {
             let connection = storage!.quicInstances[index]
             connection.connectDatagramFlow(flow: flowID, for: instance, in: &eventContext)
         #endif
+        case .standalone, .standaloneSuppliedUpper:
+            StandaloneLowerLink(resolving: identifier, in: &eventContext).connect(for: instance, in: &eventContext)
         #if !NETWORK_EMBEDDED
         case .external(let external): external.connect(for: instance, in: &eventContext)
         #endif
@@ -581,6 +650,12 @@ public struct BaseOutboundDatagramLinkage: OutboundDatagramLinkage {
             let connection = storage!.quicInstances[index]
             connection.disconnectDatagramFlow(flow: flowID, error: error, for: instance, in: &eventContext)
         #endif
+        case .standalone, .standaloneSuppliedUpper:
+            StandaloneLowerLink(resolving: identifier, in: &eventContext).disconnect(
+                error: error,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.disconnect(error: error, for: instance, in: &eventContext)
         #endif
@@ -612,6 +687,8 @@ public struct BaseOutboundDatagramLinkage: OutboundDatagramLinkage {
             let connection = storage!.quicInstances[index]
             try connection.detachDatagramFlow(flow: flowID, for: instance, in: &eventContext)
         #endif
+        case .standalone, .standaloneSuppliedUpper:
+            try StandaloneLowerLink(resolving: identifier, in: &eventContext).detach(for: instance, in: &eventContext)
         #if !NETWORK_EMBEDDED
         case .external(let external):
             try external.detach(for: instance, in: &eventContext)
@@ -650,6 +727,8 @@ public struct BaseOutboundDatagramLinkage: OutboundDatagramLinkage {
             // The connection releases the flow, and its event state, as part of detaching it.
             break
         #endif
+        case .standalone, .standaloneSuppliedUpper:
+            StandaloneLowerLink(resolving: identifier, in: &eventContext).teardown(in: &eventContext)
         #if !NETWORK_EMBEDDED
         case .external(let external):
             external.teardown(in: &eventContext)
@@ -696,6 +775,12 @@ public struct BaseOutboundDatagramLinkage: OutboundDatagramLinkage {
                 in: &eventContext
             )
         #endif
+        case .standalone, .standaloneSuppliedUpper:
+            StandaloneLowerLink(resolving: identifier, in: &eventContext).handleApplicationEvent(
+                event: event,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleApplicationEvent(event: event, for: instance, in: &eventContext)
         #endif
@@ -723,6 +808,11 @@ public struct BaseOutboundDatagramLinkage: OutboundDatagramLinkage {
             let connection = storage!.quicInstances[index]
             return connection.getMetadata(flow: flowID)
         #endif
+        case .standalone, .standaloneSuppliedUpper:
+            return StandaloneLowerLink(resolving: identifier, in: &eventContext).getMetadata(
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): return external.getMetadata(for: instance, in: &eventContext)
         #endif
@@ -779,6 +869,12 @@ public struct BaseOutboundDatagramLinkage: OutboundDatagramLinkage {
             let connection = storage!.quicInstances[index]
             return connection.getMetrics(flow: flowID, requestedNetworkMetric: requestedNetworkMetric)
         #endif
+        case .standalone, .standaloneSuppliedUpper:
+            return StandaloneLowerLink(resolving: identifier, in: &eventContext).getMetrics(
+                requestedNetworkMetric: requestedNetworkMetric,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             return external.getMetrics(requestedNetworkMetric: requestedNetworkMetric, for: instance, in: &eventContext)
@@ -857,6 +953,18 @@ public struct BaseOutboundDatagramLinkage: OutboundDatagramLinkage {
                 path: path
             )
         #endif
+        case .standalone:
+            guard let context = parameters?.context else { throw NetworkError.posix(EINVAL) }
+            try StandaloneLowerLink(resolving: identifier, context: context).invokeAttachUpperProtocol(
+                upperProtocol,
+                remote: remote,
+                local: local,
+                parameters: parameters,
+                path: path
+            )
+        case .standaloneSuppliedUpper:
+            // The driver supplies the upper afterwards; see `StandaloneLinks.swift`.
+            break
         #if !NETWORK_EMBEDDED
         case .external(let external):
             try external.invokeAttachUpperProtocol(
@@ -1198,6 +1306,7 @@ public struct BaseDatagramListenerLinkage: DatagramListenerLinkage {
 public struct BaseInboundDatagramFlowLinkage: InboundDatagramFlowLinkage {
     enum ProtocolType {
         case unknown
+        case standalone
         case inboundDatagramEndpointFlow(ProtocolInstanceBox<InboundDatagramEndpointFlowProtocol>)
         #if !NETWORK_EMBEDDED
         case external(any ExternalInboundDatagramFlowLinkage)
@@ -1236,6 +1345,15 @@ public struct BaseInboundDatagramFlowLinkage: InboundDatagramFlowLinkage {
         path: PathProperties?
     ) throws(NetworkError) {
         switch protocolType {
+        case .standalone:
+            guard let context = parameters?.context else { throw NetworkError.posix(EINVAL) }
+            try StandaloneConnectionLink(resolving: identifier, context: context).invokeAttachLowerProtocol(
+                lowerProtocol,
+                remote: remote,
+                local: local,
+                parameters: parameters,
+                path: path
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             try external.invokeAttachLowerProtocol(
@@ -1271,6 +1389,11 @@ public struct BaseInboundDatagramFlowLinkage: InboundDatagramFlowLinkage {
         in eventContext: inout NetworkContext.EventContext
     ) {
         switch protocolType {
+        case .standalone:
+            StandaloneConnectionLink(resolving: identifier, in: &eventContext).handleConnectedEvent(
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleConnectedEvent(for: instance, in: &eventContext)
         #endif
@@ -1286,6 +1409,12 @@ public struct BaseInboundDatagramFlowLinkage: InboundDatagramFlowLinkage {
         in eventContext: inout NetworkContext.EventContext
     ) {
         switch protocolType {
+        case .standalone:
+            StandaloneConnectionLink(resolving: identifier, in: &eventContext).handleDisconnectedEvent(
+                error: error,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleDisconnectedEvent(error: error, for: instance, in: &eventContext)
         #endif
@@ -1301,6 +1430,12 @@ public struct BaseInboundDatagramFlowLinkage: InboundDatagramFlowLinkage {
         in eventContext: inout NetworkContext.EventContext
     ) {
         switch protocolType {
+        case .standalone:
+            StandaloneConnectionLink(resolving: identifier, in: &eventContext).handleNetworkProtocolEvent(
+                event: event,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             external.handleNetworkProtocolEvent(event: event, for: instance, in: &eventContext)
@@ -1318,6 +1453,13 @@ public struct BaseInboundDatagramFlowLinkage: InboundDatagramFlowLinkage {
         in eventContext: inout NetworkContext.EventContext
     ) {
         switch protocolType {
+        case .standalone:
+            StandaloneConnectionLink(resolving: identifier, in: &eventContext).handleNewInboundFlowEvent(
+                flowInstance: flowInstance,
+                flowMetadata: flowMetadata,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             external.handleNewInboundFlowEvent(
@@ -1430,12 +1572,16 @@ public struct BaseDatagramMultipathLinkage: DatagramMultipathLinkage {
             #if !NETWORK_NO_SWIFT_QUIC
             case .quic(let index):
                 var connection = storage!.quicInstances[index]
+                // The path's linkage is bound to the lower protocol inside this call, so the connection's place in
+                // the storage is filled in on the way.
+                let storage = storage!
                 _ = try connection.attachLowerProtocolForNewPath(
                     lowerProtocol,
                     remote: remote,
                     local: local,
                     parameters: parameters,
                     path: path,
+                    completingUpperLinkage: { $0.setupInboundLinkage(storage: storage, index: index) },
                     in: &eventContext
                 )
             #endif
@@ -1451,6 +1597,7 @@ public struct BaseInboundStreamLinkage: InboundStreamLinkage {
     enum ProtocolType {
         case unknown
         case endpointFlowPassthrough(ProtocolInstanceBox<PassthroughStreamEndpointFlowProtocol>)
+        case standalone
         case streamEndpointFlow(ProtocolInstanceBox<StreamEndpointFlowProtocol>)
         #if HAS_SWIFTTLS_RECORD && IMPORT_SWIFTTLS && canImport(SwiftTLS)
         case swiftTLSRecord(
@@ -1484,6 +1631,16 @@ public struct BaseInboundStreamLinkage: InboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             overrideUpperLinkage = try protocolInstance.attachLowerProtocol(lowerProtocol)
+        case .standalone:
+            guard let context = parameters?.context else { throw NetworkError.posix(EINVAL) }
+            try StandaloneFlowLink(resolving: identifier, context: context).invokeAttachLowerProtocol(
+                lowerProtocol,
+                remote: remote,
+                local: local,
+                parameters: parameters,
+                path: path
+            )
+            return
         #if !NETWORK_EMBEDDED
         case .external(let external):
             try external.invokeAttachLowerProtocol(
@@ -1522,6 +1679,11 @@ public struct BaseInboundStreamLinkage: InboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             protocolInstance.handleConnectedEvent(for: instance, in: &eventContext)
+        case .standalone:
+            StandaloneFlowLink(resolving: identifier, in: &eventContext).handleConnectedEvent(
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleConnectedEvent(for: instance, in: &eventContext)
         #endif
@@ -1545,6 +1707,12 @@ public struct BaseInboundStreamLinkage: InboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             protocolInstance.handleDisconnectedEvent(error: error, for: instance, in: &eventContext)
+        case .standalone:
+            StandaloneFlowLink(resolving: identifier, in: &eventContext).handleDisconnectedEvent(
+                error: error,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleDisconnectedEvent(error: error, for: instance, in: &eventContext)
         #endif
@@ -1568,6 +1736,12 @@ public struct BaseInboundStreamLinkage: InboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             protocolInstance.handleNetworkProtocolEvent(event: event, for: instance, in: &eventContext)
+        case .standalone:
+            StandaloneFlowLink(resolving: identifier, in: &eventContext).handleNetworkProtocolEvent(
+                event: event,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             external.handleNetworkProtocolEvent(event: event, for: instance, in: &eventContext)
@@ -1591,6 +1765,11 @@ public struct BaseInboundStreamLinkage: InboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             protocolInstance.handleInboundDataAvailableEvent(for: instance, in: &eventContext)
+        case .standalone:
+            StandaloneFlowLink(resolving: identifier, in: &eventContext).handleInboundDataAvailableEvent(
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleInboundDataAvailableEvent(for: instance, in: &eventContext)
         #endif
@@ -1613,6 +1792,11 @@ public struct BaseInboundStreamLinkage: InboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             protocolInstance.handleOutboundRoomAvailableEvent(for: instance, in: &eventContext)
+        case .standalone:
+            StandaloneFlowLink(resolving: identifier, in: &eventContext).handleOutboundRoomAvailableEvent(
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleOutboundRoomAvailableEvent(for: instance, in: &eventContext)
         #endif
@@ -1636,6 +1820,12 @@ public struct BaseInboundStreamLinkage: InboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             protocolInstance.handleInboundAbortedEvent(error: error, for: instance, in: &eventContext)
+        case .standalone:
+            StandaloneFlowLink(resolving: identifier, in: &eventContext).handleInboundAbortedEvent(
+                error: error,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleInboundAbortedEvent(error: error, for: instance, in: &eventContext)
         #endif
@@ -1659,6 +1849,12 @@ public struct BaseInboundStreamLinkage: InboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             protocolInstance.handleOutboundAbortedEvent(error: error, for: instance, in: &eventContext)
+        case .standalone:
+            StandaloneFlowLink(resolving: identifier, in: &eventContext).handleOutboundAbortedEvent(
+                error: error,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             external.handleOutboundAbortedEvent(error: error, for: instance, in: &eventContext)
@@ -1709,6 +1905,7 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
     enum ProtocolType {
         case unknown
         case endpointFlowPassthrough(ProtocolInstanceBox<PassthroughStreamEndpointFlowProtocol>)
+        case standalone
         case tcp(NetworkStateIndex)
         case bridgeStream(NetworkStateIndex)
         case customLink(NetworkStateIndex)
@@ -1802,6 +1999,13 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
                 for: instance,
                 in: &eventContext
             )
+        case .standalone:
+            return try StandaloneLowerLink(resolving: identifier, in: &eventContext).receiveStreamData(
+                minimumBytes: minimumBytes,
+                maximumBytes: maximumBytes,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             return try external.receiveStreamData(
@@ -1862,6 +2066,11 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
                 for: instance,
                 in: &eventContext
             )
+        case .standalone:
+            return try StandaloneLowerLink(resolving: identifier, in: &eventContext).getOutboundStreamDataRoomAvailable(
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             return try external.getOutboundStreamDataRoomAvailable(for: instance, in: &eventContext)
@@ -1908,6 +2117,12 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             try protocolInstance.sendStreamData(streamData, from: instance, in: &eventContext)
+        case .standalone:
+            try StandaloneLowerLink(resolving: identifier, in: &eventContext).sendStreamData(
+                streamData,
+                from: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             try external.sendStreamData(streamData, from: instance, in: &eventContext)
@@ -1938,6 +2153,12 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
                 throw NetworkError.posix(ENOTCONN)
             }
         #endif
+        case .standalone:
+            try StandaloneLowerLink(resolving: identifier, in: &eventContext).sendEarlyStreamData(
+                streamData,
+                from: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             try external.sendEarlyStreamData(streamData, from: instance, in: &eventContext)
@@ -1964,6 +2185,12 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
                 stream.abortInbound(error: error, for: instance, in: &ctx)
             }
         #endif
+        case .standalone:
+            try StandaloneLowerLink(resolving: identifier, in: &eventContext).abortInbound(
+                error: error,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             try external.abortInbound(error: error, for: instance, in: &eventContext)
@@ -1987,6 +2214,12 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
                 stream.abortOutbound(error: error, for: instance, in: &ctx)
             }
         #endif
+        case .standalone:
+            try StandaloneLowerLink(resolving: identifier, in: &eventContext).abortOutbound(
+                error: error,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             try external.abortOutbound(error: error, for: instance, in: &eventContext)
@@ -2030,6 +2263,8 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             let protocolInstance = box.instance
             protocolInstance.connect(for: instance, in: &eventContext)
+        case .standalone:
+            StandaloneLowerLink(resolving: identifier, in: &eventContext).connect(for: instance, in: &eventContext)
         #if !NETWORK_EMBEDDED
         case .external(let external): external.connect(for: instance, in: &eventContext)
         #endif
@@ -2065,6 +2300,12 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             protocolInstance.disconnect(error: error, for: instance, in: &eventContext)
+        case .standalone:
+            StandaloneLowerLink(resolving: identifier, in: &eventContext).disconnect(
+                error: error,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.disconnect(error: error, for: instance, in: &eventContext)
         #endif
@@ -2100,6 +2341,8 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             try protocolInstance.detach(for: instance, in: &eventContext)
+        case .standalone:
+            try StandaloneLowerLink(resolving: identifier, in: &eventContext).detach(for: instance, in: &eventContext)
         #if !NETWORK_EMBEDDED
         case .external(let external):
             try external.detach(for: instance, in: &eventContext)
@@ -2136,6 +2379,8 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
         case .endpointFlowPassthrough:
             // The flow keeps its event state until its owner tears it down; the parent's stack leaving does not end it
             break
+        case .standalone:
+            StandaloneLowerLink(resolving: identifier, in: &eventContext).teardown(in: &eventContext)
         #if !NETWORK_EMBEDDED
         case .external(let external):
             external.teardown(in: &eventContext)
@@ -2173,6 +2418,12 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             protocolInstance.handleApplicationEvent(event: event, for: instance, in: &eventContext)
+        case .standalone:
+            StandaloneLowerLink(resolving: identifier, in: &eventContext).handleApplicationEvent(
+                event: event,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleApplicationEvent(event: event, for: instance, in: &eventContext)
         #endif
@@ -2205,6 +2456,11 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
         #endif
         case .endpointFlowPassthrough(let box):
             return box.instance.getMetadata(for: instance, in: &eventContext)
+        case .standalone:
+            return StandaloneLowerLink(resolving: identifier, in: &eventContext).getMetadata(
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): return external.getMetadata(for: instance, in: &eventContext)
         #endif
@@ -2259,6 +2515,12 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
         #endif
         case .endpointFlowPassthrough(let box):
             return box.instance.getMetrics(
+                requestedNetworkMetric: requestedNetworkMetric,
+                for: instance,
+                in: &eventContext
+            )
+        case .standalone:
+            return StandaloneLowerLink(resolving: identifier, in: &eventContext).getMetrics(
                 requestedNetworkMetric: requestedNetworkMetric,
                 for: instance,
                 in: &eventContext
@@ -2339,6 +2601,15 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
         case .endpointFlowPassthrough(let box):
             var protocolInstance = box.instance
             try protocolInstance.attachUpperProtocol(
+                upperProtocol,
+                remote: remote,
+                local: local,
+                parameters: parameters,
+                path: path
+            )
+        case .standalone:
+            guard let context = parameters?.context else { throw NetworkError.posix(EINVAL) }
+            try StandaloneLowerLink(resolving: identifier, context: context).invokeAttachUpperProtocol(
                 upperProtocol,
                 remote: remote,
                 local: local,
@@ -2685,6 +2956,7 @@ public struct BaseStreamListenerLinkage: StreamListenerLinkage {
 public struct BaseInboundStreamFlowLinkage: InboundStreamFlowLinkage {
     enum ProtocolType {
         case unknown
+        case standalone
         case inboundStreamEndpointFlow(ProtocolInstanceBox<InboundStreamEndpointFlowProtocol>)
         #if !NETWORK_EMBEDDED
         case external(any ExternalInboundStreamFlowLinkage)
@@ -2723,6 +2995,15 @@ public struct BaseInboundStreamFlowLinkage: InboundStreamFlowLinkage {
         path: PathProperties?
     ) throws(NetworkError) {
         switch protocolType {
+        case .standalone:
+            guard let context = parameters?.context else { throw NetworkError.posix(EINVAL) }
+            try StandaloneConnectionLink(resolving: identifier, context: context).invokeAttachLowerProtocol(
+                lowerProtocol,
+                remote: remote,
+                local: local,
+                parameters: parameters,
+                path: path
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             try external.invokeAttachLowerProtocol(
@@ -2758,6 +3039,11 @@ public struct BaseInboundStreamFlowLinkage: InboundStreamFlowLinkage {
         in eventContext: inout NetworkContext.EventContext
     ) {
         switch protocolType {
+        case .standalone:
+            StandaloneConnectionLink(resolving: identifier, in: &eventContext).handleConnectedEvent(
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleConnectedEvent(for: instance, in: &eventContext)
         #endif
@@ -2773,6 +3059,12 @@ public struct BaseInboundStreamFlowLinkage: InboundStreamFlowLinkage {
         in eventContext: inout NetworkContext.EventContext
     ) {
         switch protocolType {
+        case .standalone:
+            StandaloneConnectionLink(resolving: identifier, in: &eventContext).handleDisconnectedEvent(
+                error: error,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external): external.handleDisconnectedEvent(error: error, for: instance, in: &eventContext)
         #endif
@@ -2788,6 +3080,12 @@ public struct BaseInboundStreamFlowLinkage: InboundStreamFlowLinkage {
         in eventContext: inout NetworkContext.EventContext
     ) {
         switch protocolType {
+        case .standalone:
+            StandaloneConnectionLink(resolving: identifier, in: &eventContext).handleNetworkProtocolEvent(
+                event: event,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             external.handleNetworkProtocolEvent(event: event, for: instance, in: &eventContext)
@@ -2805,6 +3103,13 @@ public struct BaseInboundStreamFlowLinkage: InboundStreamFlowLinkage {
         in eventContext: inout NetworkContext.EventContext
     ) {
         switch protocolType {
+        case .standalone:
+            StandaloneConnectionLink(resolving: identifier, in: &eventContext).handleNewInboundFlowEvent(
+                flowInstance: flowInstance,
+                flowMetadata: flowMetadata,
+                for: instance,
+                in: &eventContext
+            )
         #if !NETWORK_EMBEDDED
         case .external(let external):
             external.handleNewInboundFlowEvent(
@@ -3242,6 +3547,17 @@ extension BaseOutboundStreamLinkage {
 }
 
 @available(Network 0.1.0, *)
+extension BaseStreamListenerLinkage {
+    /// The lower linkage of a stream that this listener's QUIC connection made on its own (the peer
+    /// opened it), with the storage and the connection's place in it filled in, as the listener does
+    /// for the flows that are attached to it.
+    internal func completingQUICFlow(_ lower: BaseOutboundStreamLinkage) -> BaseOutboundStreamLinkage {
+        guard case .quic(let index) = protocolType, let storage else { return lower }
+        return lower.setupOutboundLinkage(storage: storage, index: index)
+    }
+}
+
+@available(Network 0.1.0, *)
 extension BaseOutboundDatagramLinkage {
     /// This linkage with the storage and the connection's place filled in.
     internal func setupOutboundLinkage(storage: BaseNetworkProtocolStorage, index: NetworkStateIndex) -> Self {
@@ -3264,8 +3580,30 @@ extension BaseOutboundDatagramLinkage {
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 extension BaseInboundDatagramLinkage {
-    public init(quicPath: QUICPath) {
-        self.init(identifier: quicPath.identifier, storage: nil, protocolType: .quicPath(.init(quicPath)))
+    public init(quicPath path: MultiplexingPathIdentifier, identifier: InstanceIdentifier) {
+        // The path does not know the storage that holds its connection or where. The linkage that attaches the
+        // path knows, and completes this with `setupInboundLinkage(storage:index:)` before the lower protocol is
+        // given it.
+        self.init(identifier: identifier, storage: nil, protocolType: .quicPath(.none, path))
+    }
+}
+
+@available(Network 0.1.0, *)
+extension BaseDatagramMultipathLinkage {
+    /// The upper linkage of a path that this multipath linkage's QUIC connection made, with the storage and
+    /// the connection's place in it filled in, as the connection does for a path that is attached to it.
+    internal func completingQUICPath(_ upper: BaseInboundDatagramLinkage) -> BaseInboundDatagramLinkage {
+        guard case .quic(let index) = protocolType, let storage else { return upper }
+        return upper.setupInboundLinkage(storage: storage, index: index)
+    }
+}
+
+@available(Network 0.1.0, *)
+extension BaseInboundDatagramLinkage {
+    /// This linkage with the storage and the connection's place in it filled in.
+    internal func setupInboundLinkage(storage: BaseNetworkProtocolStorage, index: NetworkStateIndex) -> Self {
+        guard case .quicPath(_, let path) = protocolType else { return self }
+        return Self(identifier: identifier, storage: storage, protocolType: .quicPath(index, path))
     }
 }
 #endif

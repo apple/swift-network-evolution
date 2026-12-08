@@ -175,6 +175,15 @@ final class SwiftNetworkMultiplexingTests: NetTestCase {
             let readApplicationData = readApplicationBytes.withUnsafeBytes { [UInt8]($0) }
             XCTAssertEqual(inputPacketData, readApplicationData, "Failed to read expected multiplexed input data")
 
+            // Reading the datagram serviced it once. The read that found nothing more must not service
+            // again: that is a whole pass over the received datagrams for no datagrams.
+            XCTAssertGreaterThan(instance.receivedServicePasses, 0, "The received datagram was never serviced")
+            XCTAssertEqual(
+                instance.emptyReceivedServicePasses,
+                0,
+                "The protocol was asked to service received datagrams when there were none"
+            )
+
             instance.triggerNewFlowCreation()
             XCTAssertEqual(listenerHarness.upperHarnesses.count, 1, "Listener expects to have 1 inbound flows")
 
@@ -229,6 +238,8 @@ final class SwiftNetworkMultiplexingTests: NetTestCase {
                 "Failed to generate expected multiplexed output packet, second flow"
             )
 
+            self.checkPathChangesCarryPathProperties(instance: instance, lowerHarness: lowerHarness)
+
             upperHarness1.stop()
             upperHarness2.stop()
             upperHarness3.stop()
@@ -242,6 +253,40 @@ final class SwiftNetworkMultiplexingTests: NetTestCase {
         }
 
         wait(for: [dataExpectation], timeout: 5.0)
+    }
+
+    // The path reports its own primary and injected state with every change.
+    private func checkPathChangesCarryPathProperties(
+        instance: TestMultiplexingProtocol,
+        lowerHarness: DatagramLowerHarness<TestDatagramLinkageFamily>
+    ) {
+        guard let pathID = instance.somePathIdentifier else {
+            XCTFail("Multiplexing protocol has no path")
+            return
+        }
+        guard let established = instance.pathChanges.last else {
+            XCTFail("Connecting the path reported no change")
+            return
+        }
+        XCTAssertEqual(established.path, pathID)
+        guard case .established = established.event else {
+            XCTFail("Connecting the path reported \(established.event)")
+            return
+        }
+        // The first path is primary.
+        XCTAssertEqual(established.properties, MultiplexingPathProperties(isPrimary: true, isInjected: false))
+
+        _ = instance.withPath(pathID) { (path: inout TestDatagramPath) in path.pathIsInjected = true }
+        lowerHarness.deliverPathIsNotPrimary()
+        XCTAssertEqual(
+            instance.pathChanges.last?.properties,
+            MultiplexingPathProperties(isPrimary: false, isInjected: true)
+        )
+        lowerHarness.deliverPathIsPrimary()
+        XCTAssertEqual(
+            instance.pathChanges.last?.properties,
+            MultiplexingPathProperties(isPrimary: true, isInjected: true)
+        )
     }
 
     func testMultiplexingProtocolPendingStreams() {

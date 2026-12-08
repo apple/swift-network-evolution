@@ -58,7 +58,7 @@ extension Packet {
         number: PacketNumber,
         lastAcked: PacketNumber,
         keyState: PacketKeyState,
-        path: QUICPath,
+        path: borrowing QUICPath,
         tagSize: UInt8,
         pendingItems: inout PendingItems,
         sentPacketRecord: inout SentPacketRecord,
@@ -155,6 +155,9 @@ extension Packet {
         } else {
             shorthandFrames = nil
         }
+        #if !NETWORK_EMBEDDED
+        pendingItems.headerAndTagLength = reservedHeaderAndTagLength
+        #endif
         do throws(QUICError) {
             try pendingItems.write(
                 into: &outboundFrame,

@@ -140,6 +140,7 @@ public struct UDPProtocol: NetworkProtocol {
             case softwareChecksumReceive
             case softwareChecksumSend
             case addNetControlProtocolBytesReceived
+            case addNetControlProtocolPacketsReceived
             case addNetControlProtocolBytesSent
             case clear
         }
@@ -315,6 +316,7 @@ public struct UDPProtocol: NetworkProtocol {
                 }
 
                 var totalReceivedBytes: Int = 0
+                var totalReceivedPackets: Int = 0
                 frameArray.iterateMutableFrames { frame in
                     guard frame.isValid else {
                         log.info("UDP frame is no longer valid")
@@ -385,10 +387,12 @@ public struct UDPProtocol: NetworkProtocol {
 
                     self.receiveByteCount += (frameLength - UDPProtocol.headerLength)
                     totalReceivedBytes += frameLength
+                    totalReceivedPackets += 1
                     return .continueIterating
                 }
 
                 recordStatsEvent(stat: .addNetControlProtocolBytesReceived, value: totalReceivedBytes)
+                recordStatsEvent(stat: .addNetControlProtocolPacketsReceived, value: totalReceivedPackets)
                 guard !frameArray.isEmpty else {
                     log.error("Dropped inbound packets, checking for more")
                     continue
@@ -463,6 +467,9 @@ public struct UDPProtocol: NetworkProtocol {
                     try write.uint16NetworkByteOrder(localPort)
                     try write.uint16NetworkByteOrder(remotePort)
                     try write.uint16NetworkByteOrder(UInt16(length))
+                    if isIPv4 && self.flags.contains(.noChecksum) {
+                        try write.uint16(0)
+                    }
                 }
 
                 guard result.isValid else {

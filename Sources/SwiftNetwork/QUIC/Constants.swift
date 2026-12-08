@@ -26,7 +26,6 @@ enum Constants {
     static let maxStreamLimit: UInt64 = (UInt64.max >> 4) + 1  // UINT60_MAX
     static let minimumPayloadLength = 3
     static let activeCIDLimit: UInt64 = 64
-    static let maxDatagramFrameSize = 65535
     static let minimumPacketSize = 21
     static let maximumAllowedAckDelay = UInt32.max
     static let antiAmplificationFactor = 3
@@ -68,7 +67,8 @@ enum Constants {
     static let statelessResetTokenSize: Int = 16
     static let preferredAddressCIDSequenceNumber: UInt64 = 1
     static let defaultIdleTimeout: NetworkDuration = .seconds(30)
-    static let defaultMaxPTODuration: NetworkDuration = .minutes(2)
+    static let defaultMaxPTODuration: NetworkDuration = .seconds(20)
+    static let defaultPathRecoveryTimeout: NetworkDuration = .seconds(20)
     static let defaultMaxConnectionIDs = 8
     // Don't delay more than 10ms between two bursts
     static let maxBurstIntervalKernelPacing: NetworkDuration = .milliseconds(10)
