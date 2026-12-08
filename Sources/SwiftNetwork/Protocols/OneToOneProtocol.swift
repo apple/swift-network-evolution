@@ -536,6 +536,17 @@ extension OneToOneProtocolHandler where Self: ~Copyable {
             var snapshot = DataTransferSnapshot()
             updateDataTransferSnapshot(&snapshot)
             return .dataTransferSnapshot(snapshot)
+        #if !NETWORK_EMBEDDED
+        case .protocolMetadata:
+            var all = [AbstractProtocolMetadata]()
+            if case .protocolMetadata(let lowerMetadata) = lowerMetrics {
+                all = lowerMetadata
+            }
+            if let metadata {
+                all.append(metadata)
+            }
+            return .protocolMetadata(all)
+        #endif
         }
     }
 
