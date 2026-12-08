@@ -268,8 +268,8 @@ public struct IPProtocol: NetworkProtocol {
     }
 
     public struct IPMetadata: PerProtocolMetadata {
-        internal var _receiveTime: UInt64? = nil
-        var receiveTime: UInt64? {
+        internal var _receiveTime: NetworkClock.Instant? = nil
+        var receiveTime: NetworkClock.Instant? {
             get { _receiveTime }
             set {
                 guard !isStatic else {

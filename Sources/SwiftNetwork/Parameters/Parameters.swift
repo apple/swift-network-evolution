@@ -367,13 +367,13 @@ public struct Parameters: Hashable, CustomStringConvertible {
         set { modifyTCPOptions { $0.enableKeepaliveOffload = newValue } }
     }
 
-    var keepaliveIdleTime: UInt32 {
-        get { accessTCPOptions { $0?.keepaliveIdleTime ?? 0 } }
+    var keepaliveIdleTime: NetworkDuration {
+        get { accessTCPOptions { $0?.keepaliveIdleTime ?? .zero } }
         set { modifyTCPOptions { $0.keepaliveIdleTime = newValue } }
     }
 
-    var keepaliveInterval: UInt32 {
-        get { accessTCPOptions { $0?.keepaliveInterval ?? 0 } }
+    var keepaliveInterval: NetworkDuration {
+        get { accessTCPOptions { $0?.keepaliveInterval ?? .zero } }
         set { modifyTCPOptions { $0.keepaliveInterval = newValue } }
     }
 

@@ -69,8 +69,10 @@ public struct QUICConnectionProtocol: NetworkProtocol {
     #if !NETWORK_EMBEDDED
     typealias QUICMetadataSetterHandler = (@convention(block) (UInt64) -> Void)
     typealias QUICMetadataGetterHandler = (@convention(block) () -> UInt64)
-    public typealias QUICMetadata16SetterHandler = (@convention(block) (UInt16) -> Void)
-    public typealias QUICMetadata16GetterHandler = (@convention(block) () -> UInt16)
+    // NetworkDuration is not representable in Objective-C, so these cannot be blocks.
+    typealias QUICMetadataDurationGetterHandler = () -> NetworkDuration
+    public typealias QUICMetadataKeepaliveSetterHandler = (NetworkDuration?) -> Void
+    public typealias QUICMetadataKeepaliveGetterHandler = () -> NetworkDuration
     typealias QUICMetadataBoolSetterHandler = (@convention(block) (Bool) -> Void)
     typealias QUICMetadataBoolGetterHandler = (@convention(block) () -> Bool)
     typealias QUICMetadataInjectPacketHandler = (@convention(block) (UnsafePointer<UInt8>?, Int) -> Void)
@@ -804,9 +806,9 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         var getRemoteMaxStreamsBidirectionalHandler: QUICMetadataGetterHandler?
         var getRemoteMaxStreamsUnidirectionalHandler: QUICMetadataGetterHandler?
         var closeWithErrorHandler: QUICMetadataSetterHandler?
-        var getPeerIdleTimeoutHandler: QUICMetadataGetterHandler?
-        var setKeepaliveHandler: QUICMetadata16SetterHandler?
-        var getKeepaliveHandler: QUICMetadata16GetterHandler?
+        var getPeerIdleTimeoutHandler: QUICMetadataDurationGetterHandler?
+        var setKeepaliveHandler: QUICMetadataKeepaliveSetterHandler?
+        var getKeepaliveHandler: QUICMetadataKeepaliveGetterHandler?
         var injectPacketHandler: QUICMetadataInjectPacketHandler?
         var setApplicationResultHandler: QUICMetadataBoolSetterHandler?
         var getApplicationResultHandler: QUICMetadataGetApplicationResultHandler?
@@ -915,7 +917,8 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             }
         }
 
-        public func setKeepalive(keepAlive: UInt16) {
+        /// Set the keepalive interval, or pass `nil` to use the default interval.
+        public func setKeepalive(keepAlive: NetworkDuration?) {
             mutex.withLock { _ in
                 guard let setKeepalive = self.setKeepaliveHandler else {
                     return
@@ -1019,7 +1022,7 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             }
         }
 
-        public func setKeepalive(handler: @escaping QUICMetadata16SetterHandler) {
+        public func setKeepalive(handler: @escaping QUICMetadataKeepaliveSetterHandler) {
             mutex.withLock { _ in
                 self.setKeepaliveHandler = handler
             }
@@ -1093,25 +1096,21 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             }
         }
 
-        public func getPeerIdleTimeout() -> UInt64 {
+        public func getPeerIdleTimeout() -> NetworkDuration {
             mutex.withLock { _ in
-                var peerIdleTimeout: UInt64 = 0
                 guard let getPeerIdleTimeout = self.getPeerIdleTimeoutHandler else {
-                    return peerIdleTimeout
+                    return .zero
                 }
-                peerIdleTimeout = getPeerIdleTimeout()
-                return peerIdleTimeout
+                return getPeerIdleTimeout()
             }
         }
 
-        public func getKeepalive() -> UInt16 {
+        public func getKeepalive() -> NetworkDuration {
             mutex.withLock { _ in
-                var keepAlive: UInt16 = 0
                 guard let getKeepalive = self.getKeepaliveHandler else {
-                    return keepAlive
+                    return .zero
                 }
-                keepAlive = getKeepalive()
-                return keepAlive
+                return getKeepalive()
             }
         }
 
@@ -1163,13 +1162,13 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             }
         }
 
-        func getPeerIdleTimeout(handler: @escaping QUICMetadataGetterHandler) {
+        func getPeerIdleTimeout(handler: @escaping QUICMetadataDurationGetterHandler) {
             mutex.withLock { _ in
                 self.getPeerIdleTimeoutHandler = handler
             }
         }
 
-        func getKeepalive(handler: @escaping QUICMetadata16GetterHandler) {
+        func getKeepalive(handler: @escaping QUICMetadataKeepaliveGetterHandler) {
             mutex.withLock { _ in
                 self.getKeepaliveHandler = handler
             }

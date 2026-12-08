@@ -1011,19 +1011,12 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
         }
 
-        self.connectionMetadata.setKeepalive { (keepaliveSeconds: UInt16) in
+        self.connectionMetadata.setKeepalive { (keepaliveDuration: NetworkDuration?) in
             self.fromExternal { eventContext in
-                if keepaliveSeconds == Constants.defaultKeepaliveValue {
-                    self.keepaliveConfigure(
-                        duration: Constants.defaultKeepaliveDuration,
-                        in: &eventContext
-                    )
-                } else {
-                    self.keepaliveConfigure(
-                        duration: .seconds(keepaliveSeconds),
-                        in: &eventContext
-                    )
-                }
+                self.keepaliveConfigure(
+                    duration: keepaliveDuration ?? Constants.defaultKeepaliveDuration,
+                    in: &eventContext
+                )
             }
         }
 
@@ -1049,8 +1042,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             return remoteMaxStreams
         }
         self.connectionMetadata.getKeepalive {
-            let keepaliveSeconds = self.keepaliveDuration.seconds
-            return UInt16(keepaliveSeconds)
+            self.keepaliveDuration
         }
 
         self.connectionMetadata.getLocalConnectionIDs {
@@ -1459,7 +1451,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         if let idleTimeout = quicOptions.perProtocolOptions?.quicConnectionOptions.idleTimeout {
             localTransportParameters.append(
-                .maxIdleTimeout(value: UInt64(idleTimeout.milliseconds))
+                .maxIdleTimeout(duration: idleTimeout)
             )
         }
         logTransportParameters(owner: .local, transportParameters: localTransportParameters)
@@ -1698,9 +1690,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     }
 
     private func _startIdleTimer(in eventContext: inout NetworkContext.EventContext) -> Bool {
-        let value = localTransportParameters.intValue(.maxIdleTimeout)
-        if value > 0 {
-            idleTimeout = .milliseconds(value)
+        let value = localTransportParameters.maxIdleTimeout
+        if value > .zero {
+            idleTimeout = value
             log.debug("Parameter configured idle timeout: \(self.idleTimeout)")
         } else {
             idleTimeout = Constants.defaultIdleTimeout
@@ -1732,15 +1724,15 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     func configureTimeoutPostHandshake() {
         // Only attempt to disable idle timeout if the connection is past the handshake stage
         if state == .connected {
-            let idleTimeoutLocal = localTransportParameters.intValue(.maxIdleTimeout)
-            let idleTimeoutRemote = remoteTransportParameters?.intValue(.maxIdleTimeout) ?? 0
+            let idleTimeoutLocal = localTransportParameters.maxIdleTimeout
+            let idleTimeoutRemote = remoteTransportParameters?.maxIdleTimeout ?? .zero
             // An idle timeout value of 0 implies the absence of idle
             // timeout. Therefore when either of the idle timeouts is 0,
             // consider the other one, else take the minimum of the two.
             let minIdleTimeout =
-                (idleTimeoutLocal == 0 || idleTimeoutRemote == 0)
+                (idleTimeoutLocal == .zero || idleTimeoutRemote == .zero)
                 ? (idleTimeoutLocal + idleTimeoutRemote) : min(idleTimeoutLocal, idleTimeoutRemote)
-            if minIdleTimeout == 0 {
+            if minIdleTimeout == .zero {
                 log.info("Idle timeout is not configured by any endpoint, disabling timer")
                 if let idleTimerID {
                     timer.remove(idleTimerID)
@@ -3722,19 +3714,19 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             // We'll setup the timer once we are connected.
             return
         }
-        let idleTimeoutLocal = self.localTransportParameters.intValue(.maxIdleTimeout)
-        let idleTimeoutRemote = self.remoteTransportParameters?.intValue(.maxIdleTimeout) ?? 0
+        let idleTimeoutLocal = self.localTransportParameters.maxIdleTimeout
+        let idleTimeoutRemote = self.remoteTransportParameters?.maxIdleTimeout ?? .zero
 
         // An idle timeout value of 0 implies the absence of idle timeout.
         // Therefore when either of the idle timeouts is 0, consider the other
         // one, else take the minimum of the two.
         var minIdleTime: NetworkDuration = .zero
-        if idleTimeoutLocal == 0 {
-            minIdleTime = .milliseconds(idleTimeoutRemote)
-        } else if idleTimeoutRemote == 0 {
-            minIdleTime = .milliseconds(idleTimeoutLocal)
+        if idleTimeoutLocal == .zero {
+            minIdleTime = idleTimeoutRemote
+        } else if idleTimeoutRemote == .zero {
+            minIdleTime = idleTimeoutLocal
         } else {
-            minIdleTime = .milliseconds(min(idleTimeoutLocal, idleTimeoutRemote))
+            minIdleTime = min(idleTimeoutLocal, idleTimeoutRemote)
         }
         if keepaliveTimerID == nil {
             keepaliveTimerID = timer.insert(
@@ -5241,7 +5233,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     sendTimeContinuous: &sendTimeContinuous
                 )
                 if sendTimeAbsolute >= .zero {
-                    outFrame.departureTime = UInt64(sendTimeAbsolute.time.nanoseconds)
+                    outFrame.departureTime = sendTimeAbsolute
                     stats.increment(.txDepartureTimestamp)
                     sentPacketRecord.pacedSendTime = sendTimeContinuous
                 }
