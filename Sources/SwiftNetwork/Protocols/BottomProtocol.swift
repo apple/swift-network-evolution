@@ -358,6 +358,10 @@ extension BottomProtocolHandler where Self: ~Copyable {
             var snapshot = DataTransferSnapshot()
             updateDataTransferSnapshot(&snapshot)
             return .dataTransferSnapshot(snapshot)
+        #if !NETWORK_EMBEDDED
+        case .protocolMetadata:
+            return .protocolMetadata(metadata.map { [$0] } ?? [])
+        #endif
         }
     }
 

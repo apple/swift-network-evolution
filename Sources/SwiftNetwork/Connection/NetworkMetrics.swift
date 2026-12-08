@@ -17,6 +17,10 @@
 public enum RequestedNetworkMetrics {
     case protocolEstablishmentReports
     case dataTransferSnapshot
+    #if !NETWORK_EMBEDDED
+    /// The metadata of every protocol in the stack, lowest first.
+    case protocolMetadata
+    #endif
 }
 
 @_spi(ProtocolProvider)
@@ -24,4 +28,7 @@ public enum RequestedNetworkMetrics {
 public enum NetworkMetrics {
     case protocolEstablishmentReports([ProtocolEstablishmentReport])
     case dataTransferSnapshot(DataTransferSnapshot)
+    #if !NETWORK_EMBEDDED
+    case protocolMetadata([AbstractProtocolMetadata])
+    #endif
 }
