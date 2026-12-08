@@ -2964,7 +2964,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
 
         guard let eligibleCID else {
-            log.error("No available DCIDs to assign")
+            log.debug("No available DCIDs to assign")
             return false
         }
         remoteCIDs.markUsed(eligibleCID)
