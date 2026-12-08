@@ -929,7 +929,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         self.withMutableQUICStreams(unidirectional: false) {
             mutableStreamsState in
             mutableStreamsState.updateLocalMaxStreams(
-                server: self.isServer,
                 newMaxStreams: Int(newMaxStreams),
                 logIDString: self.logPrefixer.logIDString
             )
@@ -953,7 +952,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         self.withMutableQUICStreams(unidirectional: true) {
             mutableStreamsState in
             mutableStreamsState.updateLocalMaxStreams(
-                server: self.isServer,
                 newMaxStreams: Int(newMaxStreams),
                 logIDString: self.logPrefixer.logIDString
             )
@@ -1539,12 +1537,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         localTransportParameters.append(initialMaxStreamsUnidirectionalParameter)
 
         bidirectionalStreams.updateLocalMaxStreams(
-            server: isServer,
             newMaxStreams: (Int(initialMaxStreamsBidirectional)),
             logIDString: logPrefixer.logIDString
         )
         unidirectionalStreams.updateLocalMaxStreams(
-            server: isServer,
             newMaxStreams: (Int(initialMaxStreamsUnidirectional)),
             logIDString: logPrefixer.logIDString
         )
@@ -3406,11 +3402,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         if let streamID {
             log.debug("Set known flow \(flowID.debugDescription) for key \(streamID)")
             knownFlows[streamID] = flowID
-            if isUnidirectional {
-                self.unidirectionalStreams.incrementActiveStreams()
-            } else {
-                self.bidirectionalStreams.incrementActiveStreams()
-            }
             stream.outboundStreamReady()
         } else {
             log.debug("Add pending stream for flow \(flowID.debugDescription)")
@@ -6196,49 +6187,28 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         if let streamID = stream.streamID {
             if streamID.isReceiveOnly(server: self.isServer) {
                 if let maximumConcurrentUnidirectionalStreams {
-                    unidirectionalStreams.decrementActiveStreams()
-                    let activeUnidirectionalStreams = unidirectionalStreams.activeStreamsRemaining()
+                    unidirectionalStreams.decrementActiveInboundStreams()
+                    let activeUnidirectionalStreams = unidirectionalStreams.activeInboundStreamsRemaining()
 
-                    log.info("New active unidirectional streams: \(activeUnidirectionalStreams)")
+                    log.info("New active inbound unidirectional streams: \(activeUnidirectionalStreams)")
 
-                    let window = maximumConcurrentUnidirectionalStreams / 2
-                    let withinThreshold: Bool
-                    if let nextstreamID = unidirectionalStreams.nextInboundStreamID {
-                        withinThreshold = unidirectionalStreams.newStreamIDsAreBlocked(
-                            nextstreamID,
-                            server: isServer,
-                            window: window
-                        )
-                        if withinThreshold {
-                            log.debug(
-                                "Next inbound unidirectional stream is within \(window) of being blocked"
-                            )
-                        }
-                    } else {
-                        withinThreshold = false
-                    }
-
-                    if withinThreshold,
-                        activeUnidirectionalStreams < maximumConcurrentUnidirectionalStreams
-                    {
-                        let additionalStreamsToAllow =
-                            maximumConcurrentUnidirectionalStreams - activeUnidirectionalStreams
-                        let originalMaxStreams = unidirectionalStreams.localMaxStreams
-                        let newMaxStreams = originalMaxStreams + additionalStreamsToAllow
+                    if let newMaxStreams = unidirectionalStreams.localMaxStreamsToAdvertise(
+                        maximumConcurrentStreams: maximumConcurrentUnidirectionalStreams
+                    ) {
+                        log.info("New max unidirectional streams: \(newMaxStreams)")
                         unidirectionalStreams.updateLocalMaxStreams(
-                            server: self.isServer,
                             newMaxStreams: newMaxStreams,
                             logIDString: self.logPrefixer.logIDString
                         )
                         sendMaxStreamsUnidirectional()
                     }
                 }
-            } else if streamID.isLocalBidirectional(server: self.isServer) {
+            } else if streamID.isRemoteBidirectional(server: self.isServer) {
                 if let maximumConcurrentBidirectionalStreams {
-                    bidirectionalStreams.decrementActiveStreams()
-                    let activeBidirectionalStreams = bidirectionalStreams.activeStreamsRemaining()
+                    bidirectionalStreams.decrementActiveInboundStreams()
+                    let activeBidirectionalStreams = bidirectionalStreams.activeInboundStreamsRemaining()
 
-                    log.info("New active bidirectional streams: \(activeBidirectionalStreams)")
+                    log.info("New active inbound bidirectional streams: \(activeBidirectionalStreams)")
 
                     log.info(
                         "Max concurrent bidirectional streams: \(maximumConcurrentBidirectionalStreams)"
@@ -6251,34 +6221,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     let nextInboundStreamID = bidirectionalStreams.nextInboundStreamID?.value ?? 0
                     log.info("Next inbound bidirectional stream ID: \(nextInboundStreamID)")
 
-                    let window = maximumConcurrentBidirectionalStreams / 2
-                    let withinThreshold: Bool
-                    if let nextstreamID = bidirectionalStreams.nextInboundStreamID {
-                        withinThreshold = bidirectionalStreams.newStreamIDsAreBlocked(
-                            nextstreamID,
-                            server: isServer,
-                            window: window
-                        )
-                        if withinThreshold {
-                            log.debug(
-                                "Next inbound bidirectional stream is within \(window) of being blocked"
-                            )
-                        }
-                    } else {
-                        withinThreshold = false
-                    }
-
-                    if withinThreshold,
-                        activeBidirectionalStreams < maximumConcurrentBidirectionalStreams
-                    {
-                        let additionalStreamsToAllow =
-                            maximumConcurrentBidirectionalStreams - activeBidirectionalStreams
-                        let originalMaxStreams = bidirectionalStreams.localMaxStreams
-                        let newMaxStreams = originalMaxStreams + additionalStreamsToAllow
+                    if let newMaxStreams = bidirectionalStreams.localMaxStreamsToAdvertise(
+                        maximumConcurrentStreams: maximumConcurrentBidirectionalStreams
+                    ) {
                         log.info("New max bidirectional streams: \(newMaxStreams)")
-
                         bidirectionalStreams.updateLocalMaxStreams(
-                            server: self.isServer,
                             newMaxStreams: newMaxStreams,
                             logIDString: self.logPrefixer.logIDString
                         )
@@ -7161,10 +7108,7 @@ extension QUICConnection {
 
         knownFlows[streamID] = flowID
         if !stream.unidirectional {
-            self.bidirectionalStreams.incrementActiveStreams()
             stream.receiveState = .receive
-        } else {
-            self.unidirectionalStreams.incrementActiveStreams()
         }
         stream.sendState = .ready
         startOutboundStream(stream: &stream, for: flowID, in: &eventContext)
@@ -7454,10 +7398,14 @@ extension QUICConnection {
                 "Set stream \(newStreamID.description) for flow \(newFlowIdentifier.debugDescription)"
             )
 
+            // Every stream opened here, including the lower-numbered ones opened implicitly, is
+            // decremented when it closes, so each must be counted against the concurrency limit.
             if streamID.isBidirectional {
                 stats.increment(.inboundBidirectionalStreams)
+                self.bidirectionalStreams.incrementActiveInboundStreams()
             } else {
                 stats.increment(.inboundUnidirectionalStreams)
+                self.unidirectionalStreams.incrementActiveInboundStreams()
             }
             if newStreamID == streamID {
                 log.info("Creating inbound stream \(streamID)")
@@ -7474,10 +7422,8 @@ extension QUICConnection {
         }
         if streamID.isBidirectional {
             self.bidirectionalStreams.nextInboundStreamID = theNextStreamID
-            self.bidirectionalStreams.incrementActiveStreams()
         } else {
             self.unidirectionalStreams.nextInboundStreamID = theNextStreamID
-            self.unidirectionalStreams.incrementActiveStreams()
         }
         return (created: true, checkZombie: false)
     }
