@@ -2894,6 +2894,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
         ) ?? nil {
             log.notice("Using new DCID: \(pathDCID)")
+        } else {
+            log.info("No unused DCID to switch to after the peer's SCID changed")
         }
 
         announceNewConnectionIDs(count: 1, in: &eventContext)
@@ -2960,7 +2962,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
 
         guard let eligibleCID else {
-            log.error("No available DCIDs to assign")
+            log.debug("No available DCIDs to assign")
             return false
         }
         remoteCIDs.markUsed(eligibleCID)

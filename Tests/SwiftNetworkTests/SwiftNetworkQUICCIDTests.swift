@@ -124,6 +124,65 @@ final class SwiftNetworkQUICCIDTests: NetTestCase {
         XCTAssertEqual(retiredStatelessResetToken, expectedStatelessResetToken)
     }
 
+    func testQUICPeerSwitchingCIDWithoutSpareCIDKeepsConnectionOpen() {
+        var reportedError: NetworkError?
+        var clientDCIDBefore: QUICConnectionID?
+        var clientDCIDAfter: QUICConnectionID?
+        var serverSwitched = false
+        let serverOptions = QUICProtocol.options()
+        // The server never issues a second connection ID, so the client has none to switch to.
+        serverOptions.modifyConnectionOptions { $0.disableAutomaticNewConnectionIDs = true }
+        // The client needs a non-zero-length connection ID to be able to issue more of them.
+        let clientOptions = QUICProtocol.options()
+        clientOptions.modifyConnectionOptions { $0.initialSourceConnectionID = QUICConnectionID(8) }
+        QUICTestHarness().runQUICTest(
+            streamCount: 1,
+            blockSize: 1000,
+            blockCount: 1,
+            sendFIN: false,
+            clientOptions: clientOptions,
+            serverOptions: serverOptions,
+            afterData: { harness in
+                guard let state = harness.state else {
+                    XCTFail("State needs to be present to proceed")
+                    return
+                }
+                let client = state.clientInstance
+                let server = state.serverInstance
+                harness.onContext {
+                    state.clientHarness.waitForError { error in
+                        reportedError = error
+                    }
+                }
+                harness.wait(
+                    until: { server.remoteCIDs.count > 0 },
+                    timeout: 5.0,
+                    "server to learn the client's new connection ID"
+                )
+                harness.onContext {
+                    clientDCIDBefore = client.withCurrentPath { (path: inout QUICPath) in path.dcid } ?? nil
+                    // The server moves to the client's new connection ID, as quic-go and quinn do.
+                    serverSwitched = server.fromExternal { eventContext in
+                        server.withCurrentPath { (path: inout QUICPath) in
+                            server.assignNewDCID(to: &path, in: &eventContext)
+                        } ?? false
+                    }
+                    // Anything the server sends now carries the new connection ID.
+                    XCTAssertTrue(state.serverHarness.upperHarnesses[0].write(Array("after switch".utf8)))
+                }
+                harness.allow(.milliseconds(200))
+                harness.flush()
+                harness.onContext {
+                    clientDCIDAfter = client.withCurrentPath { (path: inout QUICPath) in path.dcid } ?? nil
+                }
+            }
+        )
+        XCTAssertTrue(serverSwitched, "The server should switch to the client's new connection ID")
+        XCTAssertNotNil(clientDCIDBefore)
+        XCTAssertEqual(clientDCIDAfter, clientDCIDBefore, "With no spare CID, the client keeps its DCID")
+        XCTAssertNil(reportedError, "Having no spare CID is not an error")
+    }
+
     func testQUICStatelessResetWithTokenForLaterConnectionID() {
         // The server issues a second connection ID in a NEW_CONNECTION_ID frame, with its own
         // stateless reset token. Once the client has moved over to that connection ID, a stateless
