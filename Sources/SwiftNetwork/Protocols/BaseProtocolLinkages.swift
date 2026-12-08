@@ -1548,6 +1548,44 @@ public struct BaseDatagramMultipathLinkage: DatagramMultipathLinkage {
         parameters: Parameters?,
         path: PathProperties?
     ) throws(NetworkError) {
+        try invokeAttachLowerProtocolForNewPath(
+            lowerProtocol,
+            remote: remote,
+            local: local,
+            parameters: parameters,
+            path: path,
+            attributes: MultiplexingPathAttributes()
+        )
+    }
+
+    #if !NETWORK_NO_SWIFT_QUIC
+    public func invokeFallbackChanged(_ advice: FallbackAdvice) {
+        #if !NETWORK_EMBEDDED
+        if case .external = protocolType {
+            return
+        }
+        #endif
+        guard let storage else { return }
+        #if !NETWORK_NO_SWIFT_QUIC
+        // The advice can arrive after the connection went away, when its identifier no longer resolves either
+        guard case .quic(let index) = protocolType, storage.quicInstances.isPresent(index) else { return }
+        identifier.fromExternal(in: &storage.context.eventContext) { eventContext in
+            let connection = storage.quicInstances[index]
+            guard connection.identifier == identifier else { return }
+            connection.handleFallbackChanged(advice, in: &eventContext)
+        }
+        #endif
+    }
+    #endif
+
+    public func invokeAttachLowerProtocolForNewPath(
+        _ lowerProtocol: MultipathLowerProtocol,
+        remote: Endpoint?,
+        local: Endpoint?,
+        parameters: Parameters?,
+        path: PathProperties?,
+        attributes: MultiplexingPathAttributes
+    ) throws(NetworkError) {
         #if !NETWORK_EMBEDDED
         // A foreign protocol enters its own stack, so hand the whole call over before acquiring
         // anything here.
@@ -1581,6 +1619,7 @@ public struct BaseDatagramMultipathLinkage: DatagramMultipathLinkage {
                     local: local,
                     parameters: parameters,
                     path: path,
+                    attributes: attributes,
                     completingUpperLinkage: { $0.setupInboundLinkage(storage: storage, index: index) },
                     in: &eventContext
                 )

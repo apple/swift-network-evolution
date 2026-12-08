@@ -33,6 +33,32 @@ import Dispatch
 internal import Synchronization
 #endif
 
+@available(Network 0.1.0, *)
+private struct MigrationOptionDefaults {
+    var ptoThreshold: Int
+    var keepaliveThreshold: Int
+    var fallbackThreshold: NetworkDuration
+    var ignoreLinkQuality: Bool
+
+    static var current: MigrationOptionDefaults {
+        #if !NETWORK_NO_SWIFT_QUIC
+        return MigrationOptionDefaults(
+            ptoThreshold: QUICPreferences.shared.migrationPTOThreshold,
+            keepaliveThreshold: QUICPreferences.shared.migrationKeepaliveThreshold,
+            fallbackThreshold: QUICPreferences.shared.migrationFallbackThreshold,
+            ignoreLinkQuality: QUICPreferences.shared.migrationIgnoreLinkQuality
+        )
+        #else
+        return MigrationOptionDefaults(
+            ptoThreshold: 3,
+            keepaliveThreshold: 2,
+            fallbackThreshold: .milliseconds(100),
+            ignoreLinkQuality: false
+        )
+        #endif
+    }
+}
+
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 public struct QUICConnectionProtocol: NetworkProtocol {
@@ -223,6 +249,39 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         public var pathRecoveryTimeout: NetworkDuration {
             get { self._pathRecoveryTimeout }
             set { self._pathRecoveryTimeout = newValue }
+        }
+
+        internal var _multipathService: Parameters.MultipathServiceType?
+        public var multipathService: Parameters.MultipathServiceType? {
+            get { self._multipathService }
+            set { self._multipathService = newValue }
+        }
+
+        internal var _migrationPTOThreshold: Int = MigrationOptionDefaults.current.ptoThreshold
+        public var migrationPTOThreshold: Int {
+            get { self._migrationPTOThreshold }
+            set { self._migrationPTOThreshold = max(1, newValue) }
+        }
+
+        internal var _migrationKeepaliveThreshold: Int = MigrationOptionDefaults.current.keepaliveThreshold
+        public var migrationKeepaliveThreshold: Int {
+            get { self._migrationKeepaliveThreshold }
+            set { self._migrationKeepaliveThreshold = max(1, newValue) }
+        }
+
+        internal var _fallbackThreshold: NetworkDuration = MigrationOptionDefaults.current.fallbackThreshold
+        /// How slow the path's round trip has to be before the connection moves to a path the system advises falling
+        /// back to. A fallback that is preferred, or a path with worse link quality, does not wait for it.
+        public var fallbackThreshold: NetworkDuration {
+            get { self._fallbackThreshold }
+            set { self._fallbackThreshold = max(.zero, newValue) }
+        }
+
+        internal var _ignoreLinkQuality = MigrationOptionDefaults.current.ignoreLinkQuality
+        /// Whether the link quality of the paths is left out of the decision to fall back.
+        public var ignoreLinkQuality: Bool {
+            get { self._ignoreLinkQuality }
+            set { self._ignoreLinkQuality = newValue }
         }
 
         #if !NETWORK_EMBEDDED
@@ -612,7 +671,13 @@ public struct QUICConnectionProtocol: NetworkProtocol {
                 && lhs.peerParametersOverriden == rhs.peerParametersOverriden
                 && lhs.probeSimultaneously == rhs.probeSimultaneously
                 && lhs.phoneCallRelayOptimization == rhs.phoneCallRelayOptimization
-                && lhs.ignorePathErrors == rhs.ignorePathErrors && lhs.setupPlaceholder == rhs.setupPlaceholder
+                && lhs.ignorePathErrors == rhs.ignorePathErrors
+                && lhs.multipathService == rhs.multipathService
+                && lhs.migrationPTOThreshold == rhs.migrationPTOThreshold
+                && lhs.migrationKeepaliveThreshold == rhs.migrationKeepaliveThreshold
+                && lhs.fallbackThreshold == rhs.fallbackThreshold
+                && lhs.ignoreLinkQuality == rhs.ignoreLinkQuality
+                && lhs.setupPlaceholder == rhs.setupPlaceholder
                 && lhs.pathRecoveryTimeout == rhs.pathRecoveryTimeout
                 && lhs.disableAutomaticNewConnectionIDs == rhs.disableAutomaticNewConnectionIDs
                 && lhs.testSendingShortPackets == rhs.testSendingShortPackets
