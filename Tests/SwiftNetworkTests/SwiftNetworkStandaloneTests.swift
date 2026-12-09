@@ -485,6 +485,58 @@ final class SwiftNetworkStandaloneTests: NetTestCase {
         server.close()
     }
 
+    /// A stream's outbound room is what its flow control and the connection's allow, and it falls as data
+    /// is queued: a driver that hands what a stream may take to its writer relies on that.
+    func testStandaloneQUICOutboundRoomFallsAsDataIsQueued() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback)
+        let server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+        let flow = try client.openStream()
+        client.connect(flow: flow)
+        XCTAssertTrue(
+            drive(loopback, client, server) { loopback.clientEvents.contains(connected: flow) },
+            "the stream should connect"
+        )
+
+        let before = try client.outboundRoomAvailable(flow: flow)
+        XCTAssertGreaterThan(before, 0, "a connected stream has room")
+        XCTAssertTrue(client.writeStream(flow: flow, [UInt8](repeating: 7, count: 4096)))
+        let after = try client.outboundRoomAvailable(flow: flow)
+        XCTAssertLessThan(after, before, "queued data takes room")
+
+        XCTAssertThrowsError(try client.outboundRoomAvailable(flow: StandaloneFlowID(rawValue: 12345)))
+
+        client.teardown(flow: flow)
+        for inbound in loopback.serverEvents.newInboundFlows { server.teardown(flow: inbound) }
+        client.close()
+        server.close()
+    }
+
+    /// The connection's metadata is there without any flow, once the handshake has completed: it carries
+    /// the peer's datagram frame size and takes the keepalive interval.
+    func testStandaloneQUICConnectionMetadataNeedsNoFlow() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback, datagram: true)
+        let server = try makeServer(loopback, datagram: true)
+        server.connect()
+        client.connect()
+        XCTAssertTrue(
+            drive(loopback, client, server) { loopback.clientEvents.contains(connected: nil) },
+            "the connection should complete its handshake"
+        )
+
+        let metadata = try XCTUnwrap(client.getConnectionMetadata()?.connectionMetadata)
+        XCTAssertEqual(metadata.remoteMaxDatagramFrameSize, 65535)
+        XCTAssertEqual(metadata.getKeepalive(), 0)
+        metadata.setKeepalive(keepAlive: 7)
+        XCTAssertEqual(try XCTUnwrap(client.getConnectionMetadata()?.connectionMetadata).getKeepalive(), 7)
+
+        client.close()
+        server.close()
+    }
+
     /// A unidirectional stream gets a unidirectional stream ID (bit 1 of the ID, RFC 9000 Section 2.1),
     /// which the peer is told with the new flow, and the data arrives.
     func testStandaloneQUICUnidirectionalStream() throws {

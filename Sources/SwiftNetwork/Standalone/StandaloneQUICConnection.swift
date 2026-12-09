@@ -365,6 +365,25 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
         try? flowLink(flow).getMetadata(context: context)
     }
 
+    /// The metadata of the QUIC connection itself, which holds the connection-wide settings: the keepalive
+    /// interval (`connectionMetadata?.setKeepalive(keepAlive:)`), the peer's maximum datagram frame size
+    /// (`connectionMetadata?.remoteMaxDatagramFrameSize`) and the like.
+    ///
+    /// Unlike `getMetadata(flow:)`, this needs no flow, so it is there before the first stream is opened.
+    /// It reports the peer's settings once the handshake has completed.
+    public func getConnectionMetadata() -> ProtocolMetadata<QUICProtocol>? {
+        streamListener.invokeGetMetadata(for: streamConnection.identifier, in: &context.eventContext)
+    }
+
+    /// How many more bytes of a stream's data the connection takes now: what the stream's flow control
+    /// and the connection's allow. A stream that can take more reports `outboundRoomAvailable` events as
+    /// room opens. Call it from the event that reports the stream writable, and as the data is written.
+    ///
+    /// Throws `ENOENT` if there is no such flow, and `ENOTCONN` if the flow is closed or is not a stream.
+    public func outboundRoomAvailable(flow: StandaloneFlowID) throws(NetworkError) -> Int {
+        try flowLink(flow).outboundRoomAvailable(context: context)
+    }
+
     // MARK: - From the application
 
     public func sendStreamData(
