@@ -108,6 +108,14 @@ public struct AddressEndpoint: EndpointProtocol, EndpointCommonProtocol, Sendabl
         self.interface = nil
     }
 
+    /// Whether this is a VM socket address, which has no `AddressFamily`.
+    #if NETWORK_PRIVATE
+    var isVSock: Bool {
+        if case .vm = type { return true }
+        return false
+    }
+    #endif
+
     var addressFamily: AddressFamily? {
         switch type {
         case .v4: return .ipv4

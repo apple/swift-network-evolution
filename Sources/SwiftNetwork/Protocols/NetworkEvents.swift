@@ -45,6 +45,7 @@ public struct NetworkProtocolEvent: Sendable, Equatable, CustomStringConvertible
         case handshakeComplete(report: ProtocolEstablishmentReport)
         case doNotReuse
         case delayStartChildFlow(delay: Bool)
+        case metadataChanged(identifier: ProtocolIdentifier)
         case quic(event: QUICEvent)
         #if !NETWORK_EMBEDDED
         case custom(event: any DomainSpecificNetworkProtocolEvent)
@@ -68,6 +69,8 @@ public struct NetworkProtocolEvent: Sendable, Equatable, CustomStringConvertible
                 return lReport == rReport
             case (.delayStartChildFlow(let lDelay), .delayStartChildFlow(let rDelay)):
                 return lDelay == rDelay
+            case (.metadataChanged(let lIdentifier), .metadataChanged(let rIdentifier)):
+                return lIdentifier == rIdentifier
             default:
                 return false
             }
@@ -137,10 +140,29 @@ public struct NetworkProtocolEvent: Sendable, Equatable, CustomStringConvertible
         .init(internalEvent: .doNotReuse)
     }
 
+    /// The protocol `identifier` has new metadata, which the flow at the top of the stack can read again.
+    static func metadataChanged(_ identifier: ProtocolIdentifier) -> NetworkProtocolEvent {
+        .init(internalEvent: .metadataChanged(identifier: identifier))
+    }
+
     /// Whether the endpoint's child, which the stack is waiting on, should wait before it starts.
     static public func delayStartChildFlow(_ delay: Bool) -> NetworkProtocolEvent {
         .init(internalEvent: .delayStartChildFlow(delay: delay))
     }
+
+    /// The protocol whose metadata changed, if this is such an event.
+    public var metadataChangedIdentifier: ProtocolIdentifier? {
+        if case .metadataChanged(let identifier) = internalEvent { return identifier }
+        return nil
+    }
+
+    #if !NETWORK_EMBEDDED
+    /// The event of a protocol outside this package, if this is one.
+    public var customEvent: (any DomainSpecificNetworkProtocolEvent)? {
+        if case .custom(let event) = internalEvent { return event }
+        return nil
+    }
+    #endif
 
     /// Whether this is a flow control event, and if so whether the flow is controlled.
     public var flowControlState: Bool? {
@@ -165,6 +187,7 @@ public struct NetworkProtocolEvent: Sendable, Equatable, CustomStringConvertible
         case .handshakeComplete(let report): return "Handshake Complete (\(report.protocolIdentifier.name))"
         case .doNotReuse: return "Do Not Reuse"
         case .delayStartChildFlow(let delay): return delay ? "Delay Start Child Flow" : "Start Child Flow"
+        case .metadataChanged(let identifier): return "Metadata Changed (\(identifier.name))"
         case .viabilityChanged(let viable):
             if viable {
                 return "Viable"
@@ -194,6 +217,7 @@ public struct ApplicationEvent: Sendable, Equatable, CustomStringConvertible {
         case outboundDataPending(pending: Bool)
         case quic(event: QUICApplicationEvent)
         #if !NETWORK_EMBEDDED
+        case pathUpdated(path: SendablePath)
         case custom(event: any DomainSpecificApplicationEvent)
         #endif
 
@@ -202,6 +226,10 @@ public struct ApplicationEvent: Sendable, Equatable, CustomStringConvertible {
             case (.dataStall, .dataStall): return true
             case (.connectionIdle(let lState), .connectionIdle(let rState)): return lState == rState
             case (.outboundDataPending(let lState), .outboundDataPending(let rState)): return lState == rState
+            #if !NETWORK_EMBEDDED
+            // PathProperties is not Equatable, so only the kind of event is compared, not the path it carries
+            case (.pathUpdated, .pathUpdated): return true
+            #endif
             default:
                 return false
             }
@@ -216,6 +244,7 @@ public struct ApplicationEvent: Sendable, Equatable, CustomStringConvertible {
         case .outboundDataPending: return nil
         case .quic(let event): return event.domain
         #if !NETWORK_EMBEDDED
+        case .pathUpdated: return nil
         case .custom(let event): return event.domain
         #endif
         }
@@ -250,6 +279,25 @@ public struct ApplicationEvent: Sendable, Equatable, CustomStringConvertible {
     }
 
     #if !NETWORK_EMBEDDED
+    /// A path carried by an event. `PathProperties` is not `Sendable`, but an event is handed from one protocol to
+    /// the next on the context that owns both, and only read there.
+    struct SendablePath: @unchecked Sendable {
+        let path: PathProperties
+    }
+
+    /// The flow was given a new path, which the protocols that follow the path, such as the sockets and IP, apply.
+    static public func pathUpdated(_ path: PathProperties) -> ApplicationEvent {
+        .init(internalEvent: .pathUpdated(path: SendablePath(path: path)))
+    }
+
+    /// The path the flow was given, if this is that event.
+    public var updatedPath: PathProperties? {
+        if case .pathUpdated(let path) = internalEvent { return path.path }
+        return nil
+    }
+    #endif
+
+    #if !NETWORK_EMBEDDED
     public init(custom: (any DomainSpecificApplicationEvent)) {
         self.internalEvent = .custom(event: custom)
     }
@@ -272,6 +320,7 @@ public struct ApplicationEvent: Sendable, Equatable, CustomStringConvertible {
             }
         case .quic(let event): return event.description
         #if !NETWORK_EMBEDDED
+        case .pathUpdated: return "Path Updated"
         case .custom(let event): return event.description
         #endif
         }

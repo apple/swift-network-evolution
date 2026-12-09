@@ -3211,6 +3211,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     }
 
     #if !NETWORK_EMBEDDED
+    public func anyMetadata(flow flowID: MultiplexedFlowIdentifier) -> AbstractProtocolMetadata? {
+        let metadata: ProtocolMetadata<QUICProtocol>? = getMetadata(flow: flowID)
+        return metadata
+    }
+
     public func getMetadata<P: NetworkProtocol>(
         flow flowID: MultiplexedFlowIdentifier
     ) -> ProtocolMetadata<P>? {

@@ -426,7 +426,6 @@ public struct IPProtocol: NetworkProtocol {
             static let suppressLogging = IPInstance.IPInstanceFlags(rawValue: 1 << 0)
             static let calculateReceiveTime = IPInstance.IPInstanceFlags(rawValue: 1 << 1)
             static let segmentationOffloadInUse = IPInstance.IPInstanceFlags(rawValue: 1 << 2)
-            static let enableFragmentation = IPInstance.IPInstanceFlags(rawValue: 1 << 3)
             static let csumOffload = IPInstance.IPInstanceFlags(rawValue: 1 << 4)
             static let corruptChecksums = IPInstance.IPInstanceFlags(rawValue: 1 << 5)
             static let didCorruptChecksum = IPInstance.IPInstanceFlags(rawValue: 1 << 6)
@@ -450,10 +449,6 @@ public struct IPProtocol: NetworkProtocol {
                         self.remove(.segmentationOffloadInUse)
                     }
                 }
-            }
-            var enableFragmentation: Bool {
-                get { self.contains(.enableFragmentation) }
-                set { if newValue { self.insert(.enableFragmentation) } else { self.remove(.enableFragmentation) } }
             }
             var csumOffload: Bool {
                 get { self.contains(.csumOffload) }
@@ -1042,13 +1037,6 @@ public struct IPProtocol: NetworkProtocol {
                         tos |= (dscpValue << 2)  // IPTOS_DSCP_SHIFT
                     }
 
-                    let enableFragmentation: Bool
-                    if let fragmentationOverride = frame.fragmentationOverride {
-                        enableFragmentation = fragmentationOverride
-                    } else {
-                        enableFragmentation = self.flags.enableFragmentation
-                    }
-
                     // Payload is the unclaimed bytes beyond the IPv4 header.
                     let payloadLength = frame.unclaimedLength - IPv4Instance.headerLength
                     // MTU minus the header gives the correct fragment payload room
@@ -1057,8 +1045,11 @@ public struct IPProtocol: NetworkProtocol {
                     if mtu > IPv4Instance.headerLength {
                         maxPayloadPerFragment = mtu - IPv4Instance.headerLength
                     }
-                    // Handle fragmentation if payloadLength is greater than maxPayloadPerFragment and enableFragmentation is enabled
-                    if enableFragmentation && maxPayloadPerFragment > 0 && payloadLength > maxPayloadPerFragment {
+                    // A datagram that cannot fit the MTU is always fragmented, whatever the client asked for: sending it
+                    // whole would only be dropped, and it was built in a temporary frame the lower protocol cannot send.
+                    // The C IP protocol does the same for such a frame, ignoring the option; the
+                    // fragmentation option only decides the DF bit of the frames that fit.
+                    if maxPayloadPerFragment > 0 && payloadLength > maxPayloadPerFragment {
                         // MTU-splitting path: fragment the oversized datagram.
                         var randomNumber = SystemRandomNumberGenerator()
                         let identifier = UInt16(truncatingIfNeeded: randomNumber.next())
@@ -1097,8 +1088,8 @@ public struct IPProtocol: NetworkProtocol {
                                 fragmentationSucceeded = false
                                 break
                             }
-                            if fragmentFrameSize < maxFragmentFrameSize {
-                                // Trim the frame allocated at the max fragment size down to this (smaller, final) fragment's actual size.
+                            if fragmentFrame.unclaimedLength > fragmentFrameSize {
+                                // Trim the frame allocated by the lower protocol (it can be larger than a fragment) to this fragment's actual size.
                                 guard fragmentFrame.collapse(to: fragmentFrameSize) else {
                                     fragmentFrame.finalize(success: false)
                                     fragmentationSucceeded = false
@@ -1889,13 +1880,6 @@ public struct IPProtocol: NetworkProtocol {
                         flow |= UInt32(bigEndian: (UInt32(dscpValue) << 22) & 0x0fc0_0000)  // IP6FLOW_DSCP_SHIFT
                     }
 
-                    let enableFragmentation: Bool
-                    if let fragmentationOverride = frame.fragmentationOverride {
-                        enableFragmentation = fragmentationOverride
-                    } else {
-                        enableFragmentation = self.flags.enableFragmentation
-                    }
-
                     // IPv6 header + Fragment Extension Header
                     let ipv6CompleteHeaderLength =
                         IPv6Instance.headerLength + IPv6Instance.fragmentExtensionHeaderLength
@@ -1905,8 +1889,9 @@ public struct IPProtocol: NetworkProtocol {
                         maxPayloadPerFragment = mtu - ipv6CompleteHeaderLength
                     }
 
-                    // Handle fragmentation if payloadLength is greater than maxPayloadPerFragment and enableFragmentation is enabled
-                    if enableFragmentation && maxPayloadPerFragment > 0 && payloadLength > maxPayloadPerFragment {
+                    // A datagram that cannot fit the MTU is always fragmented, whatever the client asked for
+                    let oversize = mtu > IPv6Instance.headerLength && payloadLength > mtu - IPv6Instance.headerLength
+                    if oversize && maxPayloadPerFragment > 0 && payloadLength > maxPayloadPerFragment {
                         var randomNumber = SystemRandomNumberGenerator()
                         let fragmentID = UInt32(truncatingIfNeeded: randomNumber.next())
                         // Align fragment payload to blocks of 8 bytes - RFC 2460
@@ -1947,8 +1932,8 @@ public struct IPProtocol: NetworkProtocol {
                                 fragmentationSucceeded = false
                                 break
                             }
-                            if fragmentFrameSize < maxFragmentFrameSize {
-                                // Trim the frame allocated at the max fragment size down to this (smaller, final) fragment's actual size.
+                            if fragmentFrame.unclaimedLength > fragmentFrameSize {
+                                // Trim the frame allocated by the lower protocol (it can be larger than a fragment) to this fragment's actual size.
                                 guard fragmentFrame.collapse(to: fragmentFrameSize) else {
                                     fragmentFrame.finalize(success: false)
                                     fragmentationSucceeded = false
@@ -2067,7 +2052,6 @@ public struct IPProtocol: NetworkProtocol {
             var maximumMessageSize = 0
             var calculateReceiveTime: Bool = false
             var receiveHopLimit: Bool = false
-            var enableFragmentation: Bool = false
             var corruptChecksums: Bool = false
             var useMinimumMTU: Bool = false
             var suppressLogging: Bool = false
@@ -2082,7 +2066,6 @@ public struct IPProtocol: NetworkProtocol {
                     if let perProtocolOptions = ipOptions.perProtocolOptions {
                         calculateReceiveTime = perProtocolOptions.calculateReceiveTime
                         receiveHopLimit = perProtocolOptions.receiveHopLimit
-                        enableFragmentation = perProtocolOptions.fragmentationEnabled ?? false
                         corruptChecksums = perProtocolOptions.corruptChecksums
                         useMinimumMTU = perProtocolOptions.useMinimumMTU
                     }
@@ -2093,7 +2076,6 @@ public struct IPProtocol: NetworkProtocol {
             var flags = IPInstanceFlags()
             flags.calculateReceiveTime = calculateReceiveTime
             flags.corruptChecksums = corruptChecksums
-            flags.enableFragmentation = enableFragmentation
             flags.useMinimumMTU = useMinimumMTU
             flags.suppressLogging = suppressLogging
             flags.receiveHopLimit = receiveHopLimit
@@ -2168,6 +2150,39 @@ public struct IPProtocol: NetworkProtocol {
             Self.drainReassemblyQueue(&instanceType)
         }
 
+        mutating func handleApplicationEvent(
+            _ event: ApplicationEvent,
+            in eventContext: inout NetworkContext.EventContext
+        ) -> HandleNetworkEventResult {
+            #if !NETWORK_EMBEDDED
+            if let path = event.updatedPath {
+                updatePath(path)
+            }
+            #endif
+            return .unconsumed
+        }
+
+        /// Follows a path the flow was given: the size of what can be sent and the checksums the interface does.
+        mutating func updatePath(_ path: PathProperties) {
+            Self.updatePath(path, of: &instanceType)
+        }
+
+        private static func updatePath(_ path: PathProperties, of instanceType: inout IPInstanceType) {
+            let csumOffload = (path.hardwareChecksumFlags & IfnetHardwareAssistFlags.ifnetIPHeader) != 0
+            switch instanceType {
+            case .ipv4(var instance):
+                instance.pathProperties.maximumMessageSize = path.maximumPacketSize
+                instance.pathProperties.mtu = path.mtu
+                instance.flags.csumOffload = csumOffload
+                instanceType = .ipv4(instance)
+            case .ipv6(var instance):
+                instance.pathProperties.maximumMessageSize = path.maximumPacketSize
+                instance.pathProperties.mtu = path.mtu
+                instance.flags.csumOffload = csumOffload
+                instanceType = .ipv6(instance)
+            }
+        }
+
         @inline(always)
         private static func drainReassemblyQueue(_ instanceType: inout IPInstanceType) {
             // Make sure that there are no left over frames stranded in the reassembly queue
@@ -2222,23 +2237,50 @@ public struct IPProtocol: NetworkProtocol {
         ) throws(NetworkError) -> FrameArray? {
             switch self.instanceType {
             case .ipv4(let instance):
-                let minimumDatagramSize = instance.incrementByHeaderLength(minimumDatagramSize)
-                let outboundFrames = try invokeGetDatagramsToSend(
-                    maximumDatagramCount: maximumDatagramCount,
-                    minimumDatagramSize: minimumDatagramSize,
-                    in: &eventContext
-                )
-                guard var outboundFrames else { return nil }
+                var outboundFrames: FrameArray
+                if maximumDatagramCount > 0, instance.pathProperties.maximumMessageSize > 0,
+                    minimumDatagramSize > instance.pathProperties.maximumMessageSize
+                {
+                    // Too big for a packet: it is built in a temporary frame, and fragmented when it is sent
+                    guard instance.incrementByHeaderLength(minimumDatagramSize) <= Int(UInt16.max) else {
+                        throw NetworkError.posix(EMSGSIZE)
+                    }
+                    outboundFrames = FrameArray()
+                    outboundFrames.add(frame: Frame(count: instance.incrementByHeaderLength(minimumDatagramSize)))
+                } else {
+                    let minimumDatagramSize = instance.incrementByHeaderLength(minimumDatagramSize)
+                    guard
+                        let frames = try invokeGetDatagramsToSend(
+                            maximumDatagramCount: maximumDatagramCount,
+                            minimumDatagramSize: minimumDatagramSize,
+                            in: &eventContext
+                        )
+                    else { return nil }
+                    outboundFrames = frames
+                }
                 instance.prepareOutboundFrames(&outboundFrames)
                 return outboundFrames
             case .ipv6(let instance):
-                let minimumDatagramSize = instance.incrementByHeaderLength(minimumDatagramSize)
-                let outboundFrames = try invokeGetDatagramsToSend(
-                    maximumDatagramCount: maximumDatagramCount,
-                    minimumDatagramSize: minimumDatagramSize,
-                    in: &eventContext
-                )
-                guard var outboundFrames else { return nil }
+                var outboundFrames: FrameArray
+                if maximumDatagramCount > 0, instance.pathProperties.maximumMessageSize > 0,
+                    minimumDatagramSize > instance.pathProperties.maximumMessageSize
+                {
+                    guard instance.incrementByHeaderLength(minimumDatagramSize) <= Int(UInt16.max) else {
+                        throw NetworkError.posix(EMSGSIZE)
+                    }
+                    outboundFrames = FrameArray()
+                    outboundFrames.add(frame: Frame(count: instance.incrementByHeaderLength(minimumDatagramSize)))
+                } else {
+                    let minimumDatagramSize = instance.incrementByHeaderLength(minimumDatagramSize)
+                    guard
+                        let frames = try invokeGetDatagramsToSend(
+                            maximumDatagramCount: maximumDatagramCount,
+                            minimumDatagramSize: minimumDatagramSize,
+                            in: &eventContext
+                        )
+                    else { return nil }
+                    outboundFrames = frames
+                }
                 instance.prepareOutboundFrames(&outboundFrames)
                 return outboundFrames
             }
