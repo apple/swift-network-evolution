@@ -647,6 +647,60 @@ final class SwiftNetworkStandaloneTests: NetTestCase {
         server.close()
     }
 
+    /// A stream held back by the peer's flow control reports no room, and says when room opens.
+    func testStandaloneQUICReportsRoomWhenFlowControlCreditArrives() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback)
+        let serverOptions = quicOptions(server: true)
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamDataBidirectionalRemote = 16 * 1024 }
+        let server = try StandaloneQUICConnection(
+            options: serverOptions,
+            isServer: true,
+            local: remoteEndpoint,
+            remote: localEndpoint,
+            environment: loopback.serverEnvironment
+        )
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains(connected: stream) && loopback.clientEvents.contains(connected: nil)
+            }
+        )
+
+        // More than the window: the rest waits for credit.
+        XCTAssertTrue(client.writeStream(flow: stream, [UInt8](repeating: 9, count: 100 * 1024)))
+        XCTAssertTrue(
+            drive(loopback, client, server) { !loopback.serverEvents.newInboundFlows.isEmpty },
+            "the server should see the stream"
+        )
+        let serverStream = try XCTUnwrap(loopback.serverEvents.newInboundFlows.first)
+        // Everything the window allows is sent, and the stream has no more room.
+        let heldBack = drive(loopback, client, server) { (try? client.outboundRoomAvailable(flow: stream)) == 0 }
+        XCTAssertTrue(heldBack, "the peer's window holds the stream back")
+        func roomEvents() -> Int {
+            loopback.clientEvents.filter {
+                if case .outboundRoomAvailable(stream) = $0 { return true } else { return false }
+            }.count
+        }
+        let before = roomEvents()
+
+        // The server reads what arrived, which raises the credit.
+        var total = 0
+        _ = drive(loopback, client, server) {
+            while let read = server.readStream(flow: serverStream), !read.bytes.isEmpty { total += read.bytes.count }
+            return roomEvents() > before
+        }
+        XCTAssertGreaterThan(roomEvents(), before, "room opening is reported")
+
+        client.teardown(flow: stream)
+        server.teardown(flow: serverStream)
+        client.close()
+        server.close()
+    }
+
     /// A stream's outbound room is what its flow control and the connection's allow, and it falls as data
     /// is queued: a driver that hands what a stream may take to its writer relies on that.
     func testStandaloneQUICOutboundRoomFallsAsDataIsQueued() throws {
