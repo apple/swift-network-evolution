@@ -717,6 +717,29 @@ final class SwiftNetworkStandaloneTests: NetTestCase {
         return packet
     }
 
+    /// A Version Negotiation packet is as short as 7 bytes plus its connection IDs and versions, which can be
+    /// less than the smallest packet that is protected: a server answering a client that has no source
+    /// connection ID with one version it does not share is 19 bytes. It still ends the connection.
+    func testStandaloneQUICAcceptsAShortVersionNegotiation() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback)
+        client.connect()
+        loopback.clientEnvironment.turn()
+        let initial = try XCTUnwrap(client.takeOutboundDatagrams(path: client.primaryPath).first)
+        let negotiation = versionNegotiation(answering: initial, listing: [0x0bad_cafe])
+        XCTAssertLessThan(negotiation.count, 21, "shorter than the smallest protected packet")
+
+        client.receiveFromBelow(path: client.primaryPath, negotiation)
+        loopback.clientEnvironment.turn()
+        var events: [StandaloneEvent] = []
+        while let event = loopback.clientEnvironment.nextEvent() { events.append(event) }
+        XCTAssertTrue(
+            events.contains { if case .disconnected(nil, _) = $0 { return true } else { return false } },
+            "a Version Negotiation with no usable version ends the connection: \(events)"
+        )
+        client.close()
+    }
+
     /// A client discards a Version Negotiation packet that lists the version it used (RFC 9000 Section 6.2):
     /// the server has no reason to send one, and acting on it would restart the handshake.
     func testStandaloneQUICIgnoresVersionNegotiationListingItsVersion() throws {

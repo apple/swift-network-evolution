@@ -400,6 +400,15 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
         return .parsed
     }
 
+    /// Whether `frame` starts a Version Negotiation packet: a long header with version 0, and room for the
+    /// two connection ID lengths after it (RFC 9000 Section 17.2.1).
+    func isVersionNegotiationOfAnySize(_ frame: borrowing Frame) -> Bool {
+        guard let bytes = frame.span, bytes.count >= 7 else {
+            return false
+        }
+        return bytes[0] & 0x80 != 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0 && bytes[4] == 0
+    }
+
     /// Whether what is left of `frame` is zero padding after the last packet of the datagram.
     /// Zero bytes have no fixed bit, so they never parse as a packet.
     func isTrailingPadding(_ frame: borrowing Frame) -> Bool {
@@ -422,8 +431,12 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
         in eventContext: inout NetworkContext.EventContext
     ) -> ParsedPacket? {
         if _slowPath(frame.unclaimedLength < Constants.minimumPacketSize) {
-            connection.log.error("Dropping short packet, len=\(frame.unclaimedLength)")
-            return nil
+            // A Version Negotiation packet is not protected, so it needs no room for a header protection
+            // sample: it can be as short as its connection IDs and one version.
+            guard isVersionNegotiationOfAnySize(frame) else {
+                connection.log.error("Dropping short packet, len=\(frame.unclaimedLength)")
+                return nil
+            }
         }
         let originalLength = frame.unclaimedLength
         var packet: Packet
