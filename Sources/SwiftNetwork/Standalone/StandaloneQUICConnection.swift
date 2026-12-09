@@ -488,10 +488,11 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
     /// Frees what the owner holds for a path the protocol removed: call it when `pathRemoved` reports the
     /// path. Datagrams that arrive from the path after this are dropped.
     ///
-    /// Does nothing for a path the protocol still uses, the connection's `primaryPath` among them, and
-    /// for an unknown path: the protocol calls a path's link until it detaches from it.
+    /// Does nothing for a path the protocol still uses, and for an unknown path: the protocol calls a path's
+    /// link until it detaches from it. That holds for the `primaryPath` too: once the protocol has dropped
+    /// it (after a migration, say), it is freed like any other path.
     public mutating func removePath(_ path: StandalonePathID) {
-        guard path != primaryPath, let link = paths[path],
+        guard let link = paths[path],
             context.eventContext.standalone.links[link.slot].closed
         else { return }
         paths.removeValue(forKey: path)

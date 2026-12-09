@@ -119,6 +119,7 @@ extension Packet {
             // For testing support only (should only run once per test connection)
             headerVersion = QUICVersion.unsupportedVersion
             connection.forceUnsupportedClientVersion = false
+            connection.sentUnsupportedClientVersion = true
         }
         // Write header
         var payloadLengthOffset: Int? = nil

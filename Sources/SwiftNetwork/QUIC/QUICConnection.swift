@@ -399,6 +399,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         return initialVersion ?? .v1
     }
     public var forceUnsupportedClientVersion: Bool = false
+    /// Set when the client's Initial went out with a version no server supports (testing support), so that
+    /// `currentVersion` is not the version a Version Negotiation packet would be an answer about.
+    var sentUnsupportedClientVersion = false
 
     // MARK: Streams
 
@@ -2521,6 +2524,13 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             return
         }
         let packetVersions = packet.supportedVersions
+        // A client MUST discard a Version Negotiation packet that lists the version it chose
+        // (RFC 9000 Section 6.2): the server accepted that version, so this is not an answer to the Initial.
+        // Acting on it would restart the handshake.
+        if !sentUnsupportedClientVersion, packetVersions.contains(currentVersion) {
+            log.info("Ignoring a VN that lists the version in use (\(currentVersion.rawValue))")
+            return
+        }
         var matchedVersion: QUICVersion?
         for packetVersion in packetVersions {
             // A client MUST ignore a Version Negotiation packet

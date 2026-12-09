@@ -588,7 +588,7 @@ final class SwiftNetworkStandaloneTests: NetTestCase {
         )
         XCTAssertNotEqual(extra, client.primaryPath)
         client.removePath(extra)  // The protocol still uses it.
-        client.removePath(client.primaryPath)
+        client.removePath(client.primaryPath)  // Nor the primary path, while it is in use.
         client.removePath(StandalonePathID(rawValue: 9999))  // Unknown.
 
         XCTAssertTrue(client.writeStream(flow: stream, Array("still works".utf8), sendFIN: true))
@@ -697,6 +697,74 @@ final class SwiftNetworkStandaloneTests: NetTestCase {
 
         client.teardown(flow: stream)
         server.teardown(flow: serverStream)
+        client.close()
+        server.close()
+    }
+
+    /// The Version Negotiation packet a server would answer `initial` with, listing `versions`: the
+    /// connection IDs of the Initial, swapped.
+    func versionNegotiation(answering initial: [UInt8], listing versions: [UInt32]) -> [UInt8] {
+        // A long header packet: flags, version, then the destination and source connection IDs.
+        let dcidLength = Int(initial[5])
+        let dcid = Array(initial[6..<(6 + dcidLength)])
+        let scidLength = Int(initial[6 + dcidLength])
+        let scid = Array(initial[(7 + dcidLength)..<(7 + dcidLength + scidLength)])
+        var packet: [UInt8] = [0xcf, 0, 0, 0, 0, UInt8(scid.count)] + scid
+        packet += [UInt8(dcid.count)] + dcid
+        for version in versions {
+            packet += [UInt8(version >> 24), UInt8((version >> 16) & 0xff), UInt8((version >> 8) & 0xff), UInt8(version & 0xff)]
+        }
+        return packet
+    }
+
+    /// A client discards a Version Negotiation packet that lists the version it used (RFC 9000 Section 6.2):
+    /// the server has no reason to send one, and acting on it would restart the handshake.
+    func testStandaloneQUICIgnoresVersionNegotiationListingItsVersion() throws {
+        // Control: one that lists only a version the client lacks is understood, and ends the connection.
+        let control = StandaloneLoopback()
+        let controlled = try makeClient(control)
+        controlled.connect()
+        control.clientEnvironment.turn()
+        let controlInitial = try XCTUnwrap(controlled.takeOutboundDatagrams(path: controlled.primaryPath).first)
+        controlled.receiveFromBelow(
+            path: controlled.primaryPath,
+            versionNegotiation(answering: controlInitial, listing: [0x0bad_cafe, 0x0bad_cafd])
+        )
+        control.clientEnvironment.turn()
+        var controlEvents: [StandaloneEvent] = []
+        while let event = control.clientEnvironment.nextEvent() { controlEvents.append(event) }
+        XCTAssertTrue(
+            controlEvents.contains { if case .disconnected(nil, _) = $0 { return true } else { return false } },
+            "a Version Negotiation with no usable version ends the connection: \(controlEvents)"
+        )
+        controlled.close()
+
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback)
+        let server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+        loopback.clientEnvironment.turn()
+        let initial = try XCTUnwrap(client.takeOutboundDatagrams(path: client.primaryPath).first)
+        // The server's reply lists the client's own version, QUIC v1.
+        client.receiveFromBelow(
+            path: client.primaryPath,
+            versionNegotiation(answering: initial, listing: [1, 0x0bad_cafe])
+        )
+        loopback.clientEnvironment.turn()
+        XCTAssertTrue(
+            client.takeOutboundDatagrams(path: client.primaryPath).isEmpty,
+            "the Initial is not sent again"
+        )
+
+        // The handshake goes on with the Initial the server now gets.
+        server.receiveFromBelow(path: server.primaryPath, initial)
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains(connected: nil) && loopback.serverEvents.contains(connected: nil)
+            },
+            "the handshake should complete"
+        )
         client.close()
         server.close()
     }
