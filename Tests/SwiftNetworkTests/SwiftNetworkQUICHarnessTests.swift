@@ -1214,6 +1214,35 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         XCTAssertEqual(observedInitialPacketSizes.withLock { $0.first }, 1400)
     }
 
+    // A requested Initial size larger than the path's MTU would be dropped, and the handshake would never
+    // complete, so the Initial is held to what the path carries
+    func testQUICInitialPacketSizeIsLimitedByThePathMTU() {
+        let clientOptions = QUICProtocol.options()
+        clientOptions.modifyConnectionOptions { $0.initialPacketSize = 1400 }
+
+        let observedInitialPacketSizes = Mutex<[Int]>([])
+        let observeFrameHandler: BridgeObserveFrameHandler = { firstByte, byteCount in
+            guard (firstByte & 0xF0) == 0xC0 else { return }
+            observedInitialPacketSizes.withLock { $0.append(byteCount) }
+        }
+
+        QUICTestHarness().runQUICTest(
+            datagram: true,
+            blockSize: 1000,
+            blockCount: 1,
+            clientOptions: clientOptions,
+            bridgeObserveFrameHandler: observeFrameHandler,
+            clientMTU: 1280
+        )
+
+        let first = observedInitialPacketSizes.withLock { $0.first }
+        XCTAssertNotNil(first, "Should have observed at least one Initial packet")
+        if let first {
+            XCTAssertLessThan(first, 1400, "The requested size is larger than the path carries")
+            XCTAssertLessThanOrEqual(first, 1280)
+        }
+    }
+
     func testQUICDatagramRemoteMaxDatagramFrameSize() {
         QUICTestHarness().runQUICTest(
             datagram: true,
