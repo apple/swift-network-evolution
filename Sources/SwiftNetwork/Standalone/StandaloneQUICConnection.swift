@@ -288,9 +288,12 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
     /// - Parameter unidirectional: Whether the stream carries data in one direction only, from this
     ///   side to the peer. A stream is bidirectional by default.
     public func openStream(unidirectional: Bool) throws(NetworkError) -> StandaloneFlowID {
-        let parameters = self.parameters
+        var parameters = self.parameters
         if unidirectional {
-            // The stream's own options say which kind of stream it is.
+            // The stream's own options say which kind of stream it is. They go in a stack of this
+            // stream's own: the connection's stack is shared, and what is prepended to it would apply
+            // to every stream opened after.
+            parameters = Parameters(from: parameters, shallowCopy: true)
             let options = QUICStreamProtocol.options()
             options.isUnidirectional = true
             options.setProtocolInstance(streamListener.identifier)
@@ -320,6 +323,14 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
     }
 
     public func openDatagramFlow() throws(NetworkError) -> StandaloneFlowID {
+        // The flow's own options say it is a datagram flow, in a stack of its own, so a connection can
+        // carry streams and datagram flows both.
+        let parameters = Parameters(from: self.parameters, shallowCopy: true)
+        let options = QUICStreamProtocol.options()
+        options.isDatagram = true
+        options.modifyPerProtocolOptions { $0.associatedStreamID = 0 }
+        options.setProtocolInstance(datagramListener.identifier)
+        parameters.defaultStack.prepend(applicationProtocol: options)
         let link = StandaloneFlowLink.make(
             kind: .datagram,
             hasFlowID: true,

@@ -259,10 +259,6 @@ final class SwiftNetworkStandaloneTests: NetTestCase {
         }
         if datagram {
             options.modifyPerProtocolOptions { streamOptions in
-                if !server {
-                    streamOptions.isDatagram = true
-                    streamOptions.associatedStreamID = 0
-                }
                 streamOptions.modifyQUICConnectionOptions { connectionOptions in
                     connectionOptions.datagramQuarterStreamID = true
                     connectionOptions.datagramEnableFlowID = true
@@ -532,6 +528,83 @@ final class SwiftNetworkStandaloneTests: NetTestCase {
         XCTAssertEqual(metadata.getKeepalive(), 0)
         metadata.setKeepalive(keepAlive: 7)
         XCTAssertEqual(try XCTUnwrap(client.getConnectionMetadata()?.connectionMetadata).getKeepalive(), 7)
+
+        client.close()
+        server.close()
+    }
+
+    /// Opening a unidirectional stream must not make the streams opened after it unidirectional.
+    func testStandaloneQUICUnidirectionalOpenDoesNotChangeLaterStreams() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback)
+        let server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+
+        let flows = [
+            try client.openStream(unidirectional: true),
+            try client.openStream(),
+            try client.openStream(),
+        ]
+        for flow in flows { client.connect(flow: flow) }
+        XCTAssertTrue(
+            drive(loopback, client, server) { flows.allSatisfy { loopback.clientEvents.contains(connected: $0) } },
+            "the streams should connect"
+        )
+        for flow in flows { XCTAssertTrue(client.writeStream(flow: flow, Array("x".utf8), sendFIN: true)) }
+
+        func streamIDs() -> [UInt64] {
+            loopback.serverEvents.compactMap {
+                if case .newInboundFlow(_, let tag) = $0 { return tag } else { return nil }
+            }
+        }
+        XCTAssertTrue(drive(loopback, client, server) { streamIDs().count == 3 }, "the server should see the streams")
+        XCTAssertEqual(
+            streamIDs().map { $0 & 0x3 },
+            [0x2, 0x0, 0x0],
+            "one unidirectional stream, then two bidirectional ones"
+        )
+
+        for flow in flows { client.teardown(flow: flow) }
+        for case .newInboundFlow(let flow, _) in loopback.serverEvents { server.teardown(flow: flow) }
+        client.close()
+        server.close()
+    }
+
+    /// A connection carries streams and datagram flows both: opening one kind must not depend on, or
+    /// change, the options of the other.
+    func testStandaloneQUICCarriesStreamsAndDatagramFlowsOnOneConnection() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback, datagram: true)
+        let server = try makeServer(loopback, datagram: true)
+        server.connect()
+        client.connect()
+
+        let stream = try client.openStream()
+        let datagrams = try client.openDatagramFlow()
+        client.connect(flow: stream)
+        client.connect(flow: datagrams)
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains(connected: stream) && loopback.clientEvents.contains(connected: datagrams)
+            },
+            "the stream and the datagram flow should connect"
+        )
+        XCTAssertTrue(client.writeStream(flow: stream, Array("stream".utf8), sendFIN: true))
+        XCTAssertTrue(client.writeDatagram(flow: datagrams, Array("datagram".utf8)))
+
+        var received: [StandaloneFlowID: [UInt8]] = [:]
+        let done = drive(loopback, client, server) {
+            for flow in loopback.serverEvents.newInboundFlows {
+                if let read = server.readStream(flow: flow) {
+                    received[flow, default: []].append(contentsOf: read.bytes)
+                } else if let datagram = server.readDatagram(flow: flow) {
+                    received[flow, default: []].append(contentsOf: datagram)
+                }
+            }
+            return Set(received.values.map { String(decoding: $0, as: UTF8.self) }) == ["stream", "datagram"]
+        }
+        XCTAssertTrue(done, "the server should receive the stream's bytes and the datagram: \(received)")
 
         client.close()
         server.close()
