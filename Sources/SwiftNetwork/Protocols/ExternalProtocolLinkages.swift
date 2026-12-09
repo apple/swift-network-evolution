@@ -231,6 +231,12 @@ public protocol ExternalOutboundStreamLinkage: ExternalLowerProtocolLinkage {
         path: PathProperties?
     ) throws(NetworkError)
 
+    /// Hands the protocol to another protocol above it, in place of `instance`, without setting it up again.
+    func replaceUpperProtocol(
+        _ upperProtocol: BaseInboundStreamLinkage,
+        replacing instance: InstanceIdentifier
+    ) throws(NetworkError)
+
     func receiveStreamData(
         minimumBytes: Int,
         maximumBytes: Int,
@@ -271,6 +277,13 @@ public protocol ExternalOutboundStreamLinkage: ExternalLowerProtocolLinkage {
 @available(Network 0.1.0, *)
 extension ExternalOutboundStreamLinkage {
     // Optional types that may not be supported, default to error
+
+    public func replaceUpperProtocol(
+        _ upperProtocol: BaseInboundStreamLinkage,
+        replacing instance: InstanceIdentifier
+    ) throws(NetworkError) {
+        throw .posix(ENOTSUP)
+    }
 
     public func sendEarlyStreamData(
         _ streamData: consuming FrameArray,

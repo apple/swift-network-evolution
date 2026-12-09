@@ -2352,6 +2352,40 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
         }
     }
 
+    /// Hands the protocol this linkage reaches to `upperProtocol`, in place of the protocol `instance`, without setting
+    /// it up again or tearing anything down. A protocol that can't have its upper protocol replaced throws `ENOTSUP`.
+    public func invokeReplaceUpperProtocol(
+        _ upperProtocol: BaseInboundStreamLinkage,
+        replacing instance: InstanceIdentifier
+    ) throws(NetworkError) {
+        switch protocolType {
+        case .tcp(let index):
+            try storage!.tcpInstances[index].replaceUpperProtocol(upperProtocol, replacing: instance)
+        case .bridgeStream(let index):
+            try storage!.bridgeStreamInstances[index].replaceUpperProtocol(upperProtocol, replacing: instance)
+        case .customLink(let index):
+            try storage!.customLinkInstances[index].replaceUpperProtocol(upperProtocol, replacing: instance)
+        #if !NETWORK_PRIVATE && !NETWORK_STANDALONE  // SocketProtocol.swift is not built for libnetcore
+        case .socketStream(let index):
+            try storage!.socketStreamInstances[index].replaceUpperProtocol(upperProtocol, replacing: instance)
+        #endif
+        case .endpointFlowPassthrough(let box):
+            var protocolInstance = box.instance
+            try protocolInstance.replaceUpperProtocol(upperProtocol, replacing: instance)
+        #if HAS_SWIFTTLS_RECORD && IMPORT_SWIFTTLS && canImport(SwiftTLS)
+        case .swiftTLSRecord(let box):
+            var protocolInstance = box.instance
+            try protocolInstance.replaceUpperProtocol(upperProtocol, replacing: instance)
+        #endif
+        #if !NETWORK_EMBEDDED
+        case .external(let external):
+            try external.replaceUpperProtocol(upperProtocol, replacing: instance)
+        #endif
+        default:
+            throw NetworkError.posix(ENOTSUP)
+        }
+    }
+
     public func detach(
         for instance: InstanceIdentifier,
         in eventContext: inout NetworkContext.EventContext
@@ -3646,3 +3680,13 @@ extension BaseInboundDatagramLinkage {
     }
 }
 #endif
+
+@available(Network 0.1.0, *)
+extension LowerProtocolHandler where Self: ~Copyable {
+    public mutating func replaceUpperProtocol(
+        _ upperProtocol: UpperProtocol,
+        replacing instance: InstanceIdentifier
+    ) throws(NetworkError) {
+        throw NetworkError.posix(ENOTSUP)
+    }
+}
