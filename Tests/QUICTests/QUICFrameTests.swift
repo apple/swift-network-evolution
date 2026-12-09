@@ -133,6 +133,35 @@ class QUICFrameTests: XCTestCase {
         }
     }
 
+    func testPaddingInitAroundWordBoundariesPreservesFollowingPing() throws {
+        // The first byte is the PADDING type. Exercise every stopping position around word boundaries.
+        for remaining in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 86] {
+            for extra in 0...remaining {
+                var bytes = [UInt8](repeating: 0, count: 1 + remaining)
+                if extra < remaining {
+                    bytes[1 + extra] = 0x01  // PING
+                }
+
+                var frame = Frame(copyBuffer: bytes)
+                defer { frame.finalize(success: true) }
+                let padding = try FramePadding(frame: &frame, packetNumberSpace: .applicationData)
+                XCTAssertEqual(padding.extraPadding, extra)
+                XCTAssertEqual(frame.unclaimedLength, remaining - extra)
+                if extra < remaining {
+                    _ = try FramePing(frame: &frame, packetNumberSpace: .applicationData)
+                    XCTAssertEqual(frame.unclaimedLength, remaining - extra - 1)
+                }
+            }
+        }
+
+        // After the type byte, 63 trailing zero bits on little-endian still mean only seven PADDING bytes.
+        var frame = Frame(copyBuffer: [0, 0, 0, 0, 0, 0, 0, 0, 0x80])
+        defer { frame.finalize(success: true) }
+        let padding = try FramePadding(frame: &frame, packetNumberSpace: .applicationData)
+        XCTAssertEqual(padding.extraPadding, 7)
+        XCTAssertEqual(frame.unclaimedLength, 1)
+    }
+
     func testPaddingInitAllZeroes() throws {
         let bytes = [UInt8](repeating: 0x00, count: 87)
         var frame = Frame(copyBuffer: bytes)

@@ -774,43 +774,62 @@ struct FramePadding: ~Copyable, QUICFrameProtocol {
         self.extraPadding = extraPadding
     }
 
+    @inline(always)
+    private static func leadingZeroBytesInMemory(_ word: some FixedWidthInteger) -> Int {
+        #if _endian(little)
+        return word.trailingZeroBitCount >> 3
+        #else
+        return word.leadingZeroBitCount >> 3
+        #endif
+    }
+
     private static func countLeadingZeroBytes(_ bytes: RawSpan) -> Int {
         let count = bytes.byteCount
-        let wordSize = MemoryLayout<UInt64>.size
-        let vectorSize = 32
         var offset = 0
-
-        // 1. Speed through the zeros via vectorization.
-        while offset &+ vectorSize <= count {
-            var orResult: UInt8 = 0
-            // This loop is auto-vectorized.
-            for idx in 0..<vectorSize {
-                orResult |= bytes.unsafeLoad(fromUncheckedByteOffset: offset &+ idx, as: UInt8.self)
+        guard count >= 8 else {
+            while offset < count {
+                let byte = bytes.unsafeLoad(fromUncheckedByteOffset: offset, as: UInt8.self)
+                if byte == 0 {
+                    offset &+= 1
+                } else {
+                    break
+                }
             }
-            if orResult == 0 {
-                offset &+= vectorSize
-            } else {
-                break
-            }
+            return offset
         }
 
-        // 2. Read the rest of the bytes in chunks of words.
-        while offset &+ wordSize <= count {
-            let word = bytes.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt64.self)
-
-            if word == 0 {
-                offset &+= wordSize
-            } else {
-                return offset &+ (UInt64(littleEndian: word).trailingZeroBitCount / 8)
+        // Test 32 bytes at a time and use the first nonzero word to locate the next frame.
+        while offset <= count - 32 {
+            let first = bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt128.self)
+            let second = bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ 16, as: UInt128.self)
+            if (first | second) != 0 {
+                return first != 0
+                    ? offset &+ leadingZeroBytesInMemory(first)
+                    : offset &+ 16 &+ leadingZeroBytesInMemory(second)
             }
+            offset &+= 32
         }
-
-        // 3. Scan the remaining bytes one by one.
-        while offset < count, bytes[offset] == 0x00 {
-            offset &+= 1
+        if offset <= count - 16 {
+            let chunk = bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt128.self)
+            if chunk != 0 {
+                return offset &+ leadingZeroBytesInMemory(chunk)
+            }
+            offset &+= 16
         }
-
-        return offset
+        if offset <= count - 8 {
+            let word = bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt64.self)
+            if word != 0 {
+                return offset &+ leadingZeroBytesInMemory(word)
+            }
+            offset &+= 8
+        }
+        if offset < count {
+            // The overlapping bytes are known to be zero. An all-zero final word contributes eight.
+            let lastOffset = count - 8
+            let word = bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: lastOffset, as: UInt64.self)
+            return lastOffset &+ leadingZeroBytesInMemory(word)
+        }
+        return count
     }
 
     static func write(frame: inout Frame, length: Int) throws(QUICError) {
