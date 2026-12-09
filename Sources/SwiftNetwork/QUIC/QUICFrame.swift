@@ -247,7 +247,7 @@ enum QUICFrame: ~Copyable {
         case .datagram:
             return try FrameDatagram.parse(
                 frame: &frame,
-                useFlowID: connection.datagramEnableFlowID,
+                useQuarterStreamID: connection.datagramUseQuarterStreamID,
                 useContextID: connection.datagramUseContextID,
                 connection: connection,
                 stats: &stats,
@@ -1084,7 +1084,7 @@ struct FrameAck: ~Copyable, QUICFrameProtocol {
 struct FrameResetStream: ~Copyable, QUICFrameProtocol {
     let type = FrameType.resetStream
 
-    private(set) var id: UInt64 = 0
+    private(set) var id = QUICStreamID(uncheckedValue: 0)
     private(set) var code: UInt64 = 0
     private(set) var finalSize: UInt64 = 0
 
@@ -1100,7 +1100,7 @@ struct FrameResetStream: ~Copyable, QUICFrameProtocol {
         return QUICFrame.resetStream(frame: frame)
     }
 
-    init(id: UInt64, code: UInt64, finalSize: UInt64) {
+    init(id: QUICStreamID, code: UInt64, finalSize: UInt64) {
         self.id = id
         self.code = code
         self.finalSize = finalSize
@@ -1108,29 +1108,31 @@ struct FrameResetStream: ~Copyable, QUICFrameProtocol {
 
     init(frame: inout Frame, stats: inout Statistics) throws(QUICError) {
         var rawType: UInt64 = 0
+        var rawID: UInt64 = 0
         let result = Deserializer.deserialize(&frame, claim: true) { read throws(DeserializationError) in
             try read.vle(&rawType)
-            try read.vle(&id)
+            try read.vle(&rawID)
             try read.vle(&code)
             try read.vle(&finalSize)
         }
 
         try validateDeserializationResult(result)
         try validateType(rawType)
+        id = QUICStreamID(uncheckedValue: rawID)
 
         stats.increment(.rxStreamResetFrames)
     }
 
     static func write(
         frame: inout Frame,
-        id: UInt64,
+        id: QUICStreamID,
         code: UInt64,
         finalSize: UInt64,
         stats: inout Statistics
     ) throws(QUICError) {
         let result = Serializer.serialize(&frame, claim: true) { write throws(SerializationError) in
             try write.vle(FrameType.resetStream.rawValue)
-            try write.vle(id)
+            try write.vle(id.value)
             try write.vle(code)
             try write.vle(finalSize)
         }
@@ -1145,11 +1147,7 @@ struct FrameResetStream: ~Copyable, QUICFrameProtocol {
         connection: QUICConnection,
         in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
-        guard let streamID = QUICStreamID(self.id) else {
-            let idValue = self.id
-            Logger.proto.error("Stream frame with invalid stream ID \(idValue)")
-            return false
-        }
+        let streamID = self.id
         // An endpoint that receives a RESET_STREAM frame for a
         // send-only stream MUST terminate the connection with error
         // STREAM_STATE_ERROR.
@@ -1224,7 +1222,7 @@ struct FrameResetStream: ~Copyable, QUICFrameProtocol {
             in: &eventContext
         )
         connection.log.info(
-            "[S\(streamID.value)] received RESET_STREAM; offsets conn (inorder \(stream.receiveState), last \(connection.flowControlState.totalInOrderInboundBytesRead)), stream (inorder \(stream.flowControlState.totalInOrderInboundBytesRead), last \(stream.lastReceivedOffset)), final \(self.finalSize)"
+            "[S\(streamID)] received RESET_STREAM; offsets conn (inorder \(stream.receiveState), last \(connection.flowControlState.totalInOrderInboundBytesRead)), stream (inorder \(stream.flowControlState.totalInOrderInboundBytesRead), last \(stream.lastReceivedOffset)), final \(self.finalSize)"
         )
 
         // If the final size of the stream being reset is beyond the total in-order
@@ -1293,7 +1291,7 @@ struct FrameResetStream: ~Copyable, QUICFrameProtocol {
 struct FrameStopSending: ~Copyable, QUICFrameProtocol {
     let type = FrameType.stopSending
 
-    private(set) var id: UInt64 = 0
+    private(set) var id = QUICStreamID(uncheckedValue: 0)
     private(set) var code: UInt64 = 0
 
     static func parse(
@@ -1308,34 +1306,36 @@ struct FrameStopSending: ~Copyable, QUICFrameProtocol {
         return QUICFrame.stopSending(frame: frame)
     }
 
-    init(id: UInt64, code: UInt64) {
+    init(id: QUICStreamID, code: UInt64) {
         self.code = code
         self.id = id
     }
 
     init(frame: inout Frame, stats: inout Statistics) throws(QUICError) {
         var rawType: UInt64 = 0
+        var rawID: UInt64 = 0
         let result = Deserializer.deserialize(&frame, claim: true) { read throws(DeserializationError) in
             try read.vle(&rawType)
-            try read.vle(&id)
+            try read.vle(&rawID)
             try read.vle(&code)
         }
 
         try validateDeserializationResult(result)
         try validateType(rawType)
+        id = QUICStreamID(uncheckedValue: rawID)
 
         stats.increment(.rxStreamStopSendingFrames)
     }
 
     static func write(
         frame: inout Frame,
-        id: UInt64,
+        id: QUICStreamID,
         code: UInt64,
         stats: inout Statistics
     ) throws(QUICError) {
         let result = Serializer.serialize(&frame, claim: true) { write throws(SerializationError) in
             try write.vle(FrameType.stopSending.rawValue)
-            try write.vle(id)
+            try write.vle(id.value)
             try write.vle(code)
         }
 
@@ -1349,11 +1349,7 @@ struct FrameStopSending: ~Copyable, QUICFrameProtocol {
         connection: QUICConnection,
         in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
-        guard let streamID = QUICStreamID(self.id) else {
-            let idValue = self.id
-            Logger.proto.error("Stream frame with invalid stream ID \(idValue)")
-            return false
-        }
+        let streamID = self.id
         // An endpoint that receives a STOP_SENDING frame for a receive-only
         // stream MUST terminate the connection with error STREAM_STATE_ERROR.
         if streamID.isReceiveOnly(server: connection.isServer) {
@@ -1364,34 +1360,43 @@ struct FrameStopSending: ~Copyable, QUICFrameProtocol {
             return false
         }
 
-        guard let flowID = connection.knownFlows[streamID] else {
-            return true
-        }
-        guard connection.hasFlow(flowID) else {
-            if connection.streamClosedAlready(streamID: streamID) {
-                return true
-            }
-            if streamID.isLocalBidirectional(server: connection.isServer)
-                || streamID.isSendOnly(server: connection.isServer)
-            {
-                // Receiving a STOP_SENDING frame for a
-                // locally-initiated stream that has not yet been
-                // created MUST be treated as a connection error of type
-                // STREAM_STATE_ERROR.
+        let stopFlowID: MultiplexedFlowIdentifier
+        if let flowID = connection.knownFlows[streamID] {
+            // The stream id is known. The flow object may still be missing
+            // if the stream was torn down without clearing `knownFlows`; in
+            // that case there is no one to deliver the stop to, so drop it.
+            guard connection.hasFlow(flowID) else {
                 Logger.proto.error(
-                    "STOP_SENDING frame received on send stream that does not exist"
+                    "Stream \(streamID.value) has known flow but no QUICStreamInstance; dropping STOP_SENDING"
                 )
-                connection.close(with: .streamStateError, "STOP_SENDING: non-existent stream", in: &eventContext)
-                return false
-            }
-            let inboundStreamResult = connection.createInboundStreams(streamID: streamID, in: &eventContext)
-            // If we are ignoring the stream
-            if !inboundStreamResult.created {
                 return true
             }
-            return false
+            stopFlowID = flowID
+        } else {
+            // STOP_SENDING may be the first frame the peer sends on a
+            // bidirectional stream it opened; createInboundStreams will
+            // register it. For a locally-initiated stream id it either
+            // ignores a stream we already closed or, for one we have not
+            // created yet, closes the connection with STREAM_STATE_ERROR
+            // (RFC 9000, Section 19.5).
+            let inboundStreamResult = connection.createInboundStreams(streamID: streamID, in: &eventContext)
+            if !inboundStreamResult.created {
+                // The stream is being ignored. createInboundStreams already
+                // drove any required peer notification or close, so treat the
+                // frame as handled.
+                return true
+            }
+            guard let flowID = connection.knownFlows[streamID],
+                connection.hasFlow(flowID)
+            else {
+                Logger.proto.error(
+                    "Stream \(streamID.value) is not a QUICStreamInstance after createInboundStreams"
+                )
+                return true
+            }
+            stopFlowID = flowID
         }
-        return connection.performOnStream(flowID, in: &eventContext) {
+        return connection.performOnStream(stopFlowID, in: &eventContext) {
             (stream: inout QUICStreamInstance, ctx: inout NetworkContext.EventContext) -> Bool in
             self.process(stream: &stream, streamID: streamID, connection: connection, in: &ctx)
         } ?? true
@@ -1800,7 +1805,7 @@ struct FrameStreamSendMetadata: ~Copyable, QUICFrameProtocol {
         isFinal: Bool
     ) throws(QUICError) -> Int {
 
-        let streamID = stream.streamID!.value
+        let streamID = stream.streamID!
         let roomBeforeAddingHeader = frame.unclaimedLength
 
         // Calculate the mockHeaderLength by defining:
@@ -1829,7 +1834,7 @@ struct FrameStreamSendMetadata: ~Copyable, QUICFrameProtocol {
             )
             let result = Serializer.serialize(&frame, claim: true) { write throws(SerializationError) in
                 try write.vle(FrameType.stream(flag: flag).rawValue)
-                try write.vle(streamID)
+                try write.vle(streamID.value)
                 if offset > 0 {
                     try write.vle(offset)
                 }
@@ -1889,7 +1894,7 @@ struct FrameStreamSendMetadata: ~Copyable, QUICFrameProtocol {
         )
         let result = Serializer.serialize(&frame, claim: true) { write throws(SerializationError) in
             try write.vle(FrameType.stream(flag: flag).rawValue)
-            try write.vle(streamID)
+            try write.vle(streamID.value)
             if offset > 0 {
                 try write.vle(offset)
             }
@@ -1976,7 +1981,7 @@ struct FrameStreamSendMetadata: ~Copyable, QUICFrameProtocol {
 struct FrameStreamReceived: ~Copyable, QUICFrameProtocol {
     var type = FrameType.stream()
 
-    private(set) var id: UInt64 = 0
+    private(set) var id = QUICStreamID(uncheckedValue: 0)
     private(set) var offset: UInt64 = 0
     private(set) var length: Int = 0
 
@@ -1997,7 +2002,7 @@ struct FrameStreamReceived: ~Copyable, QUICFrameProtocol {
     }
 
     // For testing only, as this incurs extra copies
-    init(id: UInt64, offset: UInt64, data: [UInt8], isFinal: Bool = false) {
+    init(id: QUICStreamID, offset: UInt64, data: [UInt8], isFinal: Bool = false) {
         self.id = id
         self.offset = offset
         self.length = data.count
@@ -2067,7 +2072,7 @@ struct FrameStreamReceived: ~Copyable, QUICFrameProtocol {
         stats.increment(.rxStreamFrames)
         stats.increment(.rxStreamBytes, by: streamLength)
 
-        self.id = streamID
+        self.id = QUICStreamID(uncheckedValue: streamID)
         self.offset = offset
         self.length = streamLength
         if shouldCopyBytes {
@@ -2162,7 +2167,7 @@ struct FrameMaxData: ~Copyable, QUICFrameProtocol {
 struct FrameMaxStreamData: ~Copyable, QUICFrameProtocol {
     let type = FrameType.maxStreamData
 
-    private(set) var id: UInt64 = 0
+    private(set) var id = QUICStreamID(uncheckedValue: 0)
     private(set) var max: UInt64 = 0
 
     static func parse(
@@ -2176,27 +2181,29 @@ struct FrameMaxStreamData: ~Copyable, QUICFrameProtocol {
         return QUICFrame.maxStreamData(frame: frame)
     }
 
-    init(id: UInt64, max: UInt64) {
+    init(id: QUICStreamID, max: UInt64) {
         self.id = id
         self.max = max
     }
 
     init(frame: inout Frame) throws(QUICError) {
         var rawType: UInt64 = 0
+        var rawID: UInt64 = 0
         let result = Deserializer.deserialize(&frame, claim: true) { read throws(DeserializationError) in
             try read.vle(&rawType)
-            try read.vle(&id)
+            try read.vle(&rawID)
             try read.vle(&max)
         }
 
         try validateDeserializationResult(result)
         try validateType(rawType)
+        id = QUICStreamID(uncheckedValue: rawID)
     }
 
-    static func write(frame: inout Frame, id: UInt64, max: UInt64) throws(QUICError) {
+    static func write(frame: inout Frame, id: QUICStreamID, max: UInt64) throws(QUICError) {
         let result = Serializer.serialize(&frame, claim: true) { write throws(SerializationError) in
             try write.vle(FrameType.maxStreamData.rawValue)
-            try write.vle(id)
+            try write.vle(id.value)
             try write.vle(max)
         }
 
@@ -2351,7 +2358,7 @@ struct FrameDataBlocked: ~Copyable, QUICFrameProtocol {
 struct FrameStreamDataBlocked: ~Copyable, QUICFrameProtocol {
     let type = FrameType.streamDataBlocked
 
-    private(set) var id: UInt64 = 0
+    private(set) var id = QUICStreamID(uncheckedValue: 0)
     private(set) var limit: UInt64 = 0
 
     static func parse(
@@ -2366,34 +2373,36 @@ struct FrameStreamDataBlocked: ~Copyable, QUICFrameProtocol {
         return QUICFrame.streamDataBlocked(frame: frame)
     }
 
-    init(id: UInt64, limit: UInt64) {
+    init(id: QUICStreamID, limit: UInt64) {
         self.id = id
         self.limit = limit
     }
 
     init(frame: inout Frame, stats: inout Statistics) throws(QUICError) {
         var rawType: UInt64 = 0
+        var rawID: UInt64 = 0
         let result = Deserializer.deserialize(&frame, claim: true) { read throws(DeserializationError) in
             try read.vle(&rawType)
-            try read.vle(&id)
+            try read.vle(&rawID)
             try read.vle(&limit)
         }
 
         try validateDeserializationResult(result)
         try validateType(rawType)
+        id = QUICStreamID(uncheckedValue: rawID)
 
         stats.increment(.rxStreamDataBlockedFrames)
     }
 
     static func write(
         frame: inout Frame,
-        id: UInt64,
+        id: QUICStreamID,
         limit: UInt64,
         stats: inout Statistics
     ) throws(QUICError) {
         let result = Serializer.serialize(&frame, claim: true) { write throws(SerializationError) in
             try write.vle(FrameType.streamDataBlocked.rawValue)
-            try write.vle(id)
+            try write.vle(id.value)
             try write.vle(limit)
         }
 
@@ -3049,13 +3058,13 @@ struct FrameHandshakeDone: ~Copyable, QUICFrameProtocol {
 struct FrameDatagram: ~Copyable, QUICFrameProtocol {
     var type = FrameType.datagram()
 
-    private(set) var flowID: UInt64?
+    private(set) var flowID: QUICDatagramFlowID?
     private(set) var contextID: UInt64?
     private(set) var length: Int = 0
 
     var frame = Frame()
 
-    static func length(dataLength: UInt64, flowID: UInt64?, contextID: UInt64?) -> UInt64 {
+    static func length(dataLength: UInt64, flowID: QUICDatagramFlowID?, contextID: UInt64?) -> UInt64 {
         var length = dataLength
         if let flowID {
             length += UInt64(flowID.variableLengthSize)
@@ -3072,7 +3081,7 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
 
     static func parse(
         frame: inout Frame,
-        useFlowID: Bool,
+        useQuarterStreamID: Bool,
         useContextID: Bool,
         connection: QUICConnection,
         stats: inout Statistics,
@@ -3081,7 +3090,7 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
     ) throws(QUICError) -> QUICFrame {
         let frame = try FrameDatagram(
             frame: &frame,
-            useFlowID: useFlowID,
+            useQuarterStreamID: useQuarterStreamID,
             useContextID: useContextID,
             connection: connection,
             stats: &stats,
@@ -3095,7 +3104,7 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
 
     // For testing only, as this incurs extra copies
     init(
-        flowID: UInt64? = nil,
+        flowID: QUICDatagramFlowID? = nil,
         contextID: UInt64? = nil,
         data: [UInt8],
         hasLength: Bool
@@ -3103,18 +3112,16 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
         type = .datagram(hasLength: hasLength)
 
         self.contextID = contextID
+        self.flowID = flowID
         self.length = data.count
         if self.length > 0 {
             self.frame = Frame(copyBuffer: data)
-        }
-        if let flowID {
-            self.flowID = flowID & ~Constants.streamIDDatagramMask
         }
     }
 
     init(
         frame: inout Frame,
-        useFlowID: Bool,
+        useQuarterStreamID: Bool,
         useContextID: Bool,
         connection: QUICConnection,
         stats: inout Statistics,
@@ -3122,7 +3129,7 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
     ) throws(QUICError) {
         var rawType: UInt64 = 0
         var contextID: UInt64 = 0
-        var flowID: UInt64 = 0
+        var rawFlowID: UInt64 = 0
         let unclaimedLengthAtFrameStart = frame.unclaimedLength
         var result = Deserializer.deserialize(&frame, claim: true) { read throws(DeserializationError) in
             try read.vle(&rawType)
@@ -3148,10 +3155,10 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
 
         var headerOverhead = 0
         let unclaimedLengthBeforeHeader = frame.unclaimedLength
-        if useFlowID || useContextID {
+        if useQuarterStreamID || useContextID {
             result = Deserializer.deserialize(&frame, claim: true) { read throws(DeserializationError) in
-                if useFlowID {
-                    try read.vle(&flowID)
+                if useQuarterStreamID {
+                    try read.vle(&rawFlowID)
                 }
                 if useContextID {
                     try read.vle(&contextID)
@@ -3163,7 +3170,13 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
                 headerOverhead = unclaimedLengthBeforeHeader - unclaimedLengthAfterHeader
             }
 
-            if useFlowID {
+            if useQuarterStreamID {
+                // RFC 9297, Section 2.1: the largest legal Quarter Stream ID is 2^60-1
+                guard let flowID = QUICDatagramFlowID(rawFlowID) else {
+                    throw QUICError.frameParse(
+                        FrameParseError.invalidValue("Quarter Stream ID \(rawFlowID) exceeds 2^60-1")
+                    )
+                }
                 self.flowID = flowID
             }
 
@@ -3178,8 +3191,9 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
         let remainingBytes = unclaimedLengthBeforeHeader - headerOverhead
 
         if hasLength {
-            // If there is a datagram length in the frame, it must be able to fit in the remaining bytes
-            if rawLength > headerOverhead + remainingBytes {
+            // The Length covers the flow and context IDs, so they must fit inside it, and the
+            // datagram must be able to fit in the remaining bytes
+            if rawLength < headerOverhead || rawLength > headerOverhead + remainingBytes {
                 throw QUICError.frameParse(FrameParseError.parsingError)
             }
 
@@ -3236,7 +3250,7 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
     static func write(
         frame: inout Frame,
         hasLength: Bool,
-        flowID: UInt64?,
+        flowID: QUICDatagramFlowID?,
         contextID: UInt64?,
         data: borrowing Frame,
         stats: inout Statistics
@@ -3255,7 +3269,7 @@ struct FrameDatagram: ~Copyable, QUICFrameProtocol {
                 )
             }
             if let flowID {
-                try write.vle(flowID)
+                try write.vle(flowID.value)
             }
             if let contextID {
                 try write.vle(contextID)

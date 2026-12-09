@@ -40,6 +40,10 @@ struct EndpointFlowPendingEvents {
     /// Set when the remote peer disconnects.
     var disconnected: NetworkError? = nil
 
+    /// Whether that disconnect named no error, which is the network going down and ends the input cleanly. A disconnect
+    /// that names ENETDOWN itself is a failure.
+    var disconnectedWithoutError = false
+
     /// Flows the peer opened on a multiplexing connection, oldest first.
     ///
     /// Only inbound flow handlers record these; see `InboundEndpointFlowProtocol`.
@@ -51,10 +55,14 @@ struct EndpointFlowPendingEvents {
 
     var delayStartChildFlow: Bool? = nil
 
+    /// Events the flow only passes on, for the owner of the flow to act on: a protocol's new metadata, and the
+    /// events that protocols outside this package define.
+    var otherEvents: [NetworkProtocolEvent] = []
+
     var isEmpty: Bool {
         self.connected == nil && self.inboundDataAvailable == nil && !self.outputRoomAvailable
             && self.disconnected == nil && self.inboundFlows.isEmpty && self.stackSignals.isEmpty
-            && self.handshakeReports.isEmpty && self.delayStartChildFlow == nil
+            && self.handshakeReports.isEmpty && self.delayStartChildFlow == nil && self.otherEvents.isEmpty
     }
 
     mutating func record(stackEvent event: NetworkProtocolEvent) -> Bool {
@@ -62,6 +70,22 @@ struct EndpointFlowPendingEvents {
         case .handshakeComplete(let report): self.handshakeReports.append(report)
         case .doNotReuse: self.stackSignals.insert(.doNotReuse)
         case .delayStartChildFlow(let delay): self.delayStartChildFlow = delay
+        case .metadataChanged: self.otherEvents.append(event)
+        #if !NETWORK_EMBEDDED
+        case .custom(let custom):
+            #if NETWORK_PRIVATE && !NETWORK_DRIVERKIT && !NETWORK_RTKIT
+            if let socketEvent = custom as? SocketProtocolEvent {
+                switch socketEvent {
+                case .keepalive: self.stackSignals.insert(.keepalive)
+                case .readTimeout: self.stackSignals.insert(.readTimeout)
+                case .writeTimeout: self.stackSignals.insert(.writeTimeout)
+                default: return false
+                }
+                return true
+            }
+            #endif
+            self.otherEvents.append(event)
+        #endif
         default: return false
         }
         return true
@@ -73,6 +97,11 @@ struct EndpointFlowStackSignals: OptionSet, Sendable {
     let rawValue: UInt8
 
     static let doNotReuse = EndpointFlowStackSignals(rawValue: 1 << 0)
+    /// The kernel sent a keepalive probe on the flow's socket.
+    static let keepalive = EndpointFlowStackSignals(rawValue: 1 << 1)
+    /// The flow's socket timed out reading or writing after the probes the client asked for.
+    static let readTimeout = EndpointFlowStackSignals(rawValue: 1 << 2)
+    static let writeTimeout = EndpointFlowStackSignals(rawValue: 1 << 3)
 }
 
 /// A flow the peer opened, waiting for the connection to hand it to the application.
@@ -174,13 +203,15 @@ class EndpointFlowProtocol<LinkageFamily: DataLinkageFamily>: TopDatapathProtoco
         in eventContext: inout NetworkContext.EventContext
     ) {
         log.debug("Received disconnected event")
-        let disconnectError = error ?? .posix(ENOTCONN)
+        // A disconnect that names no error is the network going down
+        let disconnectError = error ?? .posix(ENETDOWN)
         recordEvent(in: &eventContext) {
             // A disconnect before the connect completed is reported as a failed connect, and it
             // also wakes any outstanding read.
             $0.connected = .some(disconnectError)
             $0.inboundDataAvailable = false
             $0.disconnected = disconnectError
+            $0.disconnectedWithoutError = (error == nil)
         }
     }
 
@@ -242,6 +273,13 @@ class EndpointFlowProtocol<LinkageFamily: DataLinkageFamily>: TopDatapathProtoco
         log.debug("Aborting flow")
         invokeDisconnect(error: error)
     }
+
+    /// Asks the stack beneath for `requested`.
+    func getMetrics(_ requested: RequestedNetworkMetrics) -> NetworkMetrics? {
+        fromExternal { eventContext in
+            lower.invokeGetMetrics(requestedNetworkMetric: requested, for: identifier, in: &eventContext)
+        }
+    }
 }
 
 @available(Network 0.1.0, *)
@@ -280,6 +318,14 @@ final class DatagramEndpointFlowProtocol: EndpointFlowProtocol<BaseDatagramLinka
                 let frameLength = frame.unclaimedLength
                 if frameLength > copiedLength {
                     _ = frame.collapse(to: copiedLength)
+                }
+                // The frame the stack vended is the one that goes out, so what the datagram carries besides its bytes,
+                // such as its ECN, service class and where it ends a message, has to be put on it
+                if copiedLength == length {
+                    frame.copyValues(from: datagram)
+                    #if !NETWORK_EMBEDDED
+                    frame.inheritMetadata(from: datagram, inheritComplete: true)
+                    #endif
                 }
                 datagram.finalize(success: true)
                 return false
@@ -370,6 +416,26 @@ final class StreamEndpointFlowProtocol: EndpointFlowProtocol<BaseStreamLinkageFa
             log.error("Failed to abort stream: \(error)")
         }
         lower.invokeDisconnect(error: error, for: identifier, in: &eventContext)
+    }
+
+    /// Tells the stack beneath that nothing more will be read from the stream, with `error` as the reason
+    /// the peer is given.
+    func stopReading(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
+        do throws(NetworkError) {
+            try lower.invokeAbortInbound(error: error, for: identifier, in: &eventContext)
+        } catch {
+            log.error("Failed to abort reads: \(error)")
+        }
+    }
+
+    /// Tells the stack beneath that nothing more will be written to the stream, with `error` as the reason
+    /// the peer is given.
+    func stopWriting(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
+        do throws(NetworkError) {
+            try lower.invokeAbortOutbound(error: error, for: identifier, in: &eventContext)
+        } catch {
+            log.error("Failed to abort writes: \(error)")
+        }
     }
 
     func getOutboundStreamDataRoomAvailable() throws(NetworkError) -> Int {
@@ -545,6 +611,14 @@ final class PassthroughStreamEndpointFlowProtocol: OneToOneStreamProtocol {
         }
     }
 
+    /// Asks the stack beneath for `requested`.
+    func getMetrics(_ requested: RequestedNetworkMetrics) -> NetworkMetrics? {
+        fromExternal { eventContext in
+            guard !lower.isDetached else { return nil }
+            return lower.invokeGetMetrics(requestedNetworkMetric: requested, for: identifier, in: &eventContext)
+        }
+    }
+
     func stop() {
         log.debug("Stopping passthrough flow")
         fromExternal { eventContext in
@@ -642,13 +716,15 @@ final class PassthroughStreamEndpointFlowProtocol: OneToOneStreamProtocol {
 
     func handleDisconnectedEvent(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
         log.debug("Received disconnected event")
-        let disconnectError = error ?? .posix(ENOTCONN)
+        // A disconnect that names no error is the network going down
+        let disconnectError = error ?? .posix(ENETDOWN)
         recordEvent(in: &eventContext) {
             // A disconnect before the connect completed is reported as a failed connect, and it
             // also wakes any outstanding read.
             $0.connected = .some(disconnectError)
             $0.inboundDataAvailable = false
             $0.disconnected = disconnectError
+            $0.disconnectedWithoutError = (error == nil)
         }
         if !upper.isDetached {
             deliverDisconnectedEvent(error: error, in: &eventContext)
@@ -806,6 +882,14 @@ final class PassthroughDatagramEndpointFlowProtocol: OneToOneDatagramProtocol {
         }
     }
 
+    /// Asks the stack beneath for `requested`.
+    func getMetrics(_ requested: RequestedNetworkMetrics) -> NetworkMetrics? {
+        fromExternal { eventContext in
+            guard !lower.isDetached else { return nil }
+            return lower.invokeGetMetrics(requestedNetworkMetric: requested, for: identifier, in: &eventContext)
+        }
+    }
+
     func stop() {
         log.debug("Stopping passthrough flow")
         fromExternal { eventContext in
@@ -896,13 +980,15 @@ final class PassthroughDatagramEndpointFlowProtocol: OneToOneDatagramProtocol {
 
     func handleDisconnectedEvent(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
         log.debug("Received disconnected event")
-        let disconnectError = error ?? .posix(ENOTCONN)
+        // A disconnect that names no error is the network going down
+        let disconnectError = error ?? .posix(ENETDOWN)
         recordEvent(in: &eventContext) {
             // A disconnect before the connect completed is reported as a failed connect, and it
             // also wakes any outstanding read.
             $0.connected = .some(disconnectError)
             $0.inboundDataAvailable = false
             $0.disconnected = disconnectError
+            $0.disconnectedWithoutError = (error == nil)
         }
         if !upper.isDetached {
             deliverDisconnectedEvent(error: error, in: &eventContext)
@@ -1056,11 +1142,13 @@ where LinkageFamily.Listener.PairedUpperLinkage == LinkageFamily.InboundFlow {
         in eventContext: inout NetworkContext.EventContext
     ) {
         log.debug("Received disconnected event")
-        let disconnectError = error ?? .posix(ENOTCONN)
+        // A disconnect that names no error is the network going down
+        let disconnectError = error ?? .posix(ENETDOWN)
         recordEvent(in: &eventContext) {
             // A disconnect before the handshake completed is reported as a failed connect.
             $0.connected = .some(disconnectError)
             $0.disconnected = disconnectError
+            $0.disconnectedWithoutError = (error == nil)
         }
     }
 

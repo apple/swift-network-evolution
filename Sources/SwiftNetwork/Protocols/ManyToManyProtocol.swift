@@ -110,6 +110,8 @@ public protocol ManyToManyProtocolHandler: ListenerHandler, LoggableProtocol whe
         in eventContext: inout NetworkContext.EventContext
     ) -> HandleNetworkEventResult
     func getMetadata<P>(flow: MultiplexedFlowIdentifier) -> ProtocolMetadata<P>? where P: NetworkProtocol
+    /// The metadata of `flow`, without its type, for a client that does not know which protocol it is asking.
+    func anyMetadata(flow: MultiplexedFlowIdentifier) -> AbstractProtocolMetadata?
     func updateDataTransferSnapshot(flow: MultiplexedFlowIdentifier, _ snapshot: inout DataTransferSnapshot)
     var protocolEstablishmentReport: ProtocolEstablishmentReport? { get }
 
@@ -460,6 +462,8 @@ extension ManyToManyProtocolHandler {
         nil
     }
 
+    public func anyMetadata(flow: MultiplexedFlowIdentifier) -> AbstractProtocolMetadata? { nil }
+
     public func getMetadata<P>(
         for instance: InstanceIdentifier,
         in eventContext: inout NetworkContext.EventContext
@@ -482,6 +486,10 @@ extension ManyToManyProtocolHandler {
             var snapshot = DataTransferSnapshot()
             updateDataTransferSnapshot(flow: flow, &snapshot)
             return .dataTransferSnapshot(snapshot)
+        #if !NETWORK_EMBEDDED
+        case .protocolMetadata:
+            return .protocolMetadata(anyMetadata(flow: flow).map { [$0] } ?? [])
+        #endif
         }
     }
 

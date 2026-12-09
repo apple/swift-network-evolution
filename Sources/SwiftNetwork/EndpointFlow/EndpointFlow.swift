@@ -68,7 +68,8 @@ protocol EndpointFlowParent: AnyObject {
     func receiveStackSignals(
         _ signals: EndpointFlowStackSignals,
         handshakeReports: [ProtocolEstablishmentReport],
-        delayStartChildFlow: Bool?
+        delayStartChildFlow: Bool?,
+        otherEvents: [NetworkProtocolEvent]
     )
 }
 
@@ -80,7 +81,8 @@ extension EndpointFlowParent {
     func receiveStackSignals(
         _ signals: EndpointFlowStackSignals,
         handshakeReports: [ProtocolEstablishmentReport],
-        delayStartChildFlow: Bool?
+        delayStartChildFlow: Bool?,
+        otherEvents: [NetworkProtocolEvent]
     ) {}
 }
 
@@ -387,11 +389,14 @@ struct EndpointFlow: ~Copyable {
             // then the disconnect itself. `disconnected` is last because it is what moves the flow
             // out of `.ready`, and the earlier steps need to run while it still is.
             self.handshakeReports.append(contentsOf: events.handshakeReports)
-            if !events.stackSignals.isEmpty || !events.handshakeReports.isEmpty || events.delayStartChildFlow != nil {
+            if !events.stackSignals.isEmpty || !events.handshakeReports.isEmpty || events.delayStartChildFlow != nil
+                || !events.otherEvents.isEmpty
+            {
                 parent.receiveStackSignals(
                     events.stackSignals,
                     handshakeReports: events.handshakeReports,
-                    delayStartChildFlow: events.delayStartChildFlow
+                    delayStartChildFlow: events.delayStartChildFlow,
+                    otherEvents: events.otherEvents
                 )
             }
             if let connectedError = events.connected, self.state == .preparing {
@@ -409,7 +414,11 @@ struct EndpointFlow: ~Copyable {
                 parent.receiveInboundFlow(inboundFlow)
             }
             if let disconnectError = events.disconnected {
-                self.handleDisconnected(disconnectError, in: &eventContext)
+                self.handleDisconnected(
+                    disconnectError,
+                    withoutError: events.disconnectedWithoutError,
+                    in: &eventContext
+                )
             }
         }
     }
@@ -450,6 +459,7 @@ struct EndpointFlow: ~Copyable {
     /// after cancel this finishes that teardown; before cancel it fails the flow.
     private mutating func handleDisconnected(
         _ error: NetworkError,
+        withoutError: Bool,
         in eventContext: inout NetworkContext.EventContext
     ) {
         if self.cancelRequested {
@@ -459,6 +469,8 @@ struct EndpointFlow: ~Copyable {
             )
             self.completeTeardown(in: &eventContext)
         } else {
+            // What the peer sent before it went can still be read. A disconnect that named no error ends the input
+            self.drainInputForFailure(endsInput: withoutError, in: &eventContext)
             self.state = .failed(error)
         }
     }
@@ -1213,3 +1225,11 @@ extension NetworkUniqueDeque where Element == WriteRequest {
         return requestCount
     }
 }
+
+#if !NETWORK_PRIVATE
+@available(Network 0.1.0, *)
+extension EndpointFlow {
+    /// A flow whose requests this package services has nothing held back to read when the stack disconnects.
+    mutating func drainInputForFailure(endsInput: Bool, in eventContext: inout NetworkContext.EventContext) {}
+}
+#endif
