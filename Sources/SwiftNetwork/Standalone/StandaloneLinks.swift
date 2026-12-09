@@ -856,6 +856,12 @@ struct StandaloneLowerLink: Hashable {
         eventContext.standalone.links[slot].datagramUpper = .init()
         eventContext.standalone.links[slot].streamUpper = .init()
         eventContext.standalone.links[slot].finalizePendingFrames()
+        // The protocol detached from a path of its own accord, rather than because the owner tore the link
+        // down: the protocol no longer calls the link, so the owner can free it. Tell the owner.
+        if !eventContext.standalone.links[slot].closed, let pathID = eventContext.standalone.links[slot].pathID {
+            eventContext.standalone.links[slot].closed = true
+            eventContext.standalone.events.append(.pathRemoved(pathID))
+        }
     }
 
     func teardown(in eventContext: inout NetworkContext.EventContext) {

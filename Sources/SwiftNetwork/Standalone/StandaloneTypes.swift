@@ -103,6 +103,9 @@ public enum StandaloneEvent {
     indirect case network(NetworkProtocolEvent)
     /// The protocol queued data for the owner to send below. Collect it with `takeOutbound`.
     case outboundDataReady(StandalonePathID?)
+    /// The protocol removed the path: it will not send on it, and it takes no more datagrams from it.
+    /// Call `removePath(_:)` to free what the owner holds for it.
+    case pathRemoved(StandalonePathID)
 }
 
 /// The events a standalone protocol has queued for its owner, oldest first.
@@ -251,7 +254,13 @@ extension NetworkContext.EventContext {
                 if entry.kind == .disconnected, entry.id >= 0 {
                     standaloneReleaseFlowOnDisconnect(StandaloneFlowID(rawValue: entry.id))
                 }
-                return standalone.events.event(for: entry)
+                let event = standalone.events.event(for: entry)
+                // A flow that disconnects with an error is queued as a rare event, but is released like the
+                // rest.
+                if entry.kind == .rare, case .disconnected(let flow?, _) = event {
+                    standaloneReleaseFlowOnDisconnect(flow)
+                }
+                return event
             }
         }
         return nil

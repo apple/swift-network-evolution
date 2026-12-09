@@ -791,7 +791,7 @@ public struct Frame: ~Copyable {
     }
 
     /// The time at which the kernel should send the packet, in nanoseconds of the absolute clock.
-    var departureTime: UInt64 {
+    public var departureTime: UInt64 {
         get {
             extras.read(default: 0) { $0.departureTime }
         }

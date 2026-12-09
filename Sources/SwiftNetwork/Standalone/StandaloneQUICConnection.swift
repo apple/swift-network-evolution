@@ -237,6 +237,9 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
         }
     }
 
+    /// Releases the connection and everything it holds. This does not close the connection toward the peer:
+    /// the CONNECTION_CLOSE comes from `disconnect(error:)`, which queues it for `takeOutbound`. To close
+    /// cleanly, call `disconnect(error:)`, send what `takeOutbound` returns, and then `close()`.
     public consuming func close() {
         // The work is in `deinit`, which runs as this call ends, so that dropping a connection
         // without closing it releases the same things.
@@ -480,6 +483,19 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
         }
         paths[pathID] = link
         return pathID
+    }
+
+    /// Frees what the owner holds for a path the protocol removed: call it when `pathRemoved` reports the
+    /// path. Datagrams that arrive from the path after this are dropped.
+    ///
+    /// Does nothing for a path the protocol still uses, the connection's `primaryPath` among them, and
+    /// for an unknown path: the protocol calls a path's link until it detaches from it.
+    public mutating func removePath(_ path: StandalonePathID) {
+        guard path != primaryPath, let link = paths[path],
+            context.eventContext.standalone.links[link.slot].closed
+        else { return }
+        paths.removeValue(forKey: path)
+        link.free(in: &context.eventContext)
     }
 
     public func receiveFromBelow(path: StandalonePathID, _ frames: consuming FrameArray) {

@@ -5728,7 +5728,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.info("Received valid stateless reset token")
             self.stats.increment(.statelessResetReceived)
             errorToReport = NetworkError.posix(ECONNRESET)
-            close(in: &eventContext)
+            // RFC 9000 §10.3.1: the endpoint enters the draining state and sends no more packets, so no
+            // CONNECTION_CLOSE.
+            close(sendCloseFrame: false, in: &eventContext)
         }
     }
 

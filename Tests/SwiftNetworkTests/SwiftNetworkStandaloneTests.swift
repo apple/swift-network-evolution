@@ -481,6 +481,172 @@ final class SwiftNetworkStandaloneTests: NetTestCase {
         server.close()
     }
 
+    /// A connection that receives a stateless reset enters the draining state without sending anything,
+    /// as RFC 9000 Section 10.3.1 says; it must not answer with a CONNECTION_CLOSE.
+    func testStandaloneQUICStatelessResetSendsNothing() throws {
+        let loopback = StandaloneLoopback()
+        let token = QUICStatelessResetToken()
+        let serverOptions = quicOptions(server: true)
+        serverOptions.modifyConnectionOptions { $0.initialStatelessResetToken = token }
+        let client = try makeClient(loopback)
+        let server = try StandaloneQUICConnection(
+            options: serverOptions,
+            isServer: true,
+            local: remoteEndpoint,
+            remote: localEndpoint,
+            environment: loopback.serverEnvironment
+        )
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains(connected: stream) && loopback.clientEvents.contains(connected: nil)
+            },
+            "the connection should complete its handshake"
+        )
+        // Let the client finish what it has queued, then see what it sends after the reset.
+        _ = client.takeOutboundDatagrams(path: client.primaryPath)
+
+        // What the server's endpoint would send for packets of a connection it lost: unpredictable bytes
+        // in the shape of a short header packet, ending in the connection ID's token.
+        var reset: [UInt8] = [0x40] + (1..<43).map { UInt8(truncatingIfNeeded: $0 &* 37) }
+        reset += token.token
+        // Control: the same bytes with a token that matches nothing are dropped silently.
+        var other = reset
+        other.replaceSubrange((other.count - 16)..., with: QUICStatelessResetToken().token)
+        client.receiveFromBelow(path: client.primaryPath, other)
+        loopback.clientEnvironment.turn()
+        XCTAssertTrue(client.takeOutboundDatagrams(path: client.primaryPath).isEmpty, "undecryptable bytes are dropped")
+
+        client.receiveFromBelow(path: client.primaryPath, reset)
+        loopback.clientEnvironment.turn()
+        let sent = client.takeOutboundDatagrams(path: client.primaryPath)
+        XCTAssertTrue(sent.isEmpty, "a connection that got a stateless reset sends no CONNECTION_CLOSE: \(sent.count) datagrams")
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains {
+                    if case .disconnected(nil, let error?) = $0 { return error == NetworkError.posix(ECONNRESET) } else { return false }
+                }
+            },
+            "the client should report the connection reset"
+        )
+
+        client.teardown(flow: stream)
+        client.close()
+        server.close()
+    }
+
+    /// A flow that disconnects with an error is released too, as one that disconnects cleanly is.
+    func testStandaloneQUICReleasesFlowsThatDisconnectWithAnError() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback, releasesFlowsOnDisconnect: true)
+        let server = try makeServer(loopback, releasesFlowsOnDisconnect: true)
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(drive(loopback, client, server) { loopback.clientEvents.contains(connected: stream) })
+        XCTAssertTrue(client.writeStream(flow: stream, Array("ping".utf8)))
+        XCTAssertTrue(drive(loopback, client, server) { !loopback.serverEvents.newInboundFlows.isEmpty })
+        let serverStream = try XCTUnwrap(loopback.serverEvents.newInboundFlows.first)
+
+        // The client closes the connection with an application error, which fails the server's stream.
+        client.disconnect(error: NetworkError(quicApplicationError: 42))
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.serverEvents.contains {
+                    if case .disconnected(serverStream, let error?) = $0 { return error.quicApplicationError == 42 } else { return false }
+                }
+            },
+            "the server's stream should disconnect with the error: \(loopback.serverEvents.map { "\($0)" }.filter { !$0.contains("connection ID") })"
+        )
+        XCTAssertNil(server.readStream(flow: serverStream), "a released flow takes no more calls")
+
+        server.teardown(flow: serverStream)
+        client.teardown(flow: stream)
+        client.close()
+        server.close()
+    }
+
+    /// `removePath` frees a path only once the protocol has removed it: the protocol keeps calling the
+    /// link of a path it uses.
+    func testStandaloneQUICRemovePathLeavesPathsTheProtocolUses() throws {
+        let loopback = StandaloneLoopback()
+        var client = try makeClient(loopback)
+        let server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(drive(loopback, client, server) { loopback.clientEvents.contains(connected: stream) })
+
+        let extra = try client.addPath(
+            local: Endpoint(address: IPv4Address("10.0.0.21")!, port: 1234),
+            remote: remoteEndpoint
+        )
+        XCTAssertNotEqual(extra, client.primaryPath)
+        client.removePath(extra)  // The protocol still uses it.
+        client.removePath(client.primaryPath)
+        client.removePath(StandalonePathID(rawValue: 9999))  // Unknown.
+
+        XCTAssertTrue(client.writeStream(flow: stream, Array("still works".utf8), sendFIN: true))
+        XCTAssertTrue(drive(loopback, client, server) { !loopback.serverEvents.newInboundFlows.isEmpty })
+        let serverStream = try XCTUnwrap(loopback.serverEvents.newInboundFlows.first)
+        XCTAssertTrue(drive(loopback, client, server) { server.readStream(flow: serverStream)?.bytes.isEmpty == false })
+
+        client.teardown(flow: stream)
+        server.teardown(flow: serverStream)
+        client.close()
+        server.close()
+    }
+
+    /// With pacing enabled, the datagrams a connection builds carry the time they should leave at, spread over
+    /// the burst, for the owner to send them at: the protocol has no timer of its own for that.
+    func testStandaloneQUICPacedDatagramsCarryDepartureTimes() throws {
+        let loopback = StandaloneLoopback()
+        let clientOptions = quicOptions(server: false)
+        clientOptions.modifyConnectionOptions { $0.enablePacing = true }
+        let client = try StandaloneQUICConnection(
+            options: clientOptions,
+            isServer: false,
+            local: localEndpoint,
+            remote: remoteEndpoint,
+            environment: loopback.clientEnvironment
+        )
+        let server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains(connected: stream) && loopback.clientEvents.contains(connected: nil)
+            }
+        )
+        var pending = client.takeOutbound(path: client.primaryPath)
+        pending.finalizeAllFramesAsFailed()
+
+        XCTAssertTrue(client.writeStream(flow: stream, [UInt8](repeating: 1, count: 256 * 1024)))
+        loopback.clientEnvironment.turn()
+        var outbound = client.takeOutbound(path: client.primaryPath)
+        var times: [UInt64] = []
+        outbound.iterateMutableFrames { frame in
+            times.append(frame.departureTime)
+            return true
+        }
+        XCTAssertGreaterThan(times.count, 2, "a burst of datagrams")
+        XCTAssertTrue(times.allSatisfy { $0 != 0 }, "each carries a departure time: \(times)")
+        XCTAssertEqual(times, times.sorted(), "in order")
+        XCTAssertGreaterThan(times.last ?? 0, times.first ?? 0, "spread over time, not all at once")
+        outbound.finalizeAllFramesAsFailed()
+
+        client.teardown(flow: stream)
+        client.close()
+        server.close()
+    }
+
     /// A stream's outbound room is what its flow control and the connection's allow, and it falls as data
     /// is queued: a driver that hands what a stream may take to its writer relies on that.
     func testStandaloneQUICOutboundRoomFallsAsDataIsQueued() throws {
