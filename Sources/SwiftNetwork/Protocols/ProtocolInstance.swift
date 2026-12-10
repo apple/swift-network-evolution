@@ -442,11 +442,11 @@ extension Parameters {
     }
 
     internal func protocolOptionsWithLevel(for handle: UnsafeRawPointer) -> (AbstractProtocolOptions, ProtocolLevel)? {
-        self.defaultStack.protocolOptionsWithLevel(for: handle)
+        unsafe self.defaultStack.protocolOptionsWithLevel(for: handle)
     }
 
     internal func protocolOptions(for handle: UnsafeRawPointer) -> AbstractProtocolOptions? {
-        protocolOptionsWithLevel(for: handle)?.0 ?? nil
+        unsafe protocolOptionsWithLevel(for: handle)?.0 ?? nil
     }
 
     #if !NETWORK_PRIVATE
@@ -466,21 +466,21 @@ extension Parameters {
     }
 
     public func protocolOptions<T>(for handle: UnsafeRawPointer) -> ProtocolOptions<T>? {
-        guard let options = self.protocolOptions(for: handle) else {
+        guard let options = unsafe self.protocolOptions(for: handle) else {
             return nil
         }
         return protocolOptions(from: options)
     }
 
     public func protocolOptions<T>(for handle: UnsafeRawPointer, type: T) -> ProtocolOptions<T>? {
-        protocolOptions(for: handle)
+        unsafe protocolOptions(for: handle)
     }
 
     public func setProtocolInstance(
         _ instance: InstanceIdentifier,
         for handle: UnsafeRawPointer
     ) {
-        self.defaultStack.setProtocolInstance(instance, for: handle)
+        unsafe self.defaultStack.setProtocolInstance(instance, for: handle)
     }
     #endif
 

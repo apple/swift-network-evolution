@@ -224,12 +224,12 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
             }
             #endif
 
-            BridgeInstance.instances[local.port] = self
+            unsafe BridgeInstance.instances[local.port] = self
         }
 
         public func teardown() {
             if let localPort = localEndpoint?.port {
-                BridgeInstance.instances[localPort] = nil
+                unsafe BridgeInstance.instances[localPort] = nil
             }
             incomingFrames.finalizeAllFramesAsFailed()
         }
@@ -334,7 +334,7 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
                 }
             }
             // Observers see what was sent even when nothing is listening on the remote port.
-            guard let remoteInstance = BridgeInstance.instances[remotePort] else {
+            guard let remoteInstance = unsafe BridgeInstance.instances[remotePort] else {
                 log.error("Unable to find instance for port: \(remotePort)")
                 datagrams.finalizeAllFramesAsFailed()
                 return
@@ -344,7 +344,7 @@ public struct BridgeDatagramProtocol: NetworkProtocol {
         }
 
         public static func injectDatagram(_ datagram: consuming Frame, to remotePort: UInt16) {
-            guard let remoteInstance = BridgeInstance.instances[remotePort] else {
+            guard let remoteInstance = unsafe BridgeInstance.instances[remotePort] else {
                 datagram.finalize(success: false)
                 return
             }
@@ -475,12 +475,12 @@ public struct BridgeStreamProtocol: NetworkProtocol {
             self.localEndpoint = local
             self.remoteEndpoint = remote
 
-            BridgeInstance.instances[local.port] = self
+            unsafe BridgeInstance.instances[local.port] = self
         }
 
         public func teardown() {
             if let localPort = localEndpoint?.port {
-                BridgeInstance.instances[localPort] = nil
+                unsafe BridgeInstance.instances[localPort] = nil
             }
             incomingFrames.finalizeAllFramesAsFailed()
         }
@@ -512,7 +512,7 @@ public struct BridgeStreamProtocol: NetworkProtocol {
             in eventContext: inout NetworkContext.EventContext
         ) throws(NetworkError) {
             let remotePort = remoteEndpoint!.port
-            guard let remoteInstance = BridgeInstance.instances[remotePort] else {
+            guard let remoteInstance = unsafe BridgeInstance.instances[remotePort] else {
                 log.error("Unable to find instance for port: \(remotePort)")
                 streamData.finalizeAllFramesAsFailed()
                 return

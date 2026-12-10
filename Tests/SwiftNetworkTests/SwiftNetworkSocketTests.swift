@@ -331,7 +331,7 @@ final class SwiftNetworkSocketTests: NetTestCase {
             receiver.receive { result in
                 if case .success(let msg) = result {
                     XCTAssertEqual(msg.content, [UInt8(i)])
-                    completed += 1
+                    unsafe completed += 1
                 }
                 step(i + 1)
             }
@@ -339,7 +339,7 @@ final class SwiftNetworkSocketTests: NetTestCase {
         step(0)
 
         wait(for: [allDone], timeout: 30.0)
-        XCTAssertEqual(completed, count)
+        unsafe XCTAssertEqual(completed, count)
         harness.teardown()
     }
 
@@ -482,24 +482,24 @@ final class SwiftNetworkSocketTests: NetTestCase {
         nonisolated(unsafe) var collected: [UInt8] = []
         let conn = harness.conn
         @Sendable func drain() {
-            let need = totalBytes - collected.count
+            let need = unsafe totalBytes - collected.count
             conn.receive(atLeast: 1, atMost: need) { result in
                 if case .success(let msg) = result, let bytes = msg.content {
-                    collected.append(contentsOf: bytes)
-                    if collected.count >= totalBytes {
+                    unsafe collected.append(contentsOf: bytes)
+                    if unsafe collected.count >= totalBytes {
                         allDrained.fulfill()
                     } else {
                         drain()
                     }
                 } else {
-                    XCTFail("receive failed at \(collected.count)")
+                    XCTFail(unsafe "receive failed at \(collected.count)")
                 }
             }
         }
         drain()
 
         wait(for: [allDrained], timeout: 30.0)
-        XCTAssertEqual(collected.count, totalBytes)
+        unsafe XCTAssertEqual(collected.count, totalBytes)
         harness.teardown()
     }
 
@@ -728,7 +728,7 @@ final class SwiftNetworkSocketTests: NetTestCase {
     private static func processCPUSeconds() -> Double {
         var usage = rusage()
         #if canImport(Darwin) || canImport(Android)
-        getrusage(RUSAGE_SELF, &usage)
+        unsafe getrusage(RUSAGE_SELF, &usage)
         #else
         getrusage(RUSAGE_SELF.rawValue, &usage)
         #endif
@@ -792,18 +792,18 @@ private func peerPort(of fd: CInt) -> UInt16? {
     var storage = sockaddr_storage()
     var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
     let result = withUnsafeMutablePointer(to: &storage) { pointer in
-        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &length) }
+        unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { unsafe getpeername(fd, $0, &length) }
     }
     guard result == 0 else { return nil }
     return withUnsafePointer(to: &storage) { pointer -> UInt16? in
-        switch CInt(pointer.pointee.ss_family) {
+        switch unsafe CInt(pointer.pointee.ss_family) {
         case AF_INET:
-            return pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
-                UInt16(bigEndian: $0.pointee.sin_port)
+            return unsafe pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                unsafe UInt16(bigEndian: $0.pointee.sin_port)
             }
         case AF_INET6:
-            return pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
-                UInt16(bigEndian: $0.pointee.sin6_port)
+            return unsafe pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                unsafe UInt16(bigEndian: $0.pointee.sin6_port)
             }
         default:
             return nil
@@ -824,7 +824,7 @@ private func descriptors(connectedTo port: UInt16, type: CInt) -> [CInt] {
 private func intOption(_ fd: CInt, _ level: CInt, _ name: CInt) -> CInt? {
     var value: CInt = 0
     var length = socklen_t(MemoryLayout<CInt>.size)
-    guard getsockopt(fd, level, name, &value, &length) == 0 else { return nil }
+    guard unsafe getsockopt(fd, level, name, &value, &length) == 0 else { return nil }
     return value
 }
 
@@ -856,8 +856,8 @@ private func boundUDPPeer() -> (fd: CInt, port: UInt16) {
     let fd = socket(AF_INET, SOCK_DGRAM, 0)
     var address = loopbackAddress(port: 0)
     _ = withUnsafePointer(to: &address) { pointer in
-        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            unsafe Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
         }
     }
     return (fd, boundPortOfDescriptor(fd))
@@ -924,11 +924,11 @@ extension SwiftNetworkSocketTests {
         let done = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var result: T?
         context.async {
-            result = body()
+            unsafe result = body()
             done.signal()
         }
         done.wait()
-        return result!
+        return unsafe result!
     }
 
     /// Attaches a stream upper harness to a SocketStreamProtocol instance and starts it. Run the
@@ -1072,8 +1072,8 @@ extension SwiftNetworkSocketTests {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         var address = loopbackAddress(port: 0)
         _ = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         XCTAssertEqual(listen(fd, 4), 0)
@@ -1085,7 +1085,7 @@ extension SwiftNetworkSocketTests {
     /// finishes.
     private func acceptWithTimeout(_ listener: CInt) -> CInt {
         var descriptor = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
-        guard poll(&descriptor, 1, 5000) == 1 else { return -1 }
+        guard unsafe poll(&descriptor, 1, 5000) == 1 else { return -1 }
         return accept(listener, nil, nil)
     }
 
@@ -1094,7 +1094,7 @@ extension SwiftNetworkSocketTests {
     private func readOnce(_ fd: CInt) -> (result: Int, errno: CInt) {
         setReceiveTimeout(fd)
         var byte: UInt8 = 0
-        let result = read(fd, &byte, 1)
+        let result = unsafe read(fd, &byte, 1)
         return (result, errno)
     }
 
@@ -1109,10 +1109,10 @@ extension SwiftNetworkSocketTests {
         address.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = Array(path.utf8)
         try XCTSkipUnless(pathBytes.count < MemoryLayout.size(ofValue: address.sun_path), "temporary path too long")
-        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: pathBytes) }
+        withUnsafeMutableBytes(of: &address.sun_path) { unsafe $0.copyBytes(from: pathBytes) }
         let bound = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
         XCTAssertEqual(bound, 0, "couldn't bind \(path): errno \(errno)")
@@ -1123,7 +1123,7 @@ extension SwiftNetworkSocketTests {
     /// blocking it forever.
     private func setReceiveTimeout(_ fd: CInt, seconds: Int = 2) {
         var timeout = timeval(tv_sec: seconds, tv_usec: 0)
-        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        _ = unsafe setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     }
 
     // Stopping a harness isn't enough. Teardown reaches the socket protocol and cancels its
@@ -1209,11 +1209,11 @@ extension SwiftNetworkSocketTests {
     func testTCPWriteToClosedPeerDoesNotRaiseSIGPIPE() throws {
         var previous = sigaction()
         var counting = sigaction()
-        counting.__sigaction_u.__sa_handler = { _ in sigpipeCount += 1 }
-        sigemptyset(&counting.sa_mask)
-        XCTAssertEqual(sigaction(SIGPIPE, &counting, &previous), 0)
-        defer { _ = sigaction(SIGPIPE, &previous, nil) }
-        sigpipeCount = 0
+        unsafe counting.__sigaction_u.__sa_handler = { _ in unsafe sigpipeCount += 1 }
+        unsafe sigemptyset(&counting.sa_mask)
+        unsafe XCTAssertEqual(sigaction(SIGPIPE, &counting, &previous), 0)
+        defer { _ = unsafe sigaction(SIGPIPE, &previous, nil) }
+        unsafe sigpipeCount = 0
 
         let server = ClosingServer(payload: [])
         try server.start()
@@ -1237,7 +1237,7 @@ extension SwiftNetworkSocketTests {
         Thread.sleep(forTimeInterval: 0.2)
 
         for index in 0..<5 {
-            events.withLock { $0.append("send \(index), SIGPIPE so far \(sigpipeCount)") }
+            events.withLock { $0.append(unsafe "send \(index), SIGPIPE so far \(sigpipeCount)") }
             connection.send(.message(content: [UInt8](repeating: 0x5A, count: 1024))) { result in
                 events.withLock { $0.append("send \(index) completed: \(result)") }
             }
@@ -1246,7 +1246,7 @@ extension SwiftNetworkSocketTests {
 
         let log = events.withLock { $0 }
         XCTAssertTrue(log.contains { $0.hasPrefix("send 1 completed") }, "the sends never completed: \(log)")
-        XCTAssertEqual(sigpipeCount, 0, "SIGPIPE raised: \(log)")
+        unsafe XCTAssertEqual(sigpipeCount, 0, "SIGPIPE raised: \(log)")
 
         connection.cancel()
         XCTAssertEqual(XCTWaiter.wait(for: [cancelled], timeout: 5), .completed)
@@ -1262,10 +1262,10 @@ extension SwiftNetworkSocketTests {
         XCTAssertGreaterThanOrEqual(raw, 0)
         _ = fcntl(raw, F_SETFL, fcntl(raw, F_GETFL) | O_NONBLOCK)
         var multicast = loopbackAddress(port: 80)
-        multicast.sin_addr = in_addr(s_addr: inet_addr("224.0.0.1"))
+        multicast.sin_addr = unsafe in_addr(s_addr: inet_addr("224.0.0.1"))
         let result = withUnsafePointer(to: &multicast) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(raw, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe Darwin.connect(raw, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         let expected = errno
@@ -1292,7 +1292,7 @@ extension SwiftNetworkSocketTests {
         XCTAssertEqual(
             failure.withLock { $0 },
             .posix(expected),
-            "a plain connect fails with errno \(expected) (\(String(cString: strerror(expected))))"
+            unsafe "a plain connect fails with errno \(expected) (\(String(cString: strerror(expected))))"
         )
 
         connection.cancel()
@@ -1338,17 +1338,17 @@ extension SwiftNetworkSocketTests {
         XCTAssertGreaterThanOrEqual(raw, 0)
         var destination = loopbackAddress(port: peerPort)
         _ = withUnsafePointer(to: &destination) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(raw, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe Darwin.connect(raw, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         var byte: UInt8 = 1
-        _ = write(raw, &byte, 1)
+        _ = unsafe write(raw, &byte, 1)
         Thread.sleep(forTimeInterval: 0.2)
         _ = fcntl(raw, F_SETFL, fcntl(raw, F_GETFL) | O_NONBLOCK)
-        let readResult = read(raw, &byte, 1)
+        let readResult = unsafe read(raw, &byte, 1)
         let readErrno = errno
-        let secondRead = read(raw, &byte, 1)
+        let secondRead = unsafe read(raw, &byte, 1)
         let secondErrno = errno
         close(raw)
         try XCTSkipUnless(
@@ -1393,8 +1393,8 @@ extension SwiftNetworkSocketTests {
         defer { close(peer) }
         var peerAddress = loopbackAddress(port: peerPort)
         let bound = withUnsafePointer(to: &peerAddress) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(peer, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe Darwin.bind(peer, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         XCTAssertEqual(bound, 0, "couldn't bind the peer to port \(peerPort): errno \(errno)")
@@ -1402,7 +1402,7 @@ extension SwiftNetworkSocketTests {
 
         connection.send(.message(content: [4, 5, 6])) { _ in }
         var buffer = [UInt8](repeating: 0, count: 16)
-        let count = read(peer, &buffer, buffer.count)
+        let count = unsafe read(peer, &buffer, buffer.count)
         XCTAssertEqual(count, 3, "the peer got nothing after the error: \(observed.withLock { $0 })")
         XCTAssertEqual(Array(buffer.prefix(3)), [4, 5, 6])
 
@@ -1417,8 +1417,8 @@ extension SwiftNetworkSocketTests {
         var reply: [UInt8] = [7, 8, 9]
         var connectionAddress = loopbackAddress(port: localPort)
         let sent = withUnsafePointer(to: &connectionAddress) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                sendto(peer, &reply, reply.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe sendto(peer, &reply, reply.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         XCTAssertEqual(sent, 3)
@@ -1470,7 +1470,7 @@ extension SwiftNetworkSocketTests {
         try XCTSkipIf(fds.count != 2, "expected the original and the dup'd descriptor, found \(fds)")
 
         var pair: [CInt] = [-1, -1]
-        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+        unsafe XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
         defer {
             close(pair[0])
             close(pair[1])
@@ -1483,7 +1483,7 @@ extension SwiftNetworkSocketTests {
             var filler = [UInt8](repeating: 0, count: chunk)
             fillErrno = 0
             for _ in 0..<1_000_000 {
-                let written = write(pair[0], &filler, filler.count)
+                let written = unsafe write(pair[0], &filler, filler.count)
                 if written < 0 {
                     fillErrno = errno
                     break
@@ -1502,7 +1502,10 @@ extension SwiftNetworkSocketTests {
         // swap, and the result means nothing.
         _ = fcntl(peer, F_SETFL, fcntl(peer, F_GETFL) | O_NONBLOCK)
         var received = [UInt8](repeating: 0, count: 16)
-        try XCTSkipIf(read(peer, &received, received.count) > 0, "the swapped descriptor wasn't the one written to")
+        unsafe try XCTSkipIf(
+            read(peer, &received, received.count) > 0,
+            "the swapped descriptor wasn't the one written to"
+        )
 
         // Drain the AF_UNIX peer. Each read makes room, so the protocol's write source fires and
         // the datagram follows the filler.
@@ -1511,7 +1514,7 @@ extension SwiftNetworkSocketTests {
         var drained: [UInt8] = []
         let deadline = Date().addingTimeInterval(5)
         while drained.count < filled + 3, Date() < deadline {
-            let count = read(pair[1], &buffer, buffer.count)
+            let count = unsafe read(pair[1], &buffer, buffer.count)
             if count > 0 {
                 drained.append(contentsOf: buffer[0..<count])
             } else {
@@ -1532,12 +1535,12 @@ extension SwiftNetworkSocketTests {
     func testUDPDatagramTooLargeToSendKeepsTheFlow() throws {
         let control = socket(AF_INET, SOCK_DGRAM, 0)
         var small: CInt = 2048
-        _ = setsockopt(control, SOL_SOCKET, SO_SNDBUF, &small, socklen_t(MemoryLayout<CInt>.size))
+        _ = unsafe setsockopt(control, SOL_SOCKET, SO_SNDBUF, &small, socklen_t(MemoryLayout<CInt>.size))
         var controlPeer = loopbackAddress(port: 9)
         var big = [UInt8](repeating: 0, count: 4000)
         let controlResult = withUnsafePointer(to: &controlPeer) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                sendto(control, &big, big.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe sendto(control, &big, big.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         let controlErrno = errno
@@ -1555,13 +1558,13 @@ extension SwiftNetworkSocketTests {
         let fds = descriptors(connectedTo: peer.port, type: SOCK_DGRAM)
         try XCTSkipIf(fds.isEmpty, "found no socket connected to the peer")
         for fd in fds {
-            XCTAssertEqual(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, socklen_t(MemoryLayout<CInt>.size)), 0)
+            unsafe XCTAssertEqual(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, socklen_t(MemoryLayout<CInt>.size)), 0)
         }
 
         connection.send(.message(content: big)) { _ in }
         connection.send(.message(content: [1, 2, 3])) { _ in }
         var buffer = [UInt8](repeating: 0, count: 8192)
-        let count = read(peer.fd, &buffer, buffer.count)
+        let count = unsafe read(peer.fd, &buffer, buffer.count)
         XCTAssertEqual(count, 3, "the datagram after the oversize one didn't arrive")
         XCTAssertEqual(Array(buffer.prefix(3)), [1, 2, 3])
         Thread.sleep(forTimeInterval: 0.2)
@@ -1850,13 +1853,13 @@ extension SwiftNetworkSocketTests {
 
         onContext(context) { XCTAssertTrue(upper.write([1, 2, 3])) }
         var buffer = [UInt8](repeating: 0, count: 16)
-        XCTAssertEqual(read(peer.fd, &buffer, buffer.count), 3)
+        unsafe XCTAssertEqual(read(peer.fd, &buffer, buffer.count), 3)
 
         var reply: [UInt8] = [4, 5, 6, 7, 8]
         var connectionAddress = loopbackAddress(port: localPort)
         let sent = withUnsafePointer(to: &connectionAddress) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                sendto(peer.fd, &reply, reply.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe sendto(peer.fd, &reply, reply.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         XCTAssertEqual(sent, 5)
@@ -1926,7 +1929,7 @@ extension SwiftNetworkSocketTests {
         var drained = 0
         let deadline = Date().addingTimeInterval(10)
         while drained < 8 << 20, Date() < deadline {
-            let count = read(accepted, &buffer, buffer.count)
+            let count = unsafe read(accepted, &buffer, buffer.count)
             if count > 0 {
                 drained += count
             } else {
@@ -2043,7 +2046,7 @@ extension SwiftNetworkSocketTests {
         let disconnected = XCTestExpectation(description: "disconnected")
         onContext(context) { harness.completions.disconnected = { disconnected.fulfill() } }
         var reset = linger(l_onoff: 1, l_linger: 0)
-        _ = setsockopt(accepted, SOL_SOCKET, SO_LINGER, &reset, socklen_t(MemoryLayout<linger>.size))
+        _ = unsafe setsockopt(accepted, SOL_SOCKET, SO_LINGER, &reset, socklen_t(MemoryLayout<linger>.size))
         close(accepted)
         XCTAssertEqual(XCTWaiter.wait(for: [disconnected], timeout: 5), .completed)
 
@@ -2091,7 +2094,7 @@ extension SwiftNetworkSocketTests {
         var drained = 0
         let deadline = Date().addingTimeInterval(10)
         while drained < total, Date() < deadline {
-            let count = read(accepted, &buffer, buffer.count)
+            let count = unsafe read(accepted, &buffer, buffer.count)
             if count > 0 {
                 drained += count
             } else {
@@ -2130,12 +2133,12 @@ extension SwiftNetworkSocketTests {
             frame.ecnFlag = .ect0
             frame.dscpValue = 10
         }
-        XCTAssertEqual(read(peer.fd, &buffer, buffer.count), 3)
+        unsafe XCTAssertEqual(read(peer.fd, &buffer, buffer.count), 3)
         let expectedTypeOfService = CInt(IPProtocol.ECN.ect0.rawValue) | (10 << 2)
         XCTAssertEqual(intOption(fd, IPPROTO_IP, IP_TOS), expectedTypeOfService)
 
         send([4, 5, 6], from: harness, on: context) { _ in }
-        XCTAssertEqual(read(peer.fd, &buffer, buffer.count), 3)
+        unsafe XCTAssertEqual(read(peer.fd, &buffer, buffer.count), 3)
         XCTAssertEqual(intOption(fd, IPPROTO_IP, IP_TOS), 0)
     }
 
@@ -2166,7 +2169,7 @@ extension SwiftNetworkSocketTests {
 
         send([1, 2, 3], from: harness, on: context) { frame in frame.ecnFlag = .ect0 }
         var buffer = [UInt8](repeating: 0, count: 16)
-        XCTAssertEqual(read(peer.fd, &buffer, buffer.count), 3)
+        unsafe XCTAssertEqual(read(peer.fd, &buffer, buffer.count), 3)
         let expectedTypeOfService = CInt(IPProtocol.ECN.ect0.rawValue) | (10 << 2)
         XCTAssertEqual(intOption(fd, IPPROTO_IP, IP_TOS), expectedTypeOfService)
     }
@@ -2178,8 +2181,8 @@ extension SwiftNetworkSocketTests {
         defer { close(peer.fd) }
         var tos: CInt = CInt(IPProtocol.ECN.ect1.rawValue)
         var ttl: CInt = 33
-        XCTAssertEqual(setsockopt(peer.fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<CInt>.size)), 0)
-        XCTAssertEqual(setsockopt(peer.fd, IPPROTO_IP, IP_TTL, &ttl, socklen_t(MemoryLayout<CInt>.size)), 0)
+        unsafe XCTAssertEqual(setsockopt(peer.fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<CInt>.size)), 0)
+        unsafe XCTAssertEqual(setsockopt(peer.fd, IPPROTO_IP, IP_TTL, &ttl, socklen_t(MemoryLayout<CInt>.size)), 0)
 
         let parameters = Parameters()
         let ipOptions = IPProtocol.options()
@@ -2200,8 +2203,8 @@ extension SwiftNetworkSocketTests {
         var payload: [UInt8] = [7, 8, 9]
         var connectionAddress = loopbackAddress(port: localPort)
         let sent = withUnsafePointer(to: &connectionAddress) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                sendto(peer.fd, &payload, payload.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe sendto(peer.fd, &payload, payload.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         XCTAssertEqual(sent, 3)
@@ -2248,39 +2251,39 @@ extension SwiftNetworkSocketTests {
 
         send([1, 2, 3, 4], from: harness, on: context) { frame in frame.serviceClass = .interactiveVoice }
         var buffer = [UInt8](repeating: 0, count: 16)
-        XCTAssertEqual(read(peer.fd, &buffer, buffer.count), 4)
+        unsafe XCTAssertEqual(read(peer.fd, &buffer, buffer.count), 4)
         XCTAssertEqual(Array(buffer.prefix(4)), [1, 2, 3, 4])
     }
 
     /// withServiceType lays out a message as the CMSG macros do on Darwin: a 12-byte header and
     /// padded data, 16 bytes in all. packetInfo reads both messages of a two-message buffer.
     func testControlMessagesMatchTheCMSGLayout() {
-        ControlMessages.withServiceType(NET_SERVICE_TYPE_VO) { control, length in
-            let header = control.load(as: cmsghdr.self)
+        unsafe ControlMessages.withServiceType(NET_SERVICE_TYPE_VO) { control, length in
+            let header = unsafe control.load(as: cmsghdr.self)
             XCTAssertEqual(header.cmsg_level, SOL_SOCKET)
             XCTAssertEqual(header.cmsg_type, SO_NET_SERVICE_TYPE)
             XCTAssertEqual(Int(header.cmsg_len), 12 + 4)
             XCTAssertEqual(Int(length), 16)
-            XCTAssertEqual(control.load(fromByteOffset: 12, as: CInt.self), NET_SERVICE_TYPE_VO)
+            unsafe XCTAssertEqual(control.load(fromByteOffset: 12, as: CInt.self), NET_SERVICE_TYPE_VO)
         }
 
         // An IPv4 TOS byte (ECT(1) plus a DSCP), then an IPv4 TTL byte. Each header is 12 bytes
         // and each message is padded to 16.
         var bytes = [UInt8](repeating: 0, count: 32)
         bytes.withUnsafeMutableBytes { buffer in
-            buffer.storeBytes(
+            unsafe buffer.storeBytes(
                 of: cmsghdr(cmsg_len: 13, cmsg_level: CInt(IPPROTO_IP), cmsg_type: IP_RECVTOS),
                 as: cmsghdr.self
             )
-            buffer[12] = UInt8(IPProtocol.ECN.ect1.rawValue) | (46 << 2)
-            buffer.storeBytes(
+            unsafe buffer[12] = UInt8(IPProtocol.ECN.ect1.rawValue) | (46 << 2)
+            unsafe buffer.storeBytes(
                 of: cmsghdr(cmsg_len: 13, cmsg_level: CInt(IPPROTO_IP), cmsg_type: IP_RECVTTL),
                 toByteOffset: 16,
                 as: cmsghdr.self
             )
-            buffer[28] = 64
+            unsafe buffer[28] = 64
         }
-        let info = bytes.withUnsafeBytes { ControlMessages.packetInfo($0) }
+        let info = bytes.withUnsafeBytes { unsafe ControlMessages.packetInfo($0) }
         XCTAssertEqual(info.ecn, .ect1)
         XCTAssertEqual(info.hopLimit, 64)
     }
@@ -2333,11 +2336,11 @@ extension SwiftNetworkSocketTests {
         var peerAddress = sockaddr_in6()
         peerAddress.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         peerAddress.sin6_family = sa_family_t(AF_INET6)
-        XCTAssertEqual(inet_pton(AF_INET6, "fe80::1", &peerAddress.sin6_addr), 1)
+        unsafe XCTAssertEqual(inet_pton(AF_INET6, "fe80::1", &peerAddress.sin6_addr), 1)
         peerAddress.sin6_scope_id = UInt32(loopback.index)
         let bound = withUnsafePointer(to: &peerAddress) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(peer, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe Darwin.bind(peer, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
             }
         }
         try XCTSkipUnless(bound == 0, "control: can't bind fe80::1%lo0 (errno \(errno))")
@@ -2364,7 +2367,7 @@ extension SwiftNetworkSocketTests {
         var received = -1
         for _ in 0..<3 where received != 3 {
             onContext(context) { XCTAssertTrue(harness.write([1, 2, 3])) }
-            received = read(peer, &buffer, buffer.count)
+            received = unsafe read(peer, &buffer, buffer.count)
         }
         XCTAssertEqual(received, 3, "no datagram reached fe80::1%lo0")
     }
@@ -2376,7 +2379,7 @@ extension SwiftNetworkSocketTests {
         let server = try unixSocket(type: SOCK_STREAM)
         defer {
             close(server.fd)
-            unlink(server.path)
+            unsafe unlink(server.path)
         }
         XCTAssertEqual(listen(server.fd, 1), 0)
 
@@ -2397,11 +2400,11 @@ extension SwiftNetworkSocketTests {
 
         onContext(context) { XCTAssertTrue(harness.write([1, 2, 3])) }
         var buffer = [UInt8](repeating: 0, count: 16)
-        XCTAssertEqual(read(accepted, &buffer, buffer.count), 3)
+        unsafe XCTAssertEqual(read(accepted, &buffer, buffer.count), 3)
         XCTAssertEqual(Array(buffer.prefix(3)), [1, 2, 3])
 
         var reply: [UInt8] = [4, 5]
-        XCTAssertEqual(write(accepted, &reply, reply.count), 2)
+        unsafe XCTAssertEqual(write(accepted, &reply, reply.count), 2)
         var received: [UInt8] = []
         let deadline = Date().addingTimeInterval(5)
         while received.count < 2, Date() < deadline {
@@ -2416,7 +2419,7 @@ extension SwiftNetworkSocketTests {
         let peer = try unixSocket(type: SOCK_DGRAM)
         defer {
             close(peer.fd)
-            unlink(peer.path)
+            unsafe unlink(peer.path)
         }
         setReceiveTimeout(peer.fd)
 
@@ -2437,7 +2440,7 @@ extension SwiftNetworkSocketTests {
 
         onContext(context) { XCTAssertTrue(harness.write([7, 8, 9])) }
         var buffer = [UInt8](repeating: 0, count: 16)
-        XCTAssertEqual(read(peer.fd, &buffer, buffer.count), 3)
+        unsafe XCTAssertEqual(read(peer.fd, &buffer, buffer.count), 3)
         XCTAssertEqual(Array(buffer.prefix(3)), [7, 8, 9])
     }
 
@@ -2477,8 +2480,8 @@ extension SwiftNetworkSocketTests {
         let client = socket(AF_INET, SOCK_STREAM, 0)
         var address = loopbackAddress(port: listener.port)
         let connected = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(client, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe Darwin.connect(client, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         XCTAssertEqual(connected, 0)
@@ -2501,11 +2504,11 @@ extension SwiftNetworkSocketTests {
 
         onContext(context) { XCTAssertTrue(harness.write([1, 2, 3])) }
         var buffer = [UInt8](repeating: 0, count: 16)
-        XCTAssertEqual(read(accepted, &buffer, buffer.count), 3)
+        unsafe XCTAssertEqual(read(accepted, &buffer, buffer.count), 3)
         XCTAssertEqual(Array(buffer.prefix(3)), [1, 2, 3])
 
         var reply: [UInt8] = [4, 5]
-        XCTAssertEqual(write(accepted, &reply, reply.count), 2)
+        unsafe XCTAssertEqual(write(accepted, &reply, reply.count), 2)
         var received: [UInt8] = []
         let deadline = Date().addingTimeInterval(5)
         while received.count < 2, Date() < deadline {
@@ -2562,10 +2565,10 @@ extension SwiftNetworkSocketTests {
         setReceiveTimeout(second)
         onContext(context) { XCTAssertTrue(harness.write([1, 2, 3])) }
         var buffer = [UInt8](repeating: 0, count: 16)
-        XCTAssertEqual(read(second, &buffer, buffer.count), 3)
+        unsafe XCTAssertEqual(read(second, &buffer, buffer.count), 3)
         XCTAssertEqual(Array(buffer.prefix(3)), [1, 2, 3])
         var reply: [UInt8] = [4, 5]
-        XCTAssertEqual(write(second, &reply, reply.count), 2)
+        unsafe XCTAssertEqual(write(second, &reply, reply.count), 2)
         var received: [UInt8] = []
         let readDeadline = Date().addingTimeInterval(5)
         while received.count < 2, Date() < readDeadline {
@@ -2610,14 +2613,14 @@ extension SwiftNetworkSocketTests {
 
         onContext(context) { XCTAssertTrue(harness.write([1, 2, 3])) }
         var buffer = [UInt8](repeating: 0, count: 16)
-        XCTAssertEqual(recv(peer.fd, &buffer, buffer.count, 0), 3)
+        unsafe XCTAssertEqual(recv(peer.fd, &buffer, buffer.count, 0), 3)
         XCTAssertEqual(Array(buffer.prefix(3)), [1, 2, 3])
 
         var reply: [UInt8] = [4]
         var address = loopbackAddress(port: secondPort)
         let sent = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                sendto(peer.fd, &reply, reply.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe sendto(peer.fd, &reply, reply.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         XCTAssertEqual(sent, 1)
@@ -2657,8 +2660,8 @@ extension SwiftNetworkSocketTests {
         var datagram: [UInt8] = [1]
         var address = loopbackAddress(port: localPort)
         let sent = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                sendto(peer.fd, &datagram, datagram.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe sendto(peer.fd, &datagram, datagram.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         XCTAssertEqual(sent, 1)
@@ -2723,16 +2726,16 @@ extension SwiftNetworkSocketTests {
         defer { close(peer) }
         var peerAddress = loopbackAddress(port: peerPort)
         let bound = withUnsafePointer(to: &peerAddress) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(peer, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe Darwin.bind(peer, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         XCTAssertEqual(bound, 0)
         var reply: [UInt8] = [2]
         var connectionAddress = loopbackAddress(port: localPort)
         let sent = withUnsafePointer(to: &connectionAddress) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                sendto(peer, &reply, reply.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe sendto(peer, &reply, reply.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         XCTAssertEqual(sent, 1)
@@ -2819,8 +2822,8 @@ extension SwiftNetworkSocketTests {
         peerAddress.sin6_family = sa_family_t(AF_INET6)
         peerAddress.sin6_addr = in6addr_loopback
         _ = withUnsafePointer(to: &peerAddress) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(peer, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe Darwin.bind(peer, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
             }
         }
         let peerPort = boundPortOfDescriptor(peer)

@@ -41,6 +41,49 @@ internal enum SystemInterface {
         static let IFF_RUNNING: UInt32 = 0x0000_0040
     }
 
+    /// A query that fills in one field of an `ifreq` for a named interface.
+    private enum InterfaceQuery {
+        case mtu
+        case flags
+        case functionalType
+    }
+
+    /// Runs `query` against the interface called `name` and returns the field it fills in.
+    ///
+    /// The `ifreq`, the copy of the interface name into it, and the `ioctl` all stay inside this function.
+    private static func interfaceQuery(_ query: InterfaceQuery, socket: Int32, name: String) throws -> Int {
+        var ifr = unsafe ifreq()
+        try name.withCString { ptr in
+            let bytes = unsafe UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
+            unsafe withUnsafeMutableBytes(of: &ifr.ifr_name) { dstPtr in
+                unsafe dstPtr.copyMemory(from: bytes)
+            }
+            #if NETWORK_DRIVERKIT
+            let result =
+                switch query {
+                case .mtu: unsafe ioctl_siocgifmtu(socket, &ifr)
+                case .flags: unsafe ioctl_siocgifflags(socket, &ifr)
+                case .functionalType: unsafe ioctl_siocgiffunctionaltype(socket, &ifr)
+                }
+            guard result != -1 else { throw NetworkError.posix(get_errno()) }
+            #else
+            let request =
+                switch query {
+                case .mtu: Constants.SIOCGIFMTU
+                case .flags: Constants.SIOCGIFFLAGS
+                case .functionalType: Constants.SIOCGIFFUNCTIONALTYPE
+                }
+            unsafe try System.ioctl(fd: socket, request: CUnsignedLong(request), ptr: &ifr)
+            #endif
+        }
+        switch query {
+        case .mtu: return Int(unsafe ifr.ifr_ifru.ifru_mtu)
+        case .flags: return Int(UInt16(bitPattern: unsafe ifr.ifr_ifru.ifru_flags))
+        // Truncating, so that the `UInt32` round-trips exactly where `Int` is 32 bits.
+        case .functionalType: return Int(truncatingIfNeeded: unsafe ifr.ifr_ifru.ifru_functional_type)
+        }
+    }
+
     /// Gets the MTU from the interface.
     ///
     /// Uses `ioctl` to fetch the value.
@@ -48,20 +91,7 @@ internal enum SystemInterface {
         if name.isEmpty {
             return 65535
         }
-        var ifr = ifreq()
-        return try name.withCString { ptr in
-            let bytes = UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
-            withUnsafeMutableBytes(of: &ifr.ifr_name) { dstPtr in
-                dstPtr.copyMemory(from: bytes)
-            }
-            #if NETWORK_DRIVERKIT
-            let result = ioctl_siocgifmtu(socket, &ifr)
-            guard result != -1 else { throw NetworkError.posix(get_errno()) }
-            #else
-            try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFMTU), ptr: &ifr)
-            #endif
-            return Int(ifr.ifr_ifru.ifru_mtu)
-        }
+        return try interfaceQuery(.mtu, socket: socket, name: name)
     }
 
     /// Returns a Boolean value that indicates whether an interface has a specific flag.
@@ -80,23 +110,8 @@ internal enum SystemInterface {
             return false
         }
 
-        var ifr = ifreq()
-        return try name.withCString { ptr in
-            let bytes = UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
-            withUnsafeMutableBytes(of: &ifr.ifr_name) { dstPtr in
-                dstPtr.copyMemory(from: bytes)
-            }
-            #if NETWORK_DRIVERKIT
-            let result = ioctl_siocgifflags(socket, &ifr)
-            guard result != -1 else { throw NetworkError.posix(get_errno()) }
-            #else
-            try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFFLAGS), ptr: &ifr)
-            #endif
-            if (UInt16(bitPattern: ifr.ifr_ifru.ifru_flags) & comparisonFlag) != 0 {
-                return true
-            }
-            return false
-        }
+        let flags = try interfaceQuery(.flags, socket: socket, name: name)
+        return (UInt16(truncatingIfNeeded: flags) & comparisonFlag) != 0
     }
 
     /// Returns the functional type flags for the interface.
@@ -104,20 +119,7 @@ internal enum SystemInterface {
         if name.isEmpty {
             return 0
         }
-        var ifr = ifreq()
-        return try name.withCString { ptr in
-            let bytes = UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
-            withUnsafeMutableBytes(of: &ifr.ifr_name) { dstPtr in
-                dstPtr.copyMemory(from: bytes)
-            }
-            #if NETWORK_DRIVERKIT
-            let result = ioctl_siocgiffunctionaltype(socket, &ifr)
-            guard result != -1 else { throw NetworkError.posix(get_errno()) }
-            #else
-            try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFFUNCTIONALTYPE), ptr: &ifr)
-            #endif
-            return UInt32(ifr.ifr_ifru.ifru_functional_type)
-        }
+        return UInt32(truncatingIfNeeded: try interfaceQuery(.functionalType, socket: socket, name: name))
     }
 
     /// Returns all of the interface flags for the specified interface.
@@ -125,22 +127,9 @@ internal enum SystemInterface {
         if name.isEmpty {
             return 0
         }
-        var ifr = ifreq()
-        return try name.withCString { ptr in
-            let bytes = UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
-            withUnsafeMutableBytes(of: &ifr.ifr_name) { dstPtr in
-                dstPtr.copyMemory(from: bytes)
-            }
-            #if NETWORK_DRIVERKIT
-            let result = ioctl_siocgifflags(socket, &ifr)
-            guard result != -1 else { throw NetworkError.posix(get_errno()) }
-            #else
-            try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFFLAGS), ptr: &ifr)
-            #endif
-            let interfaceFlags = UInt16(bitPattern: ifr.ifr_ifru.ifru_flags)
-            return UInt32(interfaceFlags)
-        }
+        return UInt32(truncatingIfNeeded: try interfaceQuery(.flags, socket: socket, name: name))
     }
+
     /// Returns the interface type for the specified interface.
     static func interfaceGetInterfaceType(socket: Int32, name: String) throws -> InterfaceType {
         var interfaceType = InterfaceType.other
@@ -184,7 +173,7 @@ internal enum SystemInterface {
             throw NetworkError.posix(EIO)
         }
         let name = try String(unsafeUninitializedCapacity: Int(Constants.IFXNAMSIZ) + 1) { buffer in
-            guard let name = if_indextoname(UInt32(index), buffer.baseAddress) else {
+            guard let name = unsafe if_indextoname(UInt32(index), buffer.baseAddress) else {
                 #if NETWORK_DRIVERKIT
                 let error = get_errno()
                 Logger.interface.error("if_indextoname failed for interface index \(index): \(error)")
@@ -199,7 +188,7 @@ internal enum SystemInterface {
                 }
                 #endif
             }
-            return strlen(name)
+            return unsafe strlen(name)
         }
         return name
     }

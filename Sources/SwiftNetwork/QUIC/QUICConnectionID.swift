@@ -184,7 +184,7 @@ public struct QUICConnectionID: Sendable, Equatable, CustomStringConvertible {
         #if !NETWORK_EMBEDDED
         return lhs.connectionIDStorage.span.withUnsafeBytes { left in
             rhs.connectionIDStorage.span.withUnsafeBytes { right in
-                memcmp(left.baseAddress!, right.baseAddress!, 20)
+                unsafe memcmp(left.baseAddress!, right.baseAddress!, 20)
             }
         } == 0
         #else

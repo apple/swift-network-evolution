@@ -40,14 +40,14 @@ public struct IPv6Address: IPAddress, Hashable, CustomDebugStringConvertible {
     var isLinkLocal: Bool {
         var addressFirstChunk = self.address.0
         return withUnsafeBytes(of: &addressFirstChunk) {
-            $0[0] == 0xfe && ($0[1] & 0xc0) == 0x80
+            unsafe $0[0] == 0xfe && ($0[1] & 0xc0) == 0x80
         }
     }
 
     var isSiteLocal: Bool {
         var addressFirstChunk = self.address.0
         return withUnsafeBytes(of: &addressFirstChunk) {
-            $0[0] == 0xfe && ($0[1] & 0xc0) == 0xc0
+            unsafe $0[0] == 0xfe && ($0[1] & 0xc0) == 0xc0
         }
     }
 
@@ -73,18 +73,18 @@ public struct IPv6Address: IPAddress, Hashable, CustomDebugStringConvertible {
 
     var multicastScope: UInt8 {
         var addressFirstChunk = self.address.0
-        return withUnsafeBytes(of: &addressFirstChunk) { $0[1] & 0xff }
+        return withUnsafeBytes(of: &addressFirstChunk) { unsafe $0[1] & 0xff }
     }
 
     var multicastFlags: UInt8 {
         var addressFirstChunk = self.address.0
-        return withUnsafeBytes(of: &addressFirstChunk) { $0[1] & 0xf0 }
+        return withUnsafeBytes(of: &addressFirstChunk) { unsafe $0[1] & 0xf0 }
     }
 
     /// A Boolean value that indicates whether this is a multicast address.
     var isMulticast: Bool {
         var addressFirstChunk = self.address.0
-        return withUnsafeBytes(of: &addressFirstChunk) { $0[0] == 0xff }
+        return withUnsafeBytes(of: &addressFirstChunk) { unsafe $0[0] == 0xff }
     }
 
     /// A Boolean value that indicates whether this is an IPv4-mapped address.
@@ -126,10 +126,10 @@ public struct IPv6Address: IPAddress, Hashable, CustomDebugStringConvertible {
         }
 
         var address: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
-        withUnsafeMutableBytes(of: &address.0) { $0.copyBytes(from: bytes[0...3]) }
-        withUnsafeMutableBytes(of: &address.1) { $0.copyBytes(from: bytes[4...7]) }
-        withUnsafeMutableBytes(of: &address.2) { $0.copyBytes(from: bytes[8...11]) }
-        withUnsafeMutableBytes(of: &address.3) { $0.copyBytes(from: bytes[12...15]) }
+        withUnsafeMutableBytes(of: &address.0) { unsafe $0.copyBytes(from: bytes[0...3]) }
+        withUnsafeMutableBytes(of: &address.1) { unsafe $0.copyBytes(from: bytes[4...7]) }
+        withUnsafeMutableBytes(of: &address.2) { unsafe $0.copyBytes(from: bytes[8...11]) }
+        withUnsafeMutableBytes(of: &address.3) { unsafe $0.copyBytes(from: bytes[12...15]) }
         self = IPv6Address(address)
     }
 
@@ -226,7 +226,7 @@ public struct IPv6Address: IPAddress, Hashable, CustomDebugStringConvertible {
         withUnsafeBytes(of: address) {
             for i in 0..<byteCount {
                 // Pack two bytes into each 16-bit word (big-endian)
-                words[i / 2] |= UInt16($0[i]) << ((1 - (i % 2)) << 3)
+                unsafe words[i / 2] |= UInt16($0[i]) << ((1 - (i % 2)) << 3)
             }
         }
 

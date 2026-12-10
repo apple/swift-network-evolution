@@ -148,7 +148,7 @@ public struct FrameArraySpanFactory: ~Copyable, ~Escapable, DeserializerSpanFact
             let currentIndex = spanIndex
             spanIndex += 1
             if let span = frameArray.bytes(at: currentIndex) {
-                return _overrideLifetime(span, borrowing: self)
+                return unsafe _overrideLifetime(span, borrowing: self)
             }
         }
         return nil
@@ -180,7 +180,7 @@ extension MutableRawSpan {
         )
         var offset = 0
         while count &- offset >= 8 {
-            storeBytes(
+            unsafe storeBytes(
                 of: source.unsafeLoadUnaligned(fromUncheckedByteOffset: sourceOffset &+ offset, as: UInt64.self),
                 toUncheckedByteOffset: destinationOffset &+ offset,
                 as: UInt64.self
@@ -188,7 +188,7 @@ extension MutableRawSpan {
             offset &+= 8
         }
         if count & 4 != 0 {
-            storeBytes(
+            unsafe storeBytes(
                 of: source.unsafeLoadUnaligned(fromUncheckedByteOffset: sourceOffset &+ offset, as: UInt32.self),
                 toUncheckedByteOffset: destinationOffset &+ offset,
                 as: UInt32.self
@@ -196,7 +196,7 @@ extension MutableRawSpan {
             offset &+= 4
         }
         if count & 2 != 0 {
-            storeBytes(
+            unsafe storeBytes(
                 of: source.unsafeLoadUnaligned(fromUncheckedByteOffset: sourceOffset &+ offset, as: UInt16.self),
                 toUncheckedByteOffset: destinationOffset &+ offset,
                 as: UInt16.self
@@ -204,7 +204,7 @@ extension MutableRawSpan {
             offset &+= 2
         }
         if count & 1 != 0 {
-            storeBytes(
+            unsafe storeBytes(
                 of: source.unsafeLoadUnaligned(fromUncheckedByteOffset: sourceOffset &+ offset, as: UInt8.self),
                 toUncheckedByteOffset: destinationOffset &+ offset,
                 as: UInt8.self

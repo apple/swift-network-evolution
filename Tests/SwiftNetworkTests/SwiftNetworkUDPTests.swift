@@ -144,7 +144,7 @@ final class SwiftNetworkUDPTests: NetTestCase {
 
             var message = SwiftNetworkUDPTests.outputMessage
             let wrote = message.withUTF8 { bytes in
-                upperHarness.write(bytes.map({ $0 }))
+                unsafe upperHarness.write(bytes.map({ $0 }))
             }
             XCTAssertTrue(wrote, "Failed to write")
 
@@ -154,7 +154,7 @@ final class SwiftNetworkUDPTests: NetTestCase {
                 return
             }
 
-            let expectedPacketData = outputPacket.withUnsafeBytes { [UInt8]($0) }
+            let expectedPacketData = outputPacket.withUnsafeBytes { unsafe [UInt8]($0) }
             XCTAssertEqual(lastPacketData, expectedPacketData, "Failed to generate expected UDP output packet")
 
             if let secondaryInputPacket {
@@ -173,10 +173,10 @@ final class SwiftNetworkUDPTests: NetTestCase {
                     return
                 }
 
-                let readApplicationData = readApplicationBytes.withUnsafeBytes { Data($0) }
+                let readApplicationData = readApplicationBytes.withUnsafeBytes { unsafe Data($0) }
 
                 var expectedInputMessage = SwiftNetworkUDPTests.inputMessage
-                let expectedInputData = expectedInputMessage.withUTF8 { Data($0) }
+                let expectedInputData = expectedInputMessage.withUTF8 { unsafe Data($0) }
 
                 XCTAssertEqual(expectedInputData, readApplicationData, "Failed to read expected UDP input data")
             }
@@ -305,7 +305,7 @@ final class SwiftNetworkUDPTests: NetTestCase {
             }
 
             var message = SwiftNetworkUDPTests.outputMessage
-            XCTAssertTrue(message.withUTF8 { upperHarness.write($0.map { $0 }) }, "Failed to write")
+            XCTAssertTrue(message.withUTF8 { unsafe upperHarness.write($0.map { $0 }) }, "Failed to write")
 
             validateOutbound(lowerHarness)
 

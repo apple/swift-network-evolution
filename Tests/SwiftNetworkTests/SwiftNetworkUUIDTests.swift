@@ -80,16 +80,16 @@ final class SwiftNetworkUUIDTests: NetTestCase {
         var front = UInt64.random(in: 0...UInt64.max)
         var back = UInt64.random(in: 0...UInt64.max)
         let firstHalf = withUnsafePointer(to: &front) {
-            $0.withMemoryRebound(to: UInt8.self, capacity: MemoryLayout<UInt64>.size) {
-                UnsafeBufferPointer(start: $0, count: MemoryLayout<UInt64>.size)
+            unsafe $0.withMemoryRebound(to: UInt8.self, capacity: MemoryLayout<UInt64>.size) {
+                unsafe UnsafeBufferPointer(start: $0, count: MemoryLayout<UInt64>.size)
             }
         }
         let secondHalf = withUnsafePointer(to: &back) {
-            $0.withMemoryRebound(to: UInt8.self, capacity: MemoryLayout<UInt64>.size) {
-                UnsafeBufferPointer(start: $0, count: MemoryLayout<UInt64>.size)
+            unsafe $0.withMemoryRebound(to: UInt8.self, capacity: MemoryLayout<UInt64>.size) {
+                unsafe UnsafeBufferPointer(start: $0, count: MemoryLayout<UInt64>.size)
             }
         }
-        let complete: [UInt8] = Array(firstHalf) + Array(secondHalf)
+        let complete: [UInt8] = unsafe Array(firstHalf) + Array(secondHalf)
         let uuid1 = try SystemUUID(complete.span)
         let uuid2 = try SystemUUID(uuid1.span)
         XCTAssertEqual(uuid1, uuid2)
@@ -110,7 +110,7 @@ final class SwiftNetworkUUIDTests: NetTestCase {
 
         var originalArray: [UInt8] {
             withUnsafeBytes(of: cUUID) { buf in
-                [UInt8](buf)
+                unsafe [UInt8](buf)
             }
         }
 

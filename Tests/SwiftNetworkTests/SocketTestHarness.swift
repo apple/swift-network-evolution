@@ -192,7 +192,7 @@ final class UDPLoopbackHarness: @unchecked Sendable {
             self.c2.receive { result in
                 if case .success(let msg) = result {
                     XCTAssertEqual(msg.content, messages[i])
-                    received += 1
+                    unsafe received += 1
                 } else {
                     XCTFail("receive \(i) failed")
                 }
@@ -202,7 +202,7 @@ final class UDPLoopbackHarness: @unchecked Sendable {
         step(0)
 
         XCTAssertEqual(XCTWaiter.wait(for: [allDone], timeout: timeout), .completed)
-        XCTAssertEqual(received, messages.count)
+        unsafe XCTAssertEqual(received, messages.count)
     }
 
     /// Runs `count` sequential round-trip echoes, using `payloadFor(i)` per iteration.
@@ -236,7 +236,7 @@ final class UDPLoopbackHarness: @unchecked Sendable {
                         return
                     }
                     XCTAssertEqual(echo.content, payload)
-                    success += 1
+                    unsafe success += 1
                     echoOnce(i + 1)
                 }
             }
@@ -244,7 +244,7 @@ final class UDPLoopbackHarness: @unchecked Sendable {
         echoOnce(0)
 
         XCTAssertEqual(XCTWaiter.wait(for: [allDone], timeout: timeout), .completed)
-        XCTAssertEqual(success, count)
+        unsafe XCTAssertEqual(success, count)
     }
 
     /// Sends every payload up front (a burst), then drains and counts all of
@@ -266,14 +266,14 @@ final class UDPLoopbackHarness: @unchecked Sendable {
         @Sendable func drain() {
             self.c2.receive { result in
                 if case .success = result {
-                    receiveCount += 1
-                    if receiveCount < total {
+                    unsafe receiveCount += 1
+                    if unsafe receiveCount < total {
                         drain()
                     } else {
                         allReceived.fulfill()
                     }
                 } else {
-                    XCTFail("receive \(receiveCount) failed")
+                    XCTFail(unsafe "receive \(receiveCount) failed")
                 }
             }
         }
@@ -285,7 +285,7 @@ final class UDPLoopbackHarness: @unchecked Sendable {
         }
 
         XCTAssertEqual(XCTWaiter.wait(for: [allReceived], timeout: timeout), .completed)
-        XCTAssertEqual(receiveCount, total)
+        unsafe XCTAssertEqual(receiveCount, total)
     }
 }
 
@@ -380,14 +380,14 @@ final class TCPClientHarness: @unchecked Sendable {
                 if case .failure(let error) = result { XCTFail("send \(i) failed: \(error)") }
             }
             self.receiveEcho(payload, drain: drain) {
-                received += 1
+                unsafe received += 1
                 step(i + 1)
             }
         }
         step(0)
 
         XCTAssertEqual(XCTWaiter.wait(for: [allDone], timeout: timeout), .completed)
-        XCTAssertEqual(received, messages.count)
+        unsafe XCTAssertEqual(received, messages.count)
     }
 
     /// Runs `count` sequential echoes with `payloadFor(i)` per iteration.
@@ -420,13 +420,13 @@ final class TCPClientHarness: @unchecked Sendable {
         // until the full payload has been collected.
         nonisolated(unsafe) var collected: [UInt8] = []
         @Sendable func readMore() {
-            let need = payload.count - collected.count
+            let need = unsafe payload.count - collected.count
             self.conn.receive(atLeast: 1, atMost: need) { result in
                 switch result {
                 case .success(let msg):
-                    if let bytes = msg.content { collected.append(contentsOf: bytes) }
-                    if collected.count >= payload.count {
-                        XCTAssertEqual(collected, payload)
+                    if let bytes = msg.content { unsafe collected.append(contentsOf: bytes) }
+                    if unsafe collected.count >= payload.count {
+                        unsafe XCTAssertEqual(collected, payload)
                         completion()
                     } else {
                         readMore()
@@ -484,8 +484,8 @@ func discoverFreeLoopbackPorts(_ count: Int) -> [UInt16] {
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         #endif
         let bound = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
-                bind(descriptor, socketAddress, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                unsafe bind(descriptor, socketAddress, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         guard bound == 0 else {
@@ -508,8 +508,8 @@ func boundPortOfDescriptor(_ fd: Int32) -> UInt16 {
     var storage = sockaddr_storage()
     var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
     let result = withUnsafeMutablePointer(to: &storage) { ptr in
-        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-            getsockname(fd, sa, &length)
+        unsafe ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            unsafe getsockname(fd, sa, &length)
         }
     }
     guard result == 0 else {
@@ -518,11 +518,15 @@ func boundPortOfDescriptor(_ fd: Int32) -> UInt16 {
     }
     if storage.ss_family == sa_family_t(AF_INET6) {
         return withUnsafePointer(to: &storage) { ptr in
-            ptr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin6_port) }
+            unsafe ptr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                unsafe UInt16(bigEndian: $0.pointee.sin6_port)
+            }
         }
     }
     return withUnsafePointer(to: &storage) { ptr in
-        ptr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin_port) }
+        unsafe ptr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+            unsafe UInt16(bigEndian: $0.pointee.sin_port)
+        }
     }
 }
 
@@ -552,7 +556,7 @@ final class TCPEchoServer: SocketTestServer, @unchecked Sendable {
         guard fd >= 0 else { throw NetworkError.posix(errno) }
 
         var yes: CInt = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<CInt>.size))
+        _ = unsafe setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<CInt>.size))
 
         let bound: CInt
         if ipv6 {
@@ -564,8 +568,8 @@ final class TCPEchoServer: SocketTestServer, @unchecked Sendable {
             addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
             #endif
             bound = withUnsafePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                unsafe ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    unsafe bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
                 }
             }
         } else {
@@ -577,8 +581,8 @@ final class TCPEchoServer: SocketTestServer, @unchecked Sendable {
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             #endif
             bound = withUnsafePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                unsafe ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    unsafe bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
         }
@@ -617,14 +621,14 @@ final class TCPEchoServer: SocketTestServer, @unchecked Sendable {
         while true {
             let n = buffer.withUnsafeMutableBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
-                return read(connFd, base, raw.count)
+                return unsafe read(connFd, base, raw.count)
             }
             if n <= 0 { break }
             var written = 0
             while written < n {
                 let w = buffer.withUnsafeBytes { raw -> Int in
                     guard let base = raw.baseAddress else { return -1 }
-                    return write(connFd, base.advanced(by: written), n - written)
+                    return unsafe write(connFd, base.advanced(by: written), n - written)
                 }
                 if w <= 0 { return }
                 written += w
@@ -662,7 +666,7 @@ final class SplitSendServer: SocketTestServer, @unchecked Sendable {
         guard fd >= 0 else { throw NetworkError.posix(errno) }
 
         var yes: CInt = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<CInt>.size))
+        _ = unsafe setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<CInt>.size))
 
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
@@ -672,8 +676,8 @@ final class SplitSendServer: SocketTestServer, @unchecked Sendable {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         #endif
         let bound = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                unsafe bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         guard bound == 0 else {
@@ -708,7 +712,7 @@ final class SplitSendServer: SocketTestServer, @unchecked Sendable {
 
         // Disable Nagle so each write leaves as its own segment.
         var one: CInt = 1
-        _ = setsockopt(connFd, CInt(IPPROTO_TCP), TCP_NODELAY, &one, socklen_t(MemoryLayout<CInt>.size))
+        _ = unsafe setsockopt(connFd, CInt(IPPROTO_TCP), TCP_NODELAY, &one, socklen_t(MemoryLayout<CInt>.size))
 
         let payload = [UInt8](repeating: 0xAB, count: total)
 
@@ -717,7 +721,7 @@ final class SplitSendServer: SocketTestServer, @unchecked Sendable {
             var off = 0
             while off < array.count {
                 let w = array.withUnsafeBytes { raw -> Int in
-                    write(connFd, raw.baseAddress!.advanced(by: off), raw.count - off)
+                    unsafe write(connFd, raw.baseAddress!.advanced(by: off), raw.count - off)
                 }
                 if w <= 0 { break }
                 off += w
@@ -742,7 +746,7 @@ final class SplitSendServer: SocketTestServer, @unchecked Sendable {
         while true {
             let bytesRead = readBuffer.withUnsafeMutableBytes { buffer -> Int in
                 guard let base = buffer.baseAddress else { return -1 }
-                return read(connFd, base, buffer.count)
+                return unsafe read(connFd, base, buffer.count)
             }
             if bytesRead <= 0 { break }
         }
@@ -773,7 +777,7 @@ final class ClosingServer: SocketTestServer, @unchecked Sendable {
         guard fd >= 0 else { throw NetworkError.posix(errno) }
 
         var yes: CInt = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<CInt>.size))
+        _ = unsafe setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<CInt>.size))
 
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
@@ -783,8 +787,8 @@ final class ClosingServer: SocketTestServer, @unchecked Sendable {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         #endif
         let bound = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            unsafe ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                unsafe bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         guard bound == 0 else {
@@ -819,7 +823,7 @@ final class ClosingServer: SocketTestServer, @unchecked Sendable {
         var off = 0
         while off < payload.count {
             let w = payload.withUnsafeBytes { raw -> Int in
-                write(connFd, raw.baseAddress!.advanced(by: off), raw.count - off)
+                unsafe write(connFd, raw.baseAddress!.advanced(by: off), raw.count - off)
             }
             if w <= 0 { break }
             off += w

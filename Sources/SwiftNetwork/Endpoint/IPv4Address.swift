@@ -126,7 +126,7 @@ public struct IPv4Address: IPAddress, Hashable, CustomDebugStringConvertible {
             return nil
         }
         var address: UInt32 = 0
-        withUnsafeMutableBytes(of: &address) { $0.copyBytes(from: bytes) }
+        withUnsafeMutableBytes(of: &address) { unsafe $0.copyBytes(from: bytes) }
         self = IPv4Address(address)
     }
 
@@ -172,7 +172,7 @@ public struct IPv4Address: IPAddress, Hashable, CustomDebugStringConvertible {
 
     static func ipv4AddressString(from address: UInt32) -> String {
         withUnsafeBytes(of: address) {
-            "\($0[0]).\($0[1]).\($0[2]).\($0[3])"
+            unsafe "\($0[0]).\($0[1]).\($0[2]).\($0[3])"
         }
     }
 

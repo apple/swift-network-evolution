@@ -1076,7 +1076,7 @@ final class SwiftNetworkQUICStackTests: NetTestCase {
                 XCTAssertLessThanOrEqual(
                     sent,
                     3 * received,
-                    "Server sent \(sent) bytes in \(datagrams) datagrams for \(received) received (\(String(format: "%.2f", Double(sent) / Double(max(received, 1))))x)"
+                    unsafe "Server sent \(sent) bytes in \(datagrams) datagrams for \(received) received (\(String(format: "%.2f", Double(sent) / Double(max(received, 1))))x)"
                 )
 
                 harness.onContext {

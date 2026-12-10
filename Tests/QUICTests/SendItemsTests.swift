@@ -421,12 +421,12 @@ final class SendItemsTests: XCTestCase {
                 let count = index == oversizedAtIndex ? payload.count + 1 : payload.count
                 if let onFinalize {
                     let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: 1)
-                    buffer.initializeMemory(as: UInt8.self, repeating: 0xAB)
-                    flow.upperSendQueue.add(
+                    unsafe buffer.initializeMemory(as: UInt8.self, repeating: 0xAB)
+                    unsafe flow.upperSendQueue.add(
                         frame: Frame(
                             buffer: buffer,
                             finalizer: { buffer in
-                                buffer.deallocate()
+                                unsafe buffer.deallocate()
                                 onFinalize(connection, flowIdentifier)
                             }
                         )

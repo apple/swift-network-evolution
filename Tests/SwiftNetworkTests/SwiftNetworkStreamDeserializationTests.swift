@@ -94,7 +94,7 @@ final class SwiftNetworkStreamDeserializationTests: NetTestCase {
         frameArray.iterateImmutableFrames { frame in
             if let allBytes = frame.bytes {
                 allBytes.withUnsafeBytes { buffer in
-                    bytes.append(contentsOf: buffer)
+                    unsafe bytes.append(contentsOf: buffer)
                 }
             }
             return true

@@ -57,7 +57,7 @@ internal struct System {
         #else
         private static let timebaseInfo: mach_timebase_info_data_t = {
             var info = mach_timebase_info_data_t(numer: 1, denom: 1)
-            mach_timebase_info(&info)
+            unsafe mach_timebase_info(&info)
             return info
         }()
         private static let timebaseNumerator = UInt64(timebaseInfo.numer)

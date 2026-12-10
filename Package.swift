@@ -131,7 +131,9 @@ let package = Package(
             ],
             swiftSettings: availabilityMacros + settings + [
                 // Fuzzers need testable imports.
-                .unsafeFlags(["-enable-testing"], fuzzBuildCondition)
+                .unsafeFlags(["-enable-testing"], fuzzBuildCondition),
+                .strictMemorySafety(),
+                .treatWarning("StrictMemorySafety", as: .error),
             ]
         ),
         .target(
@@ -171,13 +173,19 @@ let package = Package(
         .testTarget(
             name: "SwiftNetworkTests",
             dependencies: ["SwiftNetwork", "SwiftNetworkTestHarness", "SwiftNetworkTestSupport"],
-            swiftSettings: availabilityMacros + settings,
+            swiftSettings: availabilityMacros + settings + [
+                .strictMemorySafety(),
+                .treatWarning("StrictMemorySafety", as: .error),
+            ],
             linkerSettings: [.unsafeFlags(swiftFuzzFlags, fuzzBuildCondition)]
         ),
         .testTarget(
             name: "QUICTests",
             dependencies: ["SwiftNetwork", "SwiftNetworkTestHarness", "SwiftNetworkTestSupport"],
-            swiftSettings: availabilityMacros + settings,
+            swiftSettings: availabilityMacros + settings + [
+                .strictMemorySafety(),
+                .treatWarning("StrictMemorySafety", as: .error),
+            ],
             linkerSettings: [.unsafeFlags(swiftFuzzFlags, fuzzBuildCondition)]
         ),
         .executableTarget(

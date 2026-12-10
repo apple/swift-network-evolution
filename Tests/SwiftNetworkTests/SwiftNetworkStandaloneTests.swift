@@ -686,15 +686,15 @@ final class SwiftNetworkStandaloneTests: NetTestCase {
     func testStandaloneSchedulerWakeHandlerDoesNotDeepenWithUse() throws {
         let scheduler = StandaloneScheduler(now: StandaloneLoopback.start)
         nonisolated(unsafe) var depths: [Int] = []
-        scheduler.onWorkAvailable = { depths.append(Thread.callStackSymbols.count) }
+        scheduler.onWorkAvailable = { unsafe depths.append(Thread.callStackSymbols.count) }
         for _ in 0..<1000 {
             scheduler.runImmediate {}
         }
-        XCTAssertEqual(depths.count, 1000)
-        XCTAssertEqual(depths.last, depths.first, "the handler got deeper as it was used")
+        unsafe XCTAssertEqual(depths.count, 1000)
+        unsafe XCTAssertEqual(depths.last, depths.first, "the handler got deeper as it was used")
         scheduler.onWorkAvailable = nil
         scheduler.runImmediate {}
-        XCTAssertEqual(depths.count, 1000, "a cleared handler is not called")
+        unsafe XCTAssertEqual(depths.count, 1000, "a cleared handler is not called")
     }
 
     /// A standalone linkage is its identifier and nothing else: no storage, no object behind it.

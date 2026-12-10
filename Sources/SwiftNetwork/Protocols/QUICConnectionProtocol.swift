@@ -756,18 +756,21 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             maxStreamsBidirectional: UnsafeMutablePointer<UInt64>,
             maxStreamsUnidirectional: UnsafeMutablePointer<UInt64>
         ) -> Bool {
-            maxStreamDataBidirectionalLocal.pointee = peerMaxStreamDataBidirectionalLocal
-            maxStreamDataBidirectionalRemote.pointee = peerMaxStreamDataBidirectionalRemote
-            maxData.pointee = peerMaxData
-            maxDataUnidirectional.pointee = peerMaxDataUnidirectional
-            maxStreamsBidirectional.pointee = peerMaxStreamsBidirectional
-            maxStreamsUnidirectional.pointee = peerMaxStreamsUnidirectional
+            unsafe maxStreamDataBidirectionalLocal.pointee = peerMaxStreamDataBidirectionalLocal
+            unsafe maxStreamDataBidirectionalRemote.pointee = peerMaxStreamDataBidirectionalRemote
+            unsafe maxData.pointee = peerMaxData
+            unsafe maxDataUnidirectional.pointee = peerMaxDataUnidirectional
+            unsafe maxStreamsBidirectional.pointee = peerMaxStreamsBidirectional
+            unsafe maxStreamsUnidirectional.pointee = peerMaxStreamsUnidirectional
             return true
         }
     }
 
     // QUICConnectionMetadata -
 
+    // SAFETY: The metadata stores no pointer, only blocks that it retains. The one unsafe type among them is the
+    // pointer parameter of `injectPacketHandler`, so the block is safe to hold and only calling it is unsafe.
+    @safe
     public final class QUICConnectionMetadata: PerProtocolMetadata {
 
         internal var _applicationError: UInt64 = UInt64.max
@@ -944,12 +947,12 @@ public struct QUICConnectionProtocol: NetworkProtocol {
 
         func injectPacket(packet: UnsafePointer<UInt8>?, length: Int) {
             mutex.withLock { _ in
-                guard let packet = packet,
-                    let injectPacketHander = self.injectPacketHandler
+                guard let packet = unsafe packet,
+                    let injectPacketHander = unsafe self.injectPacketHandler
                 else {
                     return
                 }
-                injectPacketHander(packet, length)
+                unsafe injectPacketHander(packet, length)
             }
         }
 
@@ -1045,7 +1048,7 @@ public struct QUICConnectionProtocol: NetworkProtocol {
 
         func setInjectPacket(handler: @escaping QUICMetadataInjectPacketHandler) {
             mutex.withLock { _ in
-                self.injectPacketHandler = handler
+                unsafe self.injectPacketHandler = handler
             }
         }
 

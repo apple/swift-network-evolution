@@ -46,6 +46,34 @@ public protocol PerProtocolOptions: Equatable {
     #endif
 }
 
+#if !NETWORK_EMBEDDED
+/// The identity of a legacy protocol instance that its owner manages, passed around so that it can be compared with the
+/// handle recorded on a set of options. It is never dereferenced here.
+// SAFETY: `pointer` is only an identity key. Swift compares it and hands it back to its owner unchanged, and never
+// dereferences it, so outliving the legacy protocol it names cannot cause a memory error. A stale handle can still
+// compare equal to a later protocol allocated at the same address, as the raw pointer could before.
+@safe
+internal struct LegacyProtocolHandle: Equatable {
+    fileprivate let pointer: UnsafeRawPointer
+
+    init(_ pointer: UnsafeRawPointer) {
+        unsafe self.pointer = pointer
+    }
+
+    /// The handle whose address is `bitPattern`, or nil if the address is zero.
+    init?(bitPattern: UInt) {
+        guard let pointer = unsafe UnsafeRawPointer(bitPattern: bitPattern) else {
+            return nil
+        }
+        unsafe self.pointer = pointer
+    }
+
+    static func == (lhs: LegacyProtocolHandle, rhs: LegacyProtocolHandle) -> Bool {
+        unsafe lhs.pointer == rhs.pointer
+    }
+}
+#endif
+
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 public class AbstractProtocolOptions: PerProtocolOptions, Hashable {
@@ -72,7 +100,7 @@ public class AbstractProtocolOptions: PerProtocolOptions, Hashable {
     internal enum AssociatedProtocolInstance {
         case instance(_ instance: InstanceIdentifier)
         #if !NETWORK_EMBEDDED
-        case legacyHandle(_ handle: UnsafeRawPointer)
+        case legacyHandle(_ handle: LegacyProtocolHandle)
         #endif
     }
 
@@ -145,18 +173,22 @@ public class AbstractProtocolOptions: PerProtocolOptions, Hashable {
             return matches(protocolInstance: instance)
         #if !NETWORK_EMBEDDED
         case .legacyHandle(let address):
-            guard let handle = UnsafeRawPointer(bitPattern: address) else { return false }
-            return matches(protocolHandle: handle)
+            guard let handle = LegacyProtocolHandle(bitPattern: address) else { return false }
+            return matches(legacyHandle: handle)
         #endif
         }
     }
 
     #if !NETWORK_EMBEDDED
     public func matches(protocolHandle handle: UnsafeRawPointer) -> Bool {
-        guard let protocolHandle = self.protocolHandle else {
+        self.matches(legacyHandle: unsafe LegacyProtocolHandle(handle))
+    }
+
+    internal func matches(legacyHandle handle: LegacyProtocolHandle) -> Bool {
+        guard case .legacyHandle(let existingHandle) = self.liveState.associatedProtocolInstance else {
             return false
         }
-        return protocolHandle == handle
+        return existingHandle == handle
     }
 
     public var protocolHandle: UnsafeRawPointer? {
@@ -165,13 +197,14 @@ public class AbstractProtocolOptions: PerProtocolOptions, Hashable {
             case .instance(_):
                 return nil
             case .legacyHandle(let handle):
-                return handle
+                return unsafe handle.pointer
             case .none:
                 return nil
             }
         }
         set {
-            self.modifyLiveState { $0.associatedProtocolInstance = newValue.map { .legacyHandle($0) } }
+            let handle = unsafe newValue.map { unsafe LegacyProtocolHandle($0) }
+            self.modifyLiveState { $0.associatedProtocolInstance = handle.map { .legacyHandle($0) } }
         }
     }
 
@@ -179,6 +212,10 @@ public class AbstractProtocolOptions: PerProtocolOptions, Hashable {
         _ instance: InstanceIdentifier,
         for handle: UnsafeRawPointer
     ) {
+        self.setProtocolInstance(instance, forLegacyHandle: unsafe LegacyProtocolHandle(handle))
+    }
+
+    internal func setProtocolInstance(_ instance: InstanceIdentifier, forLegacyHandle handle: LegacyProtocolHandle) {
         self.modifyLiveState { liveState in
             guard case .legacyHandle(let existingHandle) = liveState.associatedProtocolInstance,
                 existingHandle == handle
