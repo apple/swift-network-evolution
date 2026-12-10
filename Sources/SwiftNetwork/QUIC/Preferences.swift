@@ -29,6 +29,10 @@ struct QUICPreferences {
     let initialMaxData: Int? = nil
     let initialMaxStreamBidirectionalLocalData: Int? = nil
     let maxConnectivityProbes: Int = 3
+    let migrationPTOThreshold: Int = 3
+    let migrationKeepaliveThreshold: Int = 2
+    let migrationFallbackThreshold: NetworkDuration = .milliseconds(Migration.defaultFallbackThresholdMilliseconds)
+    let migrationIgnoreLinkQuality: Bool = false
     let maxSentPacketsCapacity: Int = 512
     let maxReceivedFramesCapacity: Int = 128
 
@@ -54,6 +58,8 @@ struct QUICPreferences: ~Copyable, Sendable {
     let migrationVersion: Int
     let migrationPTOThreshold: Int
     let migrationKeepaliveThreshold: Int
+    let migrationFallbackThreshold: NetworkDuration
+    let migrationIgnoreLinkQuality: Bool
     let quiclogDirectory: String
     let maxConnectivityProbes: Int
     let maxSentPacketsCapacity: Int
@@ -110,6 +116,14 @@ struct QUICPreferences: ~Copyable, Sendable {
             "migration_keepalive_threshold",
             defaultValue: Migration.defaultKeepaliveThreshold
         )
+        // The setting is in milliseconds
+        migrationFallbackThreshold = .milliseconds(
+            QUICPreferences.findSetting(
+                "fallback_threshold_ms",
+                defaultValue: Migration.defaultFallbackThresholdMilliseconds
+            )
+        )
+        migrationIgnoreLinkQuality = QUICPreferences.findSetting("ignore_lqm", defaultValue: false)
         maxConnectivityProbes = QUICPreferences.findSetting(
             "max_connectivity_probes",
             defaultValue: 3

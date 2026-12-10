@@ -142,7 +142,7 @@ final class MigrationTests: XCTestCase {
         }
         // Every caller builds its paths from inside `context.async`, so this runs on the context.
         var path = QUICPath.makeFromExternalTest(parent: self.connection)
-        path.set(interface: nil, priority: 1, isInitial: true)  // -> .routeEstablished
+        path.set(interface: nil, priority: 0, isInitial: true)  // -> .routeEstablished
         // A client tears down only injected paths once they become unusable.
         path.pathIsInjected = injected
         if assignCID {
@@ -457,7 +457,7 @@ final class MigrationTests: XCTestCase {
             XCTAssertEqual(self.connection.currentPathID, newPath, "Moved while building a packet")
 
             self.connection.fromExternal { eventContext in
-                self.connection.migration.timerFired(at: now, connection: self.connection, in: &eventContext)
+                self.connection.migrationTimerFired(at: now, in: &eventContext)
             }
             XCTAssertEqual(self.connection.currentPathID, oldPath, "Did not go back to the validated path")
             XCTAssertFalse(
@@ -544,7 +544,7 @@ final class MigrationTests: XCTestCase {
             XCTAssertEqual(self.connection.testPath(newPath) { $0.state }, .unreachable)
 
             self.connection.fromExternal { eventContext in
-                self.connection.migration.timerFired(at: now, connection: self.connection, in: &eventContext)
+                self.connection.migrationTimerFired(at: now, in: &eventContext)
             }
             XCTAssertEqual(self.connection.currentPathID, handshakePath, "Did not go back to the handshake path")
             XCTAssertFalse(
@@ -908,7 +908,7 @@ final class MigrationTests: XCTestCase {
             XCTAssertEqual(self.connection.testPath(systemPath) { $0.state }, .unreachable)
 
             self.connection.fromExternal { eventContext in
-                self.connection.migration.timerFired(at: now, connection: self.connection, in: &eventContext)
+                self.connection.migrationTimerFired(at: now, in: &eventContext)
             }
             XCTAssertTrue(self.connection.hasPath(systemPath), "System path torn down")
             XCTAssertEqual(self.connection.currentPathID, currentPath)
@@ -1365,7 +1365,8 @@ final class MigrationTests: XCTestCase {
         let expectation = XCTestExpectation()
         connection.context.async {
             let lostPath = self.makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true)
-            let newPath = self.makePath(dcid: Self.newCID, sequenceNumber: 2, validated: true)
+            // Not validated yet: a client moves at once to a path it has validated, so this one has to be probed first
+            let newPath = self.makePath(dcid: Self.newCID, sequenceNumber: 2, validated: false)
             self.connection.currentPathID = lostPath
             self.queueApplicationData()
 
@@ -1374,6 +1375,7 @@ final class MigrationTests: XCTestCase {
 
             self.connection.testPath(newPath) { $0.pathIsPrimary = true }
             self.sendPathEvent(.established, on: newPath)
+            self.validate(newPath)
             XCTAssertEqual(self.connection.currentPathID, newPath, "Did not migrate to the new path")
             XCTAssertFalse(self.connection.isPathRecoveryTimerArmed, "Path recovery timer not cancelled")
 
@@ -1716,6 +1718,459 @@ final class MigrationTests: XCTestCase {
             XCTAssertEqual(self.connection.testPath(cell) { $0.dcid }, Self.cid(4))
             XCTAssertTrue(self.connection.testPath(cell) { $0.isProbing })
 
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // MARK: - Priority, loss and fallback
+
+    private func makeInterface(_ index: Int) throws -> Interface {
+        try Interface(index: index, name: "en\(index)")
+    }
+
+    // Two validated paths: the first is current and the second is held in reserve.
+    private func makeCurrentAndStandbyPaths() -> (
+        current: MultiplexingPathIdentifier, standby: MultiplexingPathIdentifier
+    ) {
+        let current = makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true, injected: false)
+        let standby = makePath(dcid: Self.newCID, sequenceNumber: 2, validated: true, injected: false)
+        connection.currentPathID = current
+        return (current, standby)
+    }
+
+    // The probe timeout count of a path went up, as it does in the middle of Recovery, where the path is borrowed.
+    // The strategy hears of it once the work is done.
+    private func simulateProbeTimeoutCount(_ count: Int, on path: MultiplexingPathIdentifier) {
+        connection.testPath(path) { (path: inout QUICPath) in
+            path.recoveryState.PTOCount = count
+            self.connection.noteProbeTimeoutCountChanged(on: &path)
+        }
+        connection.fromExternal { eventContext in
+            self.connection.runQueuedMigrationEvents(in: &eventContext)
+        }
+    }
+
+    // A path's announcement carries the interface and priority it was added with, and priorities then decide
+    // between paths in place of the system's idea of which is primary.
+    func testAvailablePathTakesItsInterfaceAndPriority() throws {
+        let interface = try makeInterface(2)
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let currentPath = self.makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true)
+            self.connection.currentPathID = currentPath
+            let newPath = self.connection.addTestPath(QUICPath.makeFromExternalTest(parent: self.connection))
+
+            self.connection.fromExternal { eventContext in
+                self.connection.handlePathChanged(
+                    path: newPath,
+                    event: .available(local: nil, remote: nil, path: nil, parameters: nil),
+                    pathProperties: MultiplexingPathProperties(
+                        isPrimary: false,
+                        isInjected: true,
+                        priority: 7,
+                        interface: interface
+                    ),
+                    in: &eventContext
+                )
+            }
+
+            XCTAssertEqual(self.connection.testPath(newPath) { $0.priority }, 7)
+            XCTAssertEqual(self.connection.testPath(newPath) { $0.interface }, interface)
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    func testInteractiveClientMovesOffAPathAfterProbeTimeouts() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            self.connection.migration.strategy = Migration.strategy(isServer: false, multipathService: .interactive)
+            let (current, standby) = self.makeCurrentAndStandbyPaths()
+
+            self.simulateProbeTimeoutCount(self.connection.migration.ptoThreshold - 1, on: current)
+            XCTAssertFalse(self.connection.testPath(current) { $0.isLossy }, "Path lossy before the threshold")
+            XCTAssertEqual(self.connection.currentPathID, current)
+
+            self.simulateProbeTimeoutCount(self.connection.migration.ptoThreshold, on: current)
+            XCTAssertTrue(self.connection.testPath(current) { $0.isLossy }, "Path not lossy at the threshold")
+            XCTAssertEqual(self.connection.currentPathID, standby, "Did not move off the lossy path")
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    func testHandoverClientIgnoresProbeTimeouts() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            self.connection.migration.strategy = Migration.strategy(isServer: false, multipathService: .handover)
+            let (current, _) = self.makeCurrentAndStandbyPaths()
+            self.simulateProbeTimeoutCount(self.connection.migration.ptoThreshold + 2, on: current)
+            XCTAssertFalse(self.connection.testPath(current) { $0.isLossy })
+            XCTAssertEqual(self.connection.currentPathID, current)
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    func testServerIgnoresProbeTimeouts() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            self.becomeServer()
+            self.connection.migration.strategy = Migration.strategy(isServer: false, multipathService: .interactive)
+            let (current, _) = self.makeCurrentAndStandbyPaths()
+            self.simulateProbeTimeoutCount(self.connection.migration.ptoThreshold, on: current)
+            XCTAssertFalse(self.connection.testPath(current) { $0.isLossy })
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    func testUnansweredKeepalivesMarkTheCurrentPathLossyUntilTheyAreAnswered() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            self.connection.migration.strategy = Migration.strategy(isServer: false, multipathService: .interactive)
+            let current = self.makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true, injected: false)
+            self.connection.currentPathID = current
+
+            self.connection.unackedKeepaliveCount = self.connection.migration.keepaliveThreshold
+            self.connection.fromExternal { eventContext in
+                self.connection.keepaliveOutstandingChanged(in: &eventContext)
+            }
+            XCTAssertTrue(self.connection.testPath(current) { $0.isLossy })
+
+            self.connection.unackedKeepaliveCount = 0
+            self.connection.keepaliveAcknowledged()
+            XCTAssertFalse(self.connection.testPath(current) { $0.isLossy })
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    func testUnansweredKeepalivesMoveTheClientToAnotherPath() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            self.connection.migration.strategy = Migration.strategy(isServer: false, multipathService: .interactive)
+            let (current, standby) = self.makeCurrentAndStandbyPaths()
+            self.connection.unackedKeepaliveCount = self.connection.migration.keepaliveThreshold
+            self.connection.fromExternal { eventContext in
+                self.connection.keepaliveOutstandingChanged(in: &eventContext)
+            }
+            XCTAssertTrue(self.connection.testPath(current) { $0.isLossy })
+            XCTAssertEqual(self.connection.currentPathID, standby)
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // Whichever way the probe timeout count goes back to zero, the path is no longer lossy for it.
+    func testResettingTheProbeTimeoutCountClearsALossyPath() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            self.connection.migration.strategy = Migration.strategy(isServer: false, multipathService: .interactive)
+            let current = self.makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true, injected: false)
+            self.connection.currentPathID = current
+
+            self.simulateProbeTimeoutCount(self.connection.migration.ptoThreshold, on: current)
+            XCTAssertTrue(self.connection.testPath(current) { $0.isLossy })
+
+            self.connection.testPath(current) { (path: inout QUICPath) in
+                self.connection.recovery.resetPTOCount(path: &path)
+            }
+            XCTAssertEqual(self.connection.testPath(current) { $0.recoveryState.PTOCount }, 0)
+            XCTAssertFalse(
+                self.connection.testPath(current) { $0.isLossy },
+                "A path whose count was reset stayed lossy"
+            )
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // The system advises falling back, and insists: the connection moves as soon as the path is validated.
+    func testPreferredFallbackMovesToTheAdvisedPath() throws {
+        let interface = try makeInterface(2)
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let (current, standby) = self.makeCurrentAndStandbyPaths()
+            self.connection.testPath(standby) { $0.interface = interface }
+
+            self.connection.fromExternal { eventContext in
+                self.connection.handleFallbackChanged(
+                    FallbackAdvice(interface: interface, shouldFallback: true, isPreferred: true),
+                    in: &eventContext
+                )
+            }
+            XCTAssertTrue(self.connection.testPath(standby) { $0.isFallback })
+            XCTAssertEqual(self.connection.currentPathID, standby, "Did not fall back")
+            XCTAssertFalse(self.connection.testPath(current) { $0.isFallback })
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // The current path is not poor enough yet, so the fallback waits.
+    func testFallbackWaitsForTheCurrentPathToGetSlow() throws {
+        let interface = try makeInterface(2)
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let (current, standby) = self.makeCurrentAndStandbyPaths()
+            self.connection.testPath(standby) { $0.interface = interface }
+            self.connection.testPath(current) { $0.rtt.smoothedRTT = .milliseconds(20) }
+
+            self.connection.fromExternal { eventContext in
+                self.connection.handleFallbackChanged(
+                    FallbackAdvice(interface: interface, shouldFallback: true),
+                    in: &eventContext
+                )
+            }
+            XCTAssertTrue(self.connection.testPath(standby) { $0.pendingFallback })
+            XCTAssertFalse(self.connection.testPath(standby) { $0.isFallback })
+            XCTAssertEqual(self.connection.currentPathID, current, "Moved before the current path was poor")
+
+            // Once the current path's round trips are slow the fallback goes ahead
+            self.connection.testPath(current) { $0.rtt.smoothedRTT = .milliseconds(200) }
+            self.connection.checkFallbackRTT()
+            XCTAssertTrue(self.connection.testPath(standby) { $0.isFallback })
+            XCTAssertFalse(self.connection.testPath(standby) { $0.pendingFallback })
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    func testWeakOrWithdrawnFallbackAdviceDoesNotMove() throws {
+        let interface = try makeInterface(2)
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let (current, standby) = self.makeCurrentAndStandbyPaths()
+            self.connection.testPath(standby) { $0.interface = interface }
+
+            self.connection.fromExternal { eventContext in
+                self.connection.handleFallbackChanged(
+                    FallbackAdvice(interface: interface, shouldFallback: true, isWeak: true, isPreferred: true),
+                    in: &eventContext
+                )
+            }
+            XCTAssertFalse(self.connection.testPath(standby) { $0.isFallback })
+            XCTAssertFalse(self.connection.testPath(standby) { $0.pendingFallback })
+            XCTAssertEqual(self.connection.currentPathID, current)
+
+            self.connection.testPath(standby) { $0.pendingFallback = true }
+            self.connection.fromExternal { eventContext in
+                self.connection.handleFallbackChanged(
+                    FallbackAdvice(interface: nil, shouldFallback: false),
+                    in: &eventContext
+                )
+            }
+            XCTAssertFalse(
+                self.connection.testPath(standby) { $0.pendingFallback },
+                "Withdrawn advice left a path pending"
+            )
+            XCTAssertEqual(self.connection.currentPathID, current)
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    func testServerIgnoresFallbackAdvice() throws {
+        let interface = try makeInterface(2)
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            self.becomeServer()
+            let (current, standby) = self.makeCurrentAndStandbyPaths()
+            self.connection.testPath(standby) { $0.interface = interface }
+            self.connection.fromExternal { eventContext in
+                self.connection.handleFallbackChanged(
+                    FallbackAdvice(interface: interface, shouldFallback: true, isPreferred: true),
+                    in: &eventContext
+                )
+            }
+            XCTAssertFalse(self.connection.testPath(standby) { $0.isFallback })
+            XCTAssertEqual(self.connection.currentPathID, current)
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // A path that arrives after the advice about its interface is moved to.
+    func testFallbackAdviceIsAppliedToAPathThatArrivesLater() throws {
+        let interface = try makeInterface(2)
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let currentPath = self.makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true)
+            self.connection.currentPathID = currentPath
+
+            self.connection.fromExternal { eventContext in
+                self.connection.handleFallbackChanged(
+                    FallbackAdvice(interface: interface, shouldFallback: true, isPreferred: true),
+                    in: &eventContext
+                )
+            }
+            let newPath = self.connection.addTestPath(QUICPath.makeFromExternalTest(parent: self.connection))
+            self.connection.fromExternal { eventContext in
+                self.connection.handlePathChanged(
+                    path: newPath,
+                    event: .available(local: nil, remote: nil, path: nil, parameters: nil),
+                    pathProperties: MultiplexingPathProperties(
+                        isPrimary: false,
+                        isInjected: true,
+                        interface: interface
+                    ),
+                    in: &eventContext
+                )
+            }
+            XCTAssertTrue(self.connection.testPath(newPath) { $0.isFallback })
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // Advice about another interface withdraws what the earlier advice set on the paths it was about.
+    func testFallbackAdviceForAnotherInterfaceClearsTheEarlierPath() throws {
+        let first = try makeInterface(2)
+        let second = try makeInterface(3)
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let (current, standby) = self.makeCurrentAndStandbyPaths()
+            let third = self.makePath(dcid: Self.otherCID, sequenceNumber: 3, validated: true, injected: false)
+            self.connection.testPath(current) { $0.rtt.smoothedRTT = .milliseconds(20) }
+            self.connection.testPath(standby) { $0.interface = first }
+            self.connection.testPath(third) { $0.interface = second }
+
+            self.connection.fromExternal { eventContext in
+                self.connection.handleFallbackChanged(
+                    FallbackAdvice(interface: first, shouldFallback: true),
+                    in: &eventContext
+                )
+            }
+            XCTAssertTrue(self.connection.testPath(standby) { $0.pendingFallback })
+
+            self.connection.fromExternal { eventContext in
+                self.connection.handleFallbackChanged(
+                    FallbackAdvice(interface: second, shouldFallback: true),
+                    in: &eventContext
+                )
+            }
+            XCTAssertFalse(
+                self.connection.testPath(standby) { $0.pendingFallback },
+                "The path of the earlier advice is still waiting to be fallen back to"
+            )
+            XCTAssertFalse(self.connection.testPath(standby) { $0.isFallback })
+            XCTAssertTrue(self.connection.testPath(third) { $0.pendingFallback })
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // Advice about an interface with no path yet still withdraws the earlier advice.
+    func testFallbackAdviceForAnInterfaceWithNoPathClearsTheEarlierPath() throws {
+        let first = try makeInterface(2)
+        let nowhere = try makeInterface(9)
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let (current, standby) = self.makeCurrentAndStandbyPaths()
+            self.connection.testPath(current) { $0.rtt.smoothedRTT = .milliseconds(20) }
+            self.connection.testPath(standby) { $0.interface = first }
+
+            self.connection.fromExternal { eventContext in
+                self.connection.handleFallbackChanged(
+                    FallbackAdvice(interface: first, shouldFallback: true),
+                    in: &eventContext
+                )
+            }
+            XCTAssertTrue(self.connection.testPath(standby) { $0.pendingFallback })
+            self.connection.fromExternal { eventContext in
+                self.connection.handleFallbackChanged(
+                    FallbackAdvice(interface: nowhere, shouldFallback: true),
+                    in: &eventContext
+                )
+            }
+            XCTAssertFalse(self.connection.testPath(standby) { $0.pendingFallback })
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // Once on the fallback path, the connection does not go back to the primary path it left, and then out again.
+    func testClientDoesNotBounceBetweenPrimaryAndFallbackPaths() throws {
+        let interface = try makeInterface(2)
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let (current, standby) = self.makeCurrentAndStandbyPaths()
+            self.connection.testPath(current) { $0.pathIsPrimary = true }
+            self.connection.testPath(standby) { $0.interface = interface }
+
+            self.connection.fromExternal { eventContext in
+                self.connection.handleFallbackChanged(
+                    FallbackAdvice(interface: interface, shouldFallback: true, isPreferred: true),
+                    in: &eventContext
+                )
+            }
+            XCTAssertEqual(self.connection.currentPathID, standby, "Did not fall back")
+
+            self.connection.fromExternal { eventContext in
+                self.connection.runMigrationStrategyForAllPaths(in: &eventContext)
+            }
+            XCTAssertEqual(self.connection.currentPathID, standby, "Went back to the primary path")
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    func testMigrationOptionsTakePartInTheEqualityOfConnectionOptions() {
+        let options = QUICConnectionProtocol.Options()
+        var changed = options
+        XCTAssertEqual(options, changed)
+        changed.multipathService = .interactive
+        XCTAssertNotEqual(options, changed)
+        changed = options
+        changed.migrationPTOThreshold += 1
+        XCTAssertNotEqual(options, changed)
+        changed = options
+        changed.migrationKeepaliveThreshold += 1
+        XCTAssertNotEqual(options, changed)
+        changed = options
+        changed.fallbackThreshold = .seconds(1)
+        XCTAssertNotEqual(options, changed)
+        changed = options
+        changed.ignoreLinkQuality = true
+        XCTAssertNotEqual(options, changed)
+    }
+
+    // MARK: - No viable path
+
+    // Losing the only path tells the stack the connection is not viable. Closing the connection after a while is the
+    // path recovery timer's.
+    func testLosingTheOnlyPathMakesTheConnectionNotViable() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let path = self.makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true, injected: false)
+            self.connection.currentPathID = path
+
+            self.sendPathEvent(.unavailable, on: path)
+
+            XCTAssertTrue(self.connection.migration.notifiedLostPath)
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    func testFindingAPathMakesTheConnectionViableAgain() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let lost = self.makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true, injected: false)
+            self.connection.currentPathID = lost
+            self.sendPathEvent(.unavailable, on: lost)
+            XCTAssertTrue(self.connection.migration.notifiedLostPath)
+
+            let found = self.makePath(dcid: Self.newCID, sequenceNumber: 2, validated: true, injected: false)
+            self.connection.testPath(found) { $0.pathIsPrimary = true }
+            self.connection.fromExternal { eventContext in
+                self.connection.runMigrationStrategy(events: [.pathChanged(found)], in: &eventContext)
+            }
+
+            XCTAssertEqual(self.connection.currentPathID, found)
+            XCTAssertFalse(self.connection.migration.notifiedLostPath)
             expectation.fulfill()
         }
         wait(for: [expectation], timeout: 5.0)

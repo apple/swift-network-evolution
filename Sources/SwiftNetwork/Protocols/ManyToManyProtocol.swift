@@ -110,6 +110,8 @@ public protocol ManyToManyProtocolHandler: ListenerHandler, LoggableProtocol whe
         in eventContext: inout NetworkContext.EventContext
     ) -> HandleNetworkEventResult
     func getMetadata<P>(flow: MultiplexedFlowIdentifier) -> ProtocolMetadata<P>? where P: NetworkProtocol
+    /// The metadata of `flow`, without its type, for a client that does not know which protocol it is asking.
+    func anyMetadata(flow: MultiplexedFlowIdentifier) -> AbstractProtocolMetadata?
     func updateDataTransferSnapshot(flow: MultiplexedFlowIdentifier, _ snapshot: inout DataTransferSnapshot)
     var protocolEstablishmentReport: ProtocolEstablishmentReport? { get }
 
@@ -355,10 +357,33 @@ extension MultiplexingPathIdentifier {
 @available(Network 0.1.0, *)
 public struct MultiplexingPathProperties: Equatable, Sendable {
     public let isPrimary: Bool
-    // Injected paths are added to the protocol explicitly rather than coming from the system.
     public let isInjected: Bool
+    // Higher is preferred; 0 means the path has no priority.
+    public let priority: Int
+    public let interface: Interface?
 
-    public init(isPrimary: Bool, isInjected: Bool) {
+    public init(isPrimary: Bool, isInjected: Bool, priority: Int = 0, interface: Interface? = nil) {
+        self.isPrimary = isPrimary
+        self.isInjected = isInjected
+        self.priority = priority
+        self.interface = interface
+    }
+}
+
+// What the owner of a path knows about it when it adds the path, which the protocol cannot learn from the
+// lower protocol it attaches.
+@_spi(ProtocolProvider)
+@available(Network 0.1.0, *)
+public struct MultiplexingPathAttributes: Equatable, Sendable {
+    public var interface: Interface?
+    // Higher is preferred; 0 means the path has no priority.
+    public var priority: Int
+    public var isPrimary: Bool
+    public var isInjected: Bool
+
+    public init(interface: Interface? = nil, priority: Int = 0, isPrimary: Bool = false, isInjected: Bool = false) {
+        self.interface = interface
+        self.priority = priority
         self.isPrimary = isPrimary
         self.isInjected = isInjected
     }
@@ -460,6 +485,8 @@ extension ManyToManyProtocolHandler {
         nil
     }
 
+    public func anyMetadata(flow: MultiplexedFlowIdentifier) -> AbstractProtocolMetadata? { nil }
+
     public func getMetadata<P>(
         for instance: InstanceIdentifier,
         in eventContext: inout NetworkContext.EventContext
@@ -482,6 +509,10 @@ extension ManyToManyProtocolHandler {
             var snapshot = DataTransferSnapshot()
             updateDataTransferSnapshot(flow: flow, &snapshot)
             return .dataTransferSnapshot(snapshot)
+        #if !NETWORK_EMBEDDED
+        case .protocolMetadata:
+            return .protocolMetadata(anyMetadata(flow: flow).map { [$0] } ?? [])
+        #endif
         }
     }
 
@@ -541,16 +572,12 @@ extension ManyToManyProtocolHandler {
             local: local,
             parameters: parameters,
             path: path,
+            attributes: MultiplexingPathAttributes(),
             completingUpperLinkage: { $0 },
             in: &eventContext
         )
     }
 
-    /// Attaches a lower protocol as a new path.
-    ///
-    /// The path's linkage is given to the lower protocol before this returns, because the path is announced
-    /// first thing after. `completingUpperLinkage` lets the caller finish the linkage, by filling in what only the
-    /// caller knows, before then.
     public mutating func attachLowerProtocolForNewPath(
         _ lowerProtocol: Path.LowerProtocol,
         remote: Endpoint?,
@@ -561,12 +588,50 @@ extension ManyToManyProtocolHandler {
         in eventContext: inout NetworkContext.EventContext
     ) throws(NetworkError) -> Path.LowerProtocol.PairedUpperLinkage
     where Path.ParentProtocol == Self {
+        try attachLowerProtocolForNewPath(
+            lowerProtocol,
+            remote: remote,
+            local: local,
+            parameters: parameters,
+            path: path,
+            attributes: MultiplexingPathAttributes(),
+            completingUpperLinkage: completingUpperLinkage,
+            in: &eventContext
+        )
+    }
+
+    /// Attaches a lower protocol as a new path.
+    ///
+    /// The path's linkage is given to the lower protocol before this returns, because the path is announced
+    /// first thing after. `completingUpperLinkage` lets the caller finish the linkage, by filling in what only the
+    /// caller knows, before then. `attributes` is what the caller knows of the path: its interface, its priority, and
+    /// whether it is primary or was asked for.
+    public mutating func attachLowerProtocolForNewPath(
+        _ lowerProtocol: Path.LowerProtocol,
+        remote: Endpoint?,
+        local: Endpoint?,
+        parameters: Parameters?,
+        path: PathProperties?,
+        attributes: MultiplexingPathAttributes,
+        completingUpperLinkage: (Path.LowerProtocol.PairedUpperLinkage) -> Path.LowerProtocol.PairedUpperLinkage,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Path.LowerProtocol.PairedUpperLinkage
+    where Path.ParentProtocol == Self {
         var newPath = Path(parent: self, in: &eventContext)
         _ = try newPath.attachLowerProtocol(lowerProtocol)
         let isFirstPath = !hasPaths
-        if isFirstPath { newPath.pathIsPrimary = true }
+        // Only a path that is in becomes the primary one for the others, which happens once it is, so a failure
+        // below leaves the old primary as it was
+        let isPrimary = isFirstPath || attributes.isPrimary
+        if isPrimary { newPath.pathIsPrimary = true }
+        if attributes.isInjected { newPath.pathIsInjected = true }
         if path?.hasMigrationInfo == true { newPath.pathHasMigrationInfo = true }
-        let newPathProperties = newPath.pathProperties
+        let newPathProperties = MultiplexingPathProperties(
+            isPrimary: newPath.pathIsPrimary,
+            isInjected: newPath.pathIsInjected,
+            priority: attributes.priority,
+            interface: attributes.interface
+        )
         // The path gets its identifier when it is inserted, so its linkage, which names it, is made after.
         let newPathID = try insertPath(newPath)
         guard let newUpperLinkage = withPath(newPathID, { (path: inout Path) in path.asUpperLinkage() }) else {
@@ -584,13 +649,21 @@ extension ManyToManyProtocolHandler {
         // synchronously delivers its connected event back up the moment it is asked to connect. If
         // the binding happened afterwards, that event would arrive at a detached upper linkage and
         // be dropped, leaving the path stuck in `routeAvailable`.
-        try lowerProtocol.invokeAttachUpperProtocol(
-            upperLinkage,
-            remote: remote,
-            local: local,
-            parameters: parameters,
-            path: path
-        )
+        do throws(NetworkError) {
+            try lowerProtocol.invokeAttachUpperProtocol(
+                upperLinkage,
+                remote: remote,
+                local: local,
+                parameters: parameters,
+                path: path
+            )
+        } catch {
+            if var removed = removePath(newPathID) { removed.destroy(in: &eventContext) }
+            throw error
+        }
+        if isPrimary && !isFirstPath {
+            resetPrimaryPath(newPrimary: newPathID)
+        }
         if !isFirstPath {
             handlePathChanged(
                 path: newPathID,

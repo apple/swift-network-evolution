@@ -278,8 +278,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     var ack: Ack
     private(set) var ecn: ECN
     var recovery: Recovery
-    // Replaced in `setup` once the connection knows whether it is a server.
-    private(set) var migration = Migration(isServer: false)
+    // Its strategy is chosen in `setup`, once the connection knows its role and, from the options, its multipath service.
+    var migration = Migration(isServer: false)
+
     // The path whose received datagrams are being handled. Handling them uses the path and its
     // receive queue throughout, so tearing it down waits until they all have been.
     var receivingPathID: MultiplexingPathIdentifier?
@@ -536,9 +537,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
     public var pacingEnabled: Bool = false
 
+    // Whether every DATAGRAM frame carries an RFC 9297 Quarter Stream ID. That is the only DATAGRAM
+    // flow ID supported; the allocated flow IDs of earlier drafts are not.
     private(set) var datagramUseQuarterStreamID = false
     var datagramUseContextID = false
-    var datagramEnableFlowID = false
 
     private(set) var maximumConcurrentBidirectionalStreams: Int?
     private(set) var maximumConcurrentUnidirectionalStreams: Int?
@@ -611,11 +613,22 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         parameters: Parameters?,
         path: PathProperties?
     ) throws(NetworkError) {
+        // `datagramEnableFlowID` without `datagramQuarterStreamID` asks for allocated DATAGRAM flow
+        // IDs, which are not supported. Ignoring it would put frames on the wire that a peer using
+        // allocated flow IDs misparses, so reject it before setting anything up.
+        if let parameters,
+            let quicConnectionOptions = quicOptions(from: parameters, for: .allFlows)?
+                .perProtocolOptions?.quicConnectionOptions,
+            quicConnectionOptions.datagramEnableFlowID, !quicConnectionOptions.datagramQuarterStreamID
+        {
+            log.error("Allocated DATAGRAM flow IDs are not supported, only Quarter Stream IDs")
+            throw NetworkError.posix(EINVAL)
+        }
+
         #if NETWORK_PRIVATE
         self.privateStorage.setupFlowRegistration(path)
         #endif
         self.isServer = parameters?.isServer ?? false
-        self.migration = Migration(isServer: isServer)
         self.logPrefixer.log.logPrefix = self.log.logPrefix
         self.initialInterface = path?.directInterface ?? nil
         self.logPrefixer.logIDString = ""
@@ -643,6 +656,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 in: &eventContext
             ) { firedAt, timerState in
                 self.fireRecoveryTimer(at: firedAt, in: &timerState)
+                // A probe timeout can have made a path lossy, which the strategy hears of now that no path is borrowed
+                self.runQueuedMigrationEvents(in: &timerState)
                 if self.recovery.ptoLimitReached, !self.state.isTerminal {
                     self.errorToReport = .posix(ETIMEDOUT)
                     self.close(with: .noError, "PTO limit reached", in: &timerState)
@@ -659,7 +674,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 timerNow: self.now,
                 in: &eventContext
             ) { firedAt, timerState in
-                self.migration.timerFired(at: firedAt, connection: self, in: &timerState)
+                self.migrationTimerFired(at: firedAt, in: &timerState)
             }
 
             migration.pathRecoveryTimerID = timer.insert(
@@ -694,6 +709,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
         }
 
+        // What the options say about how to migrate, which is known only once they are read
+        var multipathService = Parameters.MultipathServiceType.handover
         if let parameters,
             let quicOptions = quicOptions(from: parameters, for: .allFlows),
             let protocolOptions = quicOptions.perProtocolOptions
@@ -738,6 +755,12 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             maxPTODuration = quicConnectionOptions.maxPTODuration
             pathRecoveryTimeout = quicConnectionOptions.pathRecoveryTimeout
 
+            multipathService = quicConnectionOptions.multipathService ?? .handover
+            migration.fallbackThreshold = quicConnectionOptions.fallbackThreshold
+            migration.ignoreLinkQuality = quicConnectionOptions.ignoreLinkQuality
+            migration.ptoThreshold = quicConnectionOptions.migrationPTOThreshold
+            migration.keepaliveThreshold = quicConnectionOptions.migrationKeepaliveThreshold
+
             allowPMTUD = quicConnectionOptions.pmtud
             pmtudIgnoreCost = quicConnectionOptions.pmtudIgnoreCost
             pmtudInterval = quicConnectionOptions.pmtudUpdateInterval
@@ -766,7 +789,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             datagramUseQuarterStreamID =
                 quicConnectionOptions.datagramQuarterStreamID
             datagramUseContextID = quicConnectionOptions.datagramContextID
-            datagramEnableFlowID = quicConnectionOptions.datagramEnableFlowID
 
             maximumConcurrentBidirectionalStreams =
                 quicConnectionOptions.maximumConcurrentBidirectionalStreams
@@ -815,6 +837,13 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
             #endif
         }
+
+        // A server follows its peer; a client follows the best path its multipath service allows, or does not migrate.
+        // The service comes from the options, which are only known here.
+        migration.strategy = Migration.strategy(
+            isServer: isServer,
+            multipathService: multipathService
+        )
         #if QlogOutput
         // There are 2 ways to setup a Qlog directory, one through the configuration and one through Preferences
         if qlogConfiguration == nil && QUICPreferences.shared.quiclogDirectory != "" {
@@ -845,8 +874,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
 
         if protocolOptions.isDatagram {
-            let didSetup: Void? = performOnDatagramFlow(flowID) { (datagramFlow: inout SecondaryFlow) in
-                setupNewDatagramFlow(&datagramFlow, with: protocolOptions)
+            let didSetup: Void? = try performOnDatagramFlow(flowID) {
+                (datagramFlow: inout SecondaryFlow) throws(NetworkError) in
+                try setupNewDatagramFlow(&datagramFlow, with: protocolOptions)
             }
             guard didSetup != nil else {
                 throw NetworkError.posix(ENOENT)
@@ -929,7 +959,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         self.withMutableQUICStreams(unidirectional: false) {
             mutableStreamsState in
             mutableStreamsState.updateLocalMaxStreams(
-                server: self.isServer,
                 newMaxStreams: Int(newMaxStreams),
                 logIDString: self.logPrefixer.logIDString
             )
@@ -953,7 +982,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         self.withMutableQUICStreams(unidirectional: true) {
             mutableStreamsState in
             mutableStreamsState.updateLocalMaxStreams(
-                server: self.isServer,
                 newMaxStreams: Int(newMaxStreams),
                 logIDString: self.logPrefixer.logIDString
             )
@@ -1539,12 +1567,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         localTransportParameters.append(initialMaxStreamsUnidirectionalParameter)
 
         bidirectionalStreams.updateLocalMaxStreams(
-            server: isServer,
             newMaxStreams: (Int(initialMaxStreamsBidirectional)),
             logIDString: logPrefixer.logIDString
         )
         unidirectionalStreams.updateLocalMaxStreams(
-            server: isServer,
             newMaxStreams: (Int(initialMaxStreamsUnidirectional)),
             logIDString: logPrefixer.logIDString
         )
@@ -3213,6 +3239,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     }
 
     #if !NETWORK_EMBEDDED
+    public func anyMetadata(flow flowID: MultiplexedFlowIdentifier) -> AbstractProtocolMetadata? {
+        let metadata: ProtocolMetadata<QUICProtocol>? = getMetadata(flow: flowID)
+        return metadata
+    }
+
     public func getMetadata<P: NetworkProtocol>(
         flow flowID: MultiplexedFlowIdentifier
     ) -> ProtocolMetadata<P>? {
@@ -3234,7 +3265,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         if let datagramInfo {
             let metadata = QUICProtocol.metadata()
             metadata.mutablePerProtocolMetadata { metadata in
-                metadata?.datagramFlowID = datagramInfo.flowID
+                metadata?.datagramFlowID = datagramInfo.flowID?.value
                 metadata?.usableDatagramFrameSize = UInt16(
                     datagramInfo.usableSize
                 )
@@ -3406,11 +3437,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         if let streamID {
             log.debug("Set known flow \(flowID.debugDescription) for key \(streamID)")
             knownFlows[streamID] = flowID
-            if isUnidirectional {
-                self.unidirectionalStreams.incrementActiveStreams()
-            } else {
-                self.bidirectionalStreams.incrementActiveStreams()
-            }
             stream.outboundStreamReady()
         } else {
             log.debug("Add pending stream for flow \(flowID.debugDescription)")
@@ -3652,7 +3678,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
             // Keepalive packets ignore the congestion window.
             sendFrames(ignoreCongestionWindow: true, in: &eventContext)
-            migration.checkForKeepaliveLoss(outstandingCount: unackedKeepaliveCount)
+            keepaliveOutstandingChanged(in: &eventContext)
         } else if let keepaliveTimerID = keepaliveTimerID {
             // A packet arrived within the interval, e.g. the delayed ACK of the previous PING, so
             // the next keep-alive still due.
@@ -6152,7 +6178,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         guard let streamID = stream.streamID,
             let _ = knownFlows[streamID]
         else {
-            log.error("Cannot deliver inbound aborted event: no flow for stream \(stream.streamID?.value ?? 0)")
+            log.error(
+                "Cannot deliver inbound aborted event: no flow for stream \(stream.streamID?.description ?? "(unassigned)")"
+            )
             return
         }
         stream.deliverInboundAbortedEvent(error: error, in: &eventContext)
@@ -6191,54 +6219,33 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         stream.closed = true
         stream.deliverDisconnectedEvent(error: error, in: &eventContext)
         knownFlows.removeValue(forKey: streamID)
-        log.datapath("Closed stream \(streamID.value)")
+        log.datapath("Closed stream \(streamID)")
 
         if let streamID = stream.streamID {
             if streamID.isReceiveOnly(server: self.isServer) {
                 if let maximumConcurrentUnidirectionalStreams {
-                    unidirectionalStreams.decrementActiveStreams()
-                    let activeUnidirectionalStreams = unidirectionalStreams.activeStreamsRemaining()
+                    unidirectionalStreams.decrementActiveInboundStreams()
+                    let activeUnidirectionalStreams = unidirectionalStreams.activeInboundStreamsRemaining()
 
-                    log.info("New active unidirectional streams: \(activeUnidirectionalStreams)")
+                    log.info("New active inbound unidirectional streams: \(activeUnidirectionalStreams)")
 
-                    let window = maximumConcurrentUnidirectionalStreams / 2
-                    let withinThreshold: Bool
-                    if let nextstreamID = unidirectionalStreams.nextInboundStreamID {
-                        withinThreshold = unidirectionalStreams.newStreamIDsAreBlocked(
-                            nextstreamID,
-                            server: isServer,
-                            window: window
-                        )
-                        if withinThreshold {
-                            log.debug(
-                                "Next inbound unidirectional stream is within \(window) of being blocked"
-                            )
-                        }
-                    } else {
-                        withinThreshold = false
-                    }
-
-                    if withinThreshold,
-                        activeUnidirectionalStreams < maximumConcurrentUnidirectionalStreams
-                    {
-                        let additionalStreamsToAllow =
-                            maximumConcurrentUnidirectionalStreams - activeUnidirectionalStreams
-                        let originalMaxStreams = unidirectionalStreams.localMaxStreams
-                        let newMaxStreams = originalMaxStreams + additionalStreamsToAllow
+                    if let newMaxStreams = unidirectionalStreams.localMaxStreamsToAdvertise(
+                        maximumConcurrentStreams: maximumConcurrentUnidirectionalStreams
+                    ) {
+                        log.info("New max unidirectional streams: \(newMaxStreams)")
                         unidirectionalStreams.updateLocalMaxStreams(
-                            server: self.isServer,
                             newMaxStreams: newMaxStreams,
                             logIDString: self.logPrefixer.logIDString
                         )
                         sendMaxStreamsUnidirectional()
                     }
                 }
-            } else if streamID.isLocalBidirectional(server: self.isServer) {
+            } else if streamID.isRemoteBidirectional(server: self.isServer) {
                 if let maximumConcurrentBidirectionalStreams {
-                    bidirectionalStreams.decrementActiveStreams()
-                    let activeBidirectionalStreams = bidirectionalStreams.activeStreamsRemaining()
+                    bidirectionalStreams.decrementActiveInboundStreams()
+                    let activeBidirectionalStreams = bidirectionalStreams.activeInboundStreamsRemaining()
 
-                    log.info("New active bidirectional streams: \(activeBidirectionalStreams)")
+                    log.info("New active inbound bidirectional streams: \(activeBidirectionalStreams)")
 
                     log.info(
                         "Max concurrent bidirectional streams: \(maximumConcurrentBidirectionalStreams)"
@@ -6251,34 +6258,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     let nextInboundStreamID = bidirectionalStreams.nextInboundStreamID?.value ?? 0
                     log.info("Next inbound bidirectional stream ID: \(nextInboundStreamID)")
 
-                    let window = maximumConcurrentBidirectionalStreams / 2
-                    let withinThreshold: Bool
-                    if let nextstreamID = bidirectionalStreams.nextInboundStreamID {
-                        withinThreshold = bidirectionalStreams.newStreamIDsAreBlocked(
-                            nextstreamID,
-                            server: isServer,
-                            window: window
-                        )
-                        if withinThreshold {
-                            log.debug(
-                                "Next inbound bidirectional stream is within \(window) of being blocked"
-                            )
-                        }
-                    } else {
-                        withinThreshold = false
-                    }
-
-                    if withinThreshold,
-                        activeBidirectionalStreams < maximumConcurrentBidirectionalStreams
-                    {
-                        let additionalStreamsToAllow =
-                            maximumConcurrentBidirectionalStreams - activeBidirectionalStreams
-                        let originalMaxStreams = bidirectionalStreams.localMaxStreams
-                        let newMaxStreams = originalMaxStreams + additionalStreamsToAllow
+                    if let newMaxStreams = bidirectionalStreams.localMaxStreamsToAdvertise(
+                        maximumConcurrentStreams: maximumConcurrentBidirectionalStreams
+                    ) {
                         log.info("New max bidirectional streams: \(newMaxStreams)")
-
                         bidirectionalStreams.updateLocalMaxStreams(
-                            server: self.isServer,
                             newMaxStreams: newMaxStreams,
                             logIDString: self.logPrefixer.logIDString
                         )
@@ -6314,29 +6298,29 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             // We were unable to look up the stream ID and it's not
             // a stream ID that should have been opened by the peer.
             // Check if it's a stream that we already closed.
-            if streamID.value < largestOutboundStreamID.value {
-                log.info("[\(streamID)] already closed - last : \(largestOutboundStreamID.value)")
+            if streamID < largestOutboundStreamID {
+                log.info("[\(streamID)] already closed - last : \(largestOutboundStreamID)")
                 return true
             } else {
                 let peer = isServer ? "server" : "client"
                 let streamIntention = isServer ? "client" : "server"
                 log.error(
-                    "Peer (\(peer) trying to open \(streamIntention) stream - last : \(largestOutboundStreamID.value)"
+                    "Peer (\(peer) trying to open \(streamIntention) stream - last : \(largestOutboundStreamID)"
                 )
                 self.closeError = QUICTransportError(.streamStateError, "invalid stream ID")
                 return false
             }
         }
         if self.streamIDBlocked(streamID: streamID) {
-            log.error("Stream ID \(streamID.value) exceeded the maximum allowed")
+            log.error("Stream ID \(streamID) exceeded the maximum allowed")
             self.closeError = QUICTransportError(.streamLimitError, "exceeded maximum stream ID")
             return false
         }
         // Check if the stream is already closed.  If we got here, it was
         // because the lookup failed.  Don't re-create streams that are
         // already closed.
-        if streamID.value < nextInboundStreamID.value {
-            log.info("Not recreating closed stream \(streamID.value)")
+        if streamID < nextInboundStreamID {
+            log.info("Not recreating closed stream \(streamID)")
             return true
         } else {
             return false
@@ -6398,11 +6382,7 @@ extension QUICConnection {
         log.datapath(
             "Received STREAM frame with id: \(frame.id), offset: \(frame.offset) data length: \(frame.length)"
         )
-        guard let streamID = QUICStreamID(frame.id) else {
-            log.error("Stream frame with invalid stream ID \(frame.id)")
-            frame.frame.finalize(success: true)
-            return false
-        }
+        let streamID = frame.id
 
         /*
          * An endpoint that receives a STREAM frame for a send-only stream MUST
@@ -6532,29 +6512,20 @@ extension QUICConnection {
     ) -> Bool {
         log.datapath("Process MAX_STREAM_DATA")
 
-        // 1. check streamID against the protocol streamID
-        //    - if is recv only, close STREAM_STATE_ERROR
-        let streamID = QUICStreamID(frame.id)
-        guard let streamID else {
-            close(with: .streamStateError, "Invalid stream ID", in: &eventContext)
-            return false
-        }
-        /*
-         * An endpoint that receives a MAX_STREAM_DATA frame for a receive-only
-         * stream MUST terminate the connection with error STREAM_STATE_ERROR
-         */
+        let streamID = frame.id
+
+        // An endpoint that receives a MAX_STREAM_DATA frame for a receive-only
+        // stream MUST terminate the connection with error STREAM_STATE_ERROR
         if streamID.isReceiveOnly(server: self.isServer) {
             log.error(
-                "Received MAX_STREAM_DATA for receive-only stream [S\(streamID.value)]"
+                "Received MAX_STREAM_DATA for receive-only stream [S\(streamID)]"
             )
             close(with: .streamStateError, "MAX_STREAM_DATA for receive-only stream", in: &eventContext)
             return false
         }
 
-        // 2. Lookup stream
         let knownFlowID = knownFlows[streamID]
 
-        // 3. If new stream
         if knownFlowID == nil {
             if streamID.isSendOnly(server: isServer) {
                 // client is sending an update for a stream we haven't (yet) opened
@@ -6570,15 +6541,12 @@ extension QUICConnection {
                 return false
             }
         }
-        // Only act on MAX_STREAM_DATA for a flow that is already set in knownFlows
         guard let flowID = knownFlowID else {
             log.error(
-                "MAX_STREAM_DATA for unknown stream [S\(streamID.value)] is not yet supported"
+                "MAX_STREAM_DATA for unknown stream [S\(streamID)] is not yet supported"
             )
             return false
         }
-
-        // 4. Find stream and 5. process max stream data
         let remoteMaxStreamData = frame.max
         let processed: Void? = performOnStream(flowID, in: &eventContext) {
             (stream: inout Flow, ctx: inout NetworkContext.EventContext) in
@@ -6589,7 +6557,7 @@ extension QUICConnection {
         }
         if processed == nil {
             log.error(
-                "MAX_STREAM_DATA for client state on flow \(flowID.debugDescription) and [S\(streamID.value)] is not a QUICStreamInstance"
+                "MAX_STREAM_DATA for client state on flow \(flowID.debugDescription) and [S\(streamID)] is not a QUICStreamInstance"
             )
         }
         return true
@@ -6609,7 +6577,7 @@ extension QUICConnection {
     @inline(never)
     func processStreamDataBlocked(frame: consuming FrameStreamDataBlocked) -> Bool {
         guard let flowID = flowIdentifier(forStreamID: frame.id) else {
-            log.datapath("Invalid streamID: \(frame.id)")
+            log.datapath("STREAM_DATA_BLOCKED for unknown stream \(frame.id)")
             return false
         }
         let frameID = frame.id
@@ -6901,7 +6869,7 @@ extension QUICConnection {
             errorCode = applicationErrorCode
         }
         stream.log.notice("Sending STOP_SENDING, error: \(errorCode)")
-        applicationPendingItems.addStreamStopSending(streamID: streamID.value, code: errorCode)
+        applicationPendingItems.addStreamStopSending(streamID: streamID, code: errorCode)
     }
 
     // Mark stream FIN and trigger servicing
@@ -6925,7 +6893,7 @@ extension QUICConnection {
         // byte that we would write, so we use that for
         // RESET_STREAM's Final Size.
         applicationPendingItems.addStreamReset(
-            streamID: streamID.value,
+            streamID: streamID,
             code: errorCode,
             finalSize: stream.sendOffset
         )
@@ -7161,10 +7129,7 @@ extension QUICConnection {
 
         knownFlows[streamID] = flowID
         if !stream.unidirectional {
-            self.bidirectionalStreams.incrementActiveStreams()
             stream.receiveState = .receive
-        } else {
-            self.unidirectionalStreams.incrementActiveStreams()
         }
         stream.sendState = .ready
         startOutboundStream(stream: &stream, for: flowID, in: &eventContext)
@@ -7338,12 +7303,12 @@ extension QUICConnection {
             // Send STOP_SENDING (and RESET_STREAM for bidirectional streams)
             // so the peer knows we are refusing this stream.
             applicationPendingItems.addStreamStopSending(
-                streamID: streamID.value,
+                streamID: streamID,
                 code: 0
             )
             if streamID.isBidirectional {
                 applicationPendingItems.addStreamReset(
-                    streamID: streamID.value,
+                    streamID: streamID,
                     code: 0,
                     finalSize: 0
                 )
@@ -7454,10 +7419,14 @@ extension QUICConnection {
                 "Set stream \(newStreamID.description) for flow \(newFlowIdentifier.debugDescription)"
             )
 
+            // Every stream opened here, including the lower-numbered ones opened implicitly, is
+            // decremented when it closes, so each must be counted against the concurrency limit.
             if streamID.isBidirectional {
                 stats.increment(.inboundBidirectionalStreams)
+                self.bidirectionalStreams.incrementActiveInboundStreams()
             } else {
                 stats.increment(.inboundUnidirectionalStreams)
+                self.unidirectionalStreams.incrementActiveInboundStreams()
             }
             if newStreamID == streamID {
                 log.info("Creating inbound stream \(streamID)")
@@ -7474,10 +7443,8 @@ extension QUICConnection {
         }
         if streamID.isBidirectional {
             self.bidirectionalStreams.nextInboundStreamID = theNextStreamID
-            self.bidirectionalStreams.incrementActiveStreams()
         } else {
             self.unidirectionalStreams.nextInboundStreamID = theNextStreamID
-            self.unidirectionalStreams.incrementActiveStreams()
         }
         return (created: true, checkZombie: false)
     }
@@ -7535,14 +7502,20 @@ extension QUICConnection {
     func setupNewDatagramFlow(
         _ flow: inout QUICDatagramFlow,
         with streamOptions: QUICStreamProtocol.Options
-    ) {
-        let datagramFlowID: UInt64?
-        if datagramEnableFlowID, let associatedStreamID = streamOptions.associatedStreamID,
-            datagramUseQuarterStreamID
-        {
-            datagramFlowID = QUICDatagramFlow.generateFlowID(from: associatedStreamID)
-        } else {
-            datagramFlowID = nil
+    ) throws(NetworkError) {
+        var datagramFlowID: QUICDatagramFlowID? = nil
+        if datagramUseQuarterStreamID {
+            // Every DATAGRAM frame on this connection carries a flow ID, so a flow without one
+            // would send frames the peer misparses.
+            guard let associatedStreamID = streamOptions.associatedStreamID.flatMap({ QUICStreamID($0) }),
+                let quarterStreamID = QUICDatagramFlowID(associatedStreamID: associatedStreamID)
+            else {
+                log.error(
+                    "Cannot create datagram flow without a Quarter Stream ID (associated stream ID \(streamOptions.associatedStreamID.map { "\($0)" } ?? "none"))"
+                )
+                throw NetworkError.posix(EINVAL)
+            }
+            datagramFlowID = quarterStreamID
         }
 
         flow.setup(
@@ -7617,7 +7590,7 @@ extension QUICConnection {
             }
             let datagramMetadata = QUICProtocol.metadata()
             datagramMetadata.mutablePerProtocolMetadata { metadata in
-                metadata?.datagramFlowID = newFlow.flowID
+                metadata?.datagramFlowID = newFlow.flowID?.value
                 metadata?.isDatagramFlow = true
                 metadata?.usableDatagramFrameSize = UInt16(newFlow.usableDatagramSize)
                 metadata?.replaceConnectionMetadata(self.connectionMetadata)
@@ -7782,23 +7755,23 @@ extension QUICConnection {
             unackedKeepaliveCount -= 1
         }
         log.info("Keep-alive packet acknowledged with \(unackedKeepaliveCount) outstanding")
-        migration.checkForKeepaliveLoss(outstandingCount: unackedKeepaliveCount)
+        keepaliveAcknowledged()
     }
 
-    func acknowledgedResetStream(id: UInt64, in eventContext: inout NetworkContext.EventContext) {
-        guard let flowID = flowIdentifier(forStreamID: id) else {
-            log.error("Stream frame with invalid stream ID \(id)")
+    func acknowledgedResetStream(streamID: QUICStreamID, in eventContext: inout NetworkContext.EventContext) {
+        guard let flowID = flowIdentifier(forStreamID: streamID) else {
+            log.error("RESET_STREAM acknowledged for unknown stream \(streamID)")
             return
         }
 
         performOnStream(flowID, in: &eventContext) { (stream: inout Flow, ctx: inout NetworkContext.EventContext) in
             guard stream.sendState != .resetReceived else {
-                stream.log.debug("[S\(stream.streamID?.value ?? 0)] duplicate RESET_STREAM ACK ignored")
+                stream.log.debug("[S\(streamID)] duplicate RESET_STREAM ACK ignored")
                 return
             }
             if stream.sendState == .send {
                 stream.log.error(
-                    "[S\(stream.streamID?.value ?? 0)] in state send (resetSent? \(stream.resetSent))"
+                    "[S\(streamID)] in state send (resetSent? \(stream.resetSent))"
                 )
             }
             stream.sendState = .resetReceived
@@ -7812,13 +7785,6 @@ extension QUICConnection {
     }
 
     /// The flow for a stream ID, if the connection knows the stream and still holds it.
-    func flowIdentifier(forStreamID id: UInt64) -> MultiplexedFlowIdentifier? {
-        guard let streamID = QUICStreamID(id) else {
-            return nil
-        }
-        return flowIdentifier(forStreamID: streamID)
-    }
-
     func flowIdentifier(forStreamID streamID: QUICStreamID) -> MultiplexedFlowIdentifier? {
         guard let flowID = knownFlows[streamID], hasFlow(flowID) else {
             return nil
