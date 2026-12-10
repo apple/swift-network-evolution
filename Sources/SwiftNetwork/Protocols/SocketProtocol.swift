@@ -2263,8 +2263,8 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
             do {
                 try socket.setKeepalive(
                     enabled: true,
-                    idleTime: opts.keepaliveIdleTime,
-                    interval: opts.keepaliveInterval,
+                    idleTime: UInt32(clamping: opts.keepaliveIdleTime.seconds),
+                    interval: UInt32(clamping: opts.keepaliveInterval.seconds),
                     count: opts.keepaliveCount
                 )
             } catch {
@@ -2301,11 +2301,13 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
         #endif
         // Zero means the option isn't set, so the kernel default applies.
         var timeouts: [(name: CInt, label: String, seconds: UInt32)] = [
-            (TCP_RXT_CONNDROPTIME, "TCP_RXT_CONNDROPTIME", opts.retransmitConnectionDropTime),
-            (PERSIST_TIMEOUT, "PERSIST_TIMEOUT", opts.persistTimeout),
+            (TCP_RXT_CONNDROPTIME, "TCP_RXT_CONNDROPTIME", UInt32(clamping: opts.retransmitConnectionDropTime.seconds)),
+            (PERSIST_TIMEOUT, "PERSIST_TIMEOUT", UInt32(clamping: opts.persistTimeout.seconds)),
         ]
         if !socketIsConnected {
-            timeouts.append((TCP_CONNECTIONTIMEOUT, "TCP_CONNECTIONTIMEOUT", opts.connectionTimeout))
+            timeouts.append(
+                (TCP_CONNECTIONTIMEOUT, "TCP_CONNECTIONTIMEOUT", UInt32(clamping: opts.connectionTimeout.seconds))
+            )
         }
         for timeout in timeouts where timeout.seconds != 0 {
             do {

@@ -595,7 +595,7 @@ public struct Frame: ~Copyable {
         }
 
         /// The time at which the kernel should send the packet, for kernel pacing.
-        var departureTime: UInt64 = 0
+        var departureTime: NetworkClock.Instant = .zero
         /// The time a packet was received, or the time after which it should be dropped.
         var timestamp: FrameTimestamp?
         /// The ID the kernel names this packet by when it reports that sending it failed.
@@ -790,13 +790,13 @@ public struct Frame: ~Copyable {
         }
     }
 
-    /// The time at which the kernel should send the packet, in nanoseconds of the absolute clock.
-    var departureTime: UInt64 {
+    /// The time at which the kernel should send the packet, on the absolute clock.
+    var departureTime: NetworkClock.Instant {
         get {
-            extras.read(default: 0) { $0.departureTime }
+            extras.read(default: .zero) { $0.departureTime }
         }
         set {
-            extras.write(setsNonDefault: newValue != 0) { $0.departureTime = newValue }
+            extras.write(setsNonDefault: newValue != .zero) { $0.departureTime = newValue }
         }
     }
 
@@ -1097,7 +1097,7 @@ public struct Frame: ~Copyable {
         if let packetID = source.packetID { self.packetID = packetID }
         if let timestamp = source.timestamp { self.timestamp = timestamp }
         let departureTime = source.departureTime
-        if departureTime != 0 { self.departureTime = departureTime }
+        if departureTime != .zero { self.departureTime = departureTime }
         if let appMetadata = source.appMetadata { self.appMetadata = appMetadata }
 
         let serviceClass = source.serviceClass
