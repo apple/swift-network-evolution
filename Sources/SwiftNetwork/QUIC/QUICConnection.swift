@@ -2412,11 +2412,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         // The packet is normally ended by `finishHandlingPacket`, which clears this. Only an early return
         // leaves something to clean up, so the normal path does not look at the state again.
         var packetFinished = false
-        defer {
-            if !packetFinished {
-                migrationWork.abandonPacket()
-            }
-        }
         while !packetParser.framesReceived.isEmpty {
             let quicFrame = packetParser.framesReceived.removeFirst()
             let packetKeystate = packet.keyState
