@@ -3549,12 +3549,60 @@ struct TransmittedItems: ~Copyable {
         }
     }
     // Fields are ordered in this manner to save padding
-    var maxStreamDataFlows: Deque<MultiplexedFlowIdentifier>?
-    var streamDataBlockedFlows: Deque<MultiplexedFlowIdentifier>?
-    var streamResets: Deque<PendingItems.StreamReset>?
-    var streamStopSendings: Deque<PendingItems.StreamStopSending>?
-    var newConnectionIDs: Deque<FrameNewConnectionID>?
-    var retireConnectionIDs: Deque<FrameRetireConnectionID>?
+    // Bundle the Deque's in a collection so that each ack'd packet only destroys one
+    // optional instead of six.
+    private struct UncommonFrames {
+        var maxStreamDataFlows: Deque<MultiplexedFlowIdentifier>?
+        var streamDataBlockedFlows: Deque<MultiplexedFlowIdentifier>?
+        var streamResets: Deque<PendingItems.StreamReset>?
+        var streamStopSendings: Deque<PendingItems.StreamStopSending>?
+        var newConnectionIDs: Deque<FrameNewConnectionID>?
+        var retireConnectionIDs: Deque<FrameRetireConnectionID>?
+    }
+    private var uncommonFrames: UncommonFrames?
+
+    var maxStreamDataFlows: Deque<MultiplexedFlowIdentifier>? {
+        get { uncommonFrames?.maxStreamDataFlows }
+        _modify {
+            if uncommonFrames == nil { uncommonFrames = UncommonFrames() }
+            yield &uncommonFrames!.maxStreamDataFlows
+        }
+    }
+    var streamDataBlockedFlows: Deque<MultiplexedFlowIdentifier>? {
+        get { uncommonFrames?.streamDataBlockedFlows }
+        _modify {
+            if uncommonFrames == nil { uncommonFrames = UncommonFrames() }
+            yield &uncommonFrames!.streamDataBlockedFlows
+        }
+    }
+    var streamResets: Deque<PendingItems.StreamReset>? {
+        get { uncommonFrames?.streamResets }
+        _modify {
+            if uncommonFrames == nil { uncommonFrames = UncommonFrames() }
+            yield &uncommonFrames!.streamResets
+        }
+    }
+    var streamStopSendings: Deque<PendingItems.StreamStopSending>? {
+        get { uncommonFrames?.streamStopSendings }
+        _modify {
+            if uncommonFrames == nil { uncommonFrames = UncommonFrames() }
+            yield &uncommonFrames!.streamStopSendings
+        }
+    }
+    var newConnectionIDs: Deque<FrameNewConnectionID>? {
+        get { uncommonFrames?.newConnectionIDs }
+        _modify {
+            if uncommonFrames == nil { uncommonFrames = UncommonFrames() }
+            yield &uncommonFrames!.newConnectionIDs
+        }
+    }
+    var retireConnectionIDs: Deque<FrameRetireConnectionID>? {
+        get { uncommonFrames?.retireConnectionIDs }
+        _modify {
+            if uncommonFrames == nil { uncommonFrames = UncommonFrames() }
+            yield &uncommonFrames!.retireConnectionIDs
+        }
+    }
     var sentStreams = SentStreams()
     var simpleSendableItems = SimpleSendableItemsFlags(rawValue: 0)
     var ackFrame: TransmittedAckFrame?

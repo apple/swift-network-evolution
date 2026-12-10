@@ -46,6 +46,8 @@ struct StreamSendBuffer: ~Copyable {
     // Used to save the previous index and offset for resuming at a position in the frame array
     private var cursor: Cursor = Cursor()
     private(set) var hasLast = false
+    /// Whether `acknowledgedDataRangesStorage` holds at least one range
+    private var hasAcknowledgedRanges = false
 
     mutating func addSendData(_ data: consuming Frame, isLast: Bool) {
         if isLast {
@@ -243,7 +245,8 @@ struct StreamSendBuffer: ~Copyable {
         if acknowledgedOffset == storageStartOffset {
             var newStartOffset = totalAcknowledgedOffset
             var consumed = 0
-            if let rangeCount = acknowledgedDataRangesStorage?.ranges.count, rangeCount > 0 {
+            if hasAcknowledgedRanges {
+                let rangeCount = acknowledgedDataRangesStorage!.ranges.count
                 while consumed < rangeCount
                     && acknowledgedDataRangesStorage!.ranges[consumed].lowerBound <= newStartOffset
                 {
@@ -253,6 +256,7 @@ struct StreamSendBuffer: ~Copyable {
                 // Remove the consumed in one shot
                 if consumed > 0 {
                     acknowledgedDataRangesStorage!.remove(contentsOf: 0..<UInt64(consumed))
+                    hasAcknowledgedRanges = !acknowledgedDataRangesStorage!.ranges.isEmpty
                 }
             }
             let difference = newStartOffset - storageStartOffset
@@ -275,6 +279,7 @@ struct StreamSendBuffer: ~Copyable {
             acknowledgedDataRangesStorage = RangeSet<StreamOffset>()
         }
         acknowledgedDataRangesStorage!.insert(contentsOf: acknowledgedOffset..<totalAcknowledgedOffset)
+        hasAcknowledgedRanges = true
     }
 
     // Returns true if it acknowledged to the end of the data now, i.e. end of stream.
