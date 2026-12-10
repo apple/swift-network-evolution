@@ -1045,11 +1045,11 @@ public struct IPProtocol: NetworkProtocol {
                     if mtu > IPv4Instance.headerLength {
                         maxPayloadPerFragment = mtu - IPv4Instance.headerLength
                     }
-                    // A datagram that cannot fit the MTU is always fragmented, whatever the client asked for: sending it
-                    // whole would only be dropped, and it was built in a temporary frame the lower protocol cannot send.
-                    // The C IP protocol does the same for such a frame, ignoring the option; the
-                    // fragmentation option only decides the DF bit of the frames that fit.
-                    if maxPayloadPerFragment > 0 && payloadLength > maxPayloadPerFragment {
+                    // The temporary frame IP made for a datagram too big for the lower protocol is always fragmented, even
+                    // when what was put in it fits, since the lower protocol cannot send a frame it did not allocate.
+                    let exceedsMTU = payloadLength > maxPayloadPerFragment && frame.tsoSegmentSize == 0
+                    // (With no MTU known there is nothing to fragment to, and the frame is sent as it is.)
+                    if maxPayloadPerFragment > 0 && (frame.isPendingIPFragmentation || exceedsMTU) {
                         // MTU-splitting path: fragment the oversized datagram.
                         var randomNumber = SystemRandomNumberGenerator()
                         let identifier = UInt16(truncatingIfNeeded: randomNumber.next())
@@ -1889,9 +1889,11 @@ public struct IPProtocol: NetworkProtocol {
                         maxPayloadPerFragment = mtu - ipv6CompleteHeaderLength
                     }
 
-                    // A datagram that cannot fit the MTU is always fragmented, whatever the client asked for
-                    let oversize = mtu > IPv6Instance.headerLength && payloadLength > mtu - IPv6Instance.headerLength
-                    if oversize && maxPayloadPerFragment > 0 && payloadLength > maxPayloadPerFragment {
+                    // The temporary frame IP made for a datagram too big for the lower protocol is always fragmented, even
+                    // when what was put in it fits, since the lower protocol cannot send a frame it did not allocate.
+                    let exceedsMTU = payloadLength > maxPayloadPerFragment && frame.tsoSegmentSize == 0
+                    // (With no MTU known there is nothing to fragment to, and the frame is sent as it is.)
+                    if maxPayloadPerFragment > 0 && (frame.isPendingIPFragmentation || exceedsMTU) {
                         var randomNumber = SystemRandomNumberGenerator()
                         let fragmentID = UInt32(truncatingIfNeeded: randomNumber.next())
                         // Align fragment payload to blocks of 8 bytes - RFC 2460
@@ -2235,55 +2237,80 @@ public struct IPProtocol: NetworkProtocol {
             minimumDatagramSize: Int,
             in eventContext: inout NetworkContext.EventContext
         ) throws(NetworkError) -> FrameArray? {
+            var outboundFrames: FrameArray?
             switch self.instanceType {
             case .ipv4(let instance):
-                var outboundFrames: FrameArray
-                if maximumDatagramCount > 0, instance.pathProperties.maximumMessageSize > 0,
-                    minimumDatagramSize > instance.pathProperties.maximumMessageSize
-                {
-                    // Too big for a packet: it is built in a temporary frame, and fragmented when it is sent
-                    guard instance.incrementByHeaderLength(minimumDatagramSize) <= Int(UInt16.max) else {
-                        throw NetworkError.posix(EMSGSIZE)
-                    }
-                    outboundFrames = FrameArray()
-                    outboundFrames.add(frame: Frame(count: instance.incrementByHeaderLength(minimumDatagramSize)))
-                } else {
-                    let minimumDatagramSize = instance.incrementByHeaderLength(minimumDatagramSize)
-                    guard
-                        let frames = try invokeGetDatagramsToSend(
-                            maximumDatagramCount: maximumDatagramCount,
-                            minimumDatagramSize: minimumDatagramSize,
-                            in: &eventContext
-                        )
-                    else { return nil }
-                    outboundFrames = frames
-                }
-                instance.prepareOutboundFrames(&outboundFrames)
-                return outboundFrames
+                outboundFrames = try framesToSend(
+                    maximumDatagramCount: maximumDatagramCount,
+                    minimumDatagramSize: minimumDatagramSize,
+                    sizeWithHeader: instance.incrementByHeaderLength(minimumDatagramSize),
+                    maximumMessageSize: instance.pathProperties.maximumMessageSize,
+                    in: &eventContext
+                )
+                guard outboundFrames != nil else { return nil }
+                instance.prepareOutboundFrames(&outboundFrames!)
             case .ipv6(let instance):
-                var outboundFrames: FrameArray
-                if maximumDatagramCount > 0, instance.pathProperties.maximumMessageSize > 0,
-                    minimumDatagramSize > instance.pathProperties.maximumMessageSize
-                {
-                    guard instance.incrementByHeaderLength(minimumDatagramSize) <= Int(UInt16.max) else {
-                        throw NetworkError.posix(EMSGSIZE)
-                    }
-                    outboundFrames = FrameArray()
-                    outboundFrames.add(frame: Frame(count: instance.incrementByHeaderLength(minimumDatagramSize)))
-                } else {
-                    let minimumDatagramSize = instance.incrementByHeaderLength(minimumDatagramSize)
-                    guard
-                        let frames = try invokeGetDatagramsToSend(
-                            maximumDatagramCount: maximumDatagramCount,
-                            minimumDatagramSize: minimumDatagramSize,
-                            in: &eventContext
-                        )
-                    else { return nil }
-                    outboundFrames = frames
-                }
-                instance.prepareOutboundFrames(&outboundFrames)
-                return outboundFrames
+                outboundFrames = try framesToSend(
+                    maximumDatagramCount: maximumDatagramCount,
+                    minimumDatagramSize: minimumDatagramSize,
+                    sizeWithHeader: instance.incrementByHeaderLength(minimumDatagramSize),
+                    maximumMessageSize: instance.pathProperties.maximumMessageSize,
+                    in: &eventContext
+                )
+                guard outboundFrames != nil else { return nil }
+                instance.prepareOutboundFrames(&outboundFrames!)
             }
+            return outboundFrames
+        }
+
+        /// The frames for datagrams of `minimumDatagramSize`, which come from the lower protocol. When the size is more
+        /// than the path calls for in a packet, the lower protocol is still asked first, since it may well be able to
+        /// give a frame that big. Only when it cannot is there a single frame IP makes, for IP to fragment into frames
+        /// from the lower protocol when it is sent.
+        private func framesToSend(
+            maximumDatagramCount: Int,
+            minimumDatagramSize: Int,
+            sizeWithHeader: Int,
+            maximumMessageSize: Int,
+            in eventContext: inout NetworkContext.EventContext
+        ) throws(NetworkError) -> FrameArray? {
+            guard maximumDatagramCount > 0, maximumMessageSize > 0, minimumDatagramSize > maximumMessageSize else {
+                return try invokeGetDatagramsToSend(
+                    maximumDatagramCount: maximumDatagramCount,
+                    minimumDatagramSize: sizeWithHeader,
+                    in: &eventContext
+                )
+            }
+
+            var lowerFrames: FrameArray?
+            do throws(NetworkError) {
+                lowerFrames = try invokeGetDatagramsToSend(
+                    maximumDatagramCount: maximumDatagramCount,
+                    minimumDatagramSize: sizeWithHeader,
+                    in: &eventContext
+                )
+            } catch {
+                // It cannot give frames this big
+                lowerFrames = nil
+            }
+            if var frames = lowerFrames {
+                var isUsable = frames.count > 0
+                frames.iterateMutableFrames { frame in
+                    if frame.unclaimedLength < sizeWithHeader { isUsable = false }
+                    return .continueIterating
+                }
+                if isUsable { return frames }
+                frames.finalizeAllFramesAsFailed()
+            }
+
+            guard sizeWithHeader <= Int(UInt16.max) else {
+                throw NetworkError.posix(EMSGSIZE)
+            }
+            var outboundFrames = FrameArray()
+            var pendingFrame = Frame(count: sizeWithHeader)
+            pendingFrame.isPendingIPFragmentation = true
+            outboundFrames.add(frame: pendingFrame)
+            return outboundFrames
         }
 
         mutating func sendDatagrams(
