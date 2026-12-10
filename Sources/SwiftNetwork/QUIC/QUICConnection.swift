@@ -5888,7 +5888,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         log.debug("Handshake keys discarded")
         // Migration is not allowed during the handshake, so it ran on the current path.
         _ = withCurrentPath { (path: inout QUICPath) in path.handshakeValidated() }
-        runMigrationStrategyForAllPaths(in: &eventContext)
+        // EXPERIMENT: skipped
     }
 
     func updateSecretForHandshakeLevel() {
