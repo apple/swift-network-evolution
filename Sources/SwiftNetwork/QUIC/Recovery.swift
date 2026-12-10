@@ -1463,7 +1463,6 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         path.recoveryState.PTOCount = 0
         firstPTOTimestamp = nil
         log.datapath("PTO count reset to 0")
-        connection?.noteProbeTimeoutCountReset(on: &path)
     }
 
     mutating func sendPTO(
@@ -1619,7 +1618,6 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         }
         path.recoveryState.PTOCount += 1
         connection.stats.increment(.probeTimeOuts)
-        connection.noteProbeTimeoutCountChanged(on: &path)
 
         #if QlogOutput
         if let qLog = connection.qLog {
@@ -2056,14 +2054,13 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             connection.holdStateIfCurrent(ackedPath)
         }
         removeLostPackets(now: timeNow, connection: connection)
-        connection.checkFallbackRTT()
 
         // Any work/frames to send triggered by receiving this ACK is scheduled
         // in pendingItems and will be sent as part after inboundStopping
 
         if peerCompletedValidation(connection: connection) {
             _ = connection.withPath(ackedPathID) { (ackedPath: inout QUICPath) in
-                resetPTOCount(path: &ackedPath)
+                ackedPath.recoveryState.PTOCount = 0
             }
             firstPTOTimestamp = nil
         }
