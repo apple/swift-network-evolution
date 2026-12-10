@@ -38,7 +38,7 @@ final class TransportParametersTests: XCTestCase {
 
         parameter = .maxUDPPayloadSize(value: 65527)
         XCTAssertTrue(parameter.usingDefaultValue)
-        parameter = .maxIdleTimeout(value: 0)
+        parameter = .maxIdleTimeout(duration: .zero)
         XCTAssertTrue(parameter.usingDefaultValue)
         parameter = .ackDelayExponent(value: 3)
         XCTAssertTrue(parameter.usingDefaultValue)
@@ -50,7 +50,7 @@ final class TransportParametersTests: XCTestCase {
     }
 
     func testUint64Serialization1() throws {
-        let maxIdleTimeout = TransportParameter.maxIdleTimeout(value: 55)
+        let maxIdleTimeout = TransportParameter.maxIdleTimeout(duration: .milliseconds(55))
         transportParameters.append(maxIdleTimeout)
         let data = try transportParameters.serialize()
         let expectedData: [UInt8] = [0x01, 0x01, 0x37]
@@ -195,7 +195,7 @@ final class TransportParametersTests: XCTestCase {
         )
         transportParameters.append(retrySCID)
 
-        let maxIdleTimeout = TransportParameter.maxIdleTimeout(value: 22)
+        let maxIdleTimeout = TransportParameter.maxIdleTimeout(duration: .milliseconds(22))
         transportParameters.append(maxIdleTimeout)
 
         let statelessResetToken = TransportParameter.statelessResetToken(
@@ -691,7 +691,7 @@ final class TransportParametersTests: XCTestCase {
             serializedBytes.span,
             logPrefixer: tpTestsLogPrefixer
         )
-        XCTAssertEqual(transportParameters[.maxIdleTimeout]!.value, 30000)
+        XCTAssertEqual(transportParameters[.maxIdleTimeout]!.duration, .milliseconds(30000))
         XCTAssertEqual(transportParameters[.initialMaxData]!.value, 65536)
         XCTAssertEqual(transportParameters[.initialMaxStreamDataBidirectionalRemote]!.value, 4096)
         XCTAssertEqual(transportParameters[.initialMaxStreamDataUnidirectional]!.value, 4096)
@@ -759,7 +759,7 @@ final class TransportParametersTests: XCTestCase {
             serializedBytes.span,
             logPrefixer: tpTestsLogPrefixer
         )
-        XCTAssertEqual(transportParameters[.maxIdleTimeout]!.value, 30000)
+        XCTAssertEqual(transportParameters[.maxIdleTimeout]!.duration, .milliseconds(30000))
         XCTAssertEqual(transportParameters[.maxUDPPayloadSize]!.value, 1472)
         XCTAssertEqual(transportParameters[.initialMaxData]!.value, 1_048_576)
         XCTAssertEqual(transportParameters[.initialMaxStreamDataBidirectionalLocal]!.value, 65536)
