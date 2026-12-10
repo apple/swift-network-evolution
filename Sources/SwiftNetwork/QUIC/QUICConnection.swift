@@ -278,8 +278,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     var ack: Ack
     private(set) var ecn: ECN
     var recovery: Recovery
-    // Replaced in `setup` once the connection knows whether it is a server.
-    private(set) var migration = Migration(isServer: false)
+    // Its strategy is chosen in `setup`, once the connection knows its role and, from the options, its multipath service.
+    var migration = Migration(isServer: false)
+
     // The path whose received datagrams are being handled. Handling them uses the path and its
     // receive queue throughout, so tearing it down waits until they all have been.
     var receivingPathID: MultiplexingPathIdentifier?
@@ -628,7 +629,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         self.privateStorage.setupFlowRegistration(path)
         #endif
         self.isServer = parameters?.isServer ?? false
-        self.migration = Migration(isServer: isServer)
         self.logPrefixer.log.logPrefix = self.log.logPrefix
         self.initialInterface = path?.directInterface ?? nil
         self.logPrefixer.logIDString = ""
@@ -656,6 +656,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 in: &eventContext
             ) { firedAt, timerState in
                 self.fireRecoveryTimer(at: firedAt, in: &timerState)
+                // A probe timeout can have made a path lossy, which the strategy hears of now that no path is borrowed
+                self.runQueuedMigrationEvents(in: &timerState)
                 if self.recovery.ptoLimitReached, !self.state.isTerminal {
                     self.errorToReport = .posix(ETIMEDOUT)
                     self.close(with: .noError, "PTO limit reached", in: &timerState)
@@ -672,7 +674,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 timerNow: self.now,
                 in: &eventContext
             ) { firedAt, timerState in
-                self.migration.timerFired(at: firedAt, connection: self, in: &timerState)
+                self.migrationTimerFired(at: firedAt, in: &timerState)
             }
 
             migration.pathRecoveryTimerID = timer.insert(
@@ -707,6 +709,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
         }
 
+        // What the options say about how to migrate, which is known only once they are read
+        var multipathService = Parameters.MultipathServiceType.handover
         if let parameters,
             let quicOptions = quicOptions(from: parameters, for: .allFlows),
             let protocolOptions = quicOptions.perProtocolOptions
@@ -750,6 +754,12 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
             maxPTODuration = quicConnectionOptions.maxPTODuration
             pathRecoveryTimeout = quicConnectionOptions.pathRecoveryTimeout
+
+            multipathService = quicConnectionOptions.multipathService ?? .handover
+            migration.fallbackThreshold = quicConnectionOptions.fallbackThreshold
+            migration.ignoreLinkQuality = quicConnectionOptions.ignoreLinkQuality
+            migration.ptoThreshold = quicConnectionOptions.migrationPTOThreshold
+            migration.keepaliveThreshold = quicConnectionOptions.migrationKeepaliveThreshold
 
             allowPMTUD = quicConnectionOptions.pmtud
             pmtudIgnoreCost = quicConnectionOptions.pmtudIgnoreCost
@@ -827,6 +837,13 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
             #endif
         }
+
+        // A server follows its peer; a client follows the best path its multipath service allows, or does not migrate.
+        // The service comes from the options, which are only known here.
+        migration.strategy = Migration.strategy(
+            isServer: isServer,
+            multipathService: multipathService
+        )
         #if QlogOutput
         // There are 2 ways to setup a Qlog directory, one through the configuration and one through Preferences
         if qlogConfiguration == nil && QUICPreferences.shared.quiclogDirectory != "" {
@@ -994,19 +1011,12 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
         }
 
-        self.connectionMetadata.setKeepalive { (keepaliveSeconds: UInt16) in
+        self.connectionMetadata.setKeepalive { (keepaliveDuration: NetworkDuration?) in
             self.fromExternal { eventContext in
-                if keepaliveSeconds == Constants.defaultKeepaliveValue {
-                    self.keepaliveConfigure(
-                        duration: Constants.defaultKeepaliveDuration,
-                        in: &eventContext
-                    )
-                } else {
-                    self.keepaliveConfigure(
-                        duration: .seconds(keepaliveSeconds),
-                        in: &eventContext
-                    )
-                }
+                self.keepaliveConfigure(
+                    duration: keepaliveDuration ?? Constants.defaultKeepaliveDuration,
+                    in: &eventContext
+                )
             }
         }
 
@@ -1032,8 +1042,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             return remoteMaxStreams
         }
         self.connectionMetadata.getKeepalive {
-            let keepaliveSeconds = self.keepaliveDuration.seconds
-            return UInt16(keepaliveSeconds)
+            self.keepaliveDuration
         }
 
         self.connectionMetadata.getLocalConnectionIDs {
@@ -1442,7 +1451,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         if let idleTimeout = quicOptions.perProtocolOptions?.quicConnectionOptions.idleTimeout {
             localTransportParameters.append(
-                .maxIdleTimeout(value: UInt64(idleTimeout.milliseconds))
+                .maxIdleTimeout(duration: idleTimeout)
             )
         }
         logTransportParameters(owner: .local, transportParameters: localTransportParameters)
@@ -1681,9 +1690,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     }
 
     private func _startIdleTimer(in eventContext: inout NetworkContext.EventContext) -> Bool {
-        let value = localTransportParameters.intValue(.maxIdleTimeout)
-        if value > 0 {
-            idleTimeout = .milliseconds(value)
+        let value = localTransportParameters.maxIdleTimeout
+        if value > .zero {
+            idleTimeout = value
             log.debug("Parameter configured idle timeout: \(self.idleTimeout)")
         } else {
             idleTimeout = Constants.defaultIdleTimeout
@@ -1715,15 +1724,15 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     func configureTimeoutPostHandshake() {
         // Only attempt to disable idle timeout if the connection is past the handshake stage
         if state == .connected {
-            let idleTimeoutLocal = localTransportParameters.intValue(.maxIdleTimeout)
-            let idleTimeoutRemote = remoteTransportParameters?.intValue(.maxIdleTimeout) ?? 0
+            let idleTimeoutLocal = localTransportParameters.maxIdleTimeout
+            let idleTimeoutRemote = remoteTransportParameters?.maxIdleTimeout ?? .zero
             // An idle timeout value of 0 implies the absence of idle
             // timeout. Therefore when either of the idle timeouts is 0,
             // consider the other one, else take the minimum of the two.
             let minIdleTimeout =
-                (idleTimeoutLocal == 0 || idleTimeoutRemote == 0)
+                (idleTimeoutLocal == .zero || idleTimeoutRemote == .zero)
                 ? (idleTimeoutLocal + idleTimeoutRemote) : min(idleTimeoutLocal, idleTimeoutRemote)
-            if minIdleTimeout == 0 {
+            if minIdleTimeout == .zero {
                 log.info("Idle timeout is not configured by any endpoint, disabling timer")
                 if let idleTimerID {
                     timer.remove(idleTimerID)
@@ -3661,7 +3670,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
             // Keepalive packets ignore the congestion window.
             sendFrames(ignoreCongestionWindow: true, in: &eventContext)
-            migration.checkForKeepaliveLoss(outstandingCount: unackedKeepaliveCount)
+            keepaliveOutstandingChanged(in: &eventContext)
         } else if let keepaliveTimerID = keepaliveTimerID {
             // A packet arrived within the interval, e.g. the delayed ACK of the previous PING, so
             // the next keep-alive still due.
@@ -3705,19 +3714,19 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             // We'll setup the timer once we are connected.
             return
         }
-        let idleTimeoutLocal = self.localTransportParameters.intValue(.maxIdleTimeout)
-        let idleTimeoutRemote = self.remoteTransportParameters?.intValue(.maxIdleTimeout) ?? 0
+        let idleTimeoutLocal = self.localTransportParameters.maxIdleTimeout
+        let idleTimeoutRemote = self.remoteTransportParameters?.maxIdleTimeout ?? .zero
 
         // An idle timeout value of 0 implies the absence of idle timeout.
         // Therefore when either of the idle timeouts is 0, consider the other
         // one, else take the minimum of the two.
         var minIdleTime: NetworkDuration = .zero
-        if idleTimeoutLocal == 0 {
-            minIdleTime = .milliseconds(idleTimeoutRemote)
-        } else if idleTimeoutRemote == 0 {
-            minIdleTime = .milliseconds(idleTimeoutLocal)
+        if idleTimeoutLocal == .zero {
+            minIdleTime = idleTimeoutRemote
+        } else if idleTimeoutRemote == .zero {
+            minIdleTime = idleTimeoutLocal
         } else {
-            minIdleTime = .milliseconds(min(idleTimeoutLocal, idleTimeoutRemote))
+            minIdleTime = min(idleTimeoutLocal, idleTimeoutRemote)
         }
         if keepaliveTimerID == nil {
             keepaliveTimerID = timer.insert(
@@ -5224,7 +5233,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     sendTimeContinuous: &sendTimeContinuous
                 )
                 if sendTimeAbsolute >= .zero {
-                    outFrame.departureTime = UInt64(sendTimeAbsolute.time.nanoseconds)
+                    outFrame.departureTime = sendTimeAbsolute
                     stats.increment(.txDepartureTimestamp)
                     sentPacketRecord.pacedSendTime = sendTimeContinuous
                 }
@@ -7738,7 +7747,7 @@ extension QUICConnection {
             unackedKeepaliveCount -= 1
         }
         log.info("Keep-alive packet acknowledged with \(unackedKeepaliveCount) outstanding")
-        migration.checkForKeepaliveLoss(outstandingCount: unackedKeepaliveCount)
+        keepaliveAcknowledged()
     }
 
     func acknowledgedResetStream(streamID: QUICStreamID, in eventContext: inout NetworkContext.EventContext) {

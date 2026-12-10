@@ -1163,7 +1163,7 @@ extension SwiftNetworkSocketTests {
             }
             .noDelay(true)
             .enableKeepalive(true)
-            .keepalive(idleTime: 37, count: 3, interval: 11)
+            .keepalive(idleTime: .seconds(37), count: 3, interval: .seconds(11))
         }
         let (connection, cancelled) = readyTCPConnection(server: server, parameters: parameters)
 
@@ -1675,9 +1675,9 @@ extension SwiftNetworkSocketTests {
 
         let parameters = ParametersBuilder<TCP>.parameters {
             TCP()
-                .connectionTimeout(9)
-                .retransmitConnectionDropTime(13)
-                .persistTimeout(11)
+                .connectionTimeout(.seconds(9))
+                .retransmitConnectionDropTime(.seconds(13))
+                .persistTimeout(.seconds(11))
         }
         let (connection, cancelled) = readyTCPConnection(server: server, parameters: parameters)
         let fds = descriptors(connectedTo: server.listeningPort, type: SOCK_STREAM)

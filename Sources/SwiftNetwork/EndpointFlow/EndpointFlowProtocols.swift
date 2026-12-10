@@ -26,6 +26,26 @@ internal import os
 #endif
 
 /// Events the stack has delivered to a flow but the flow has not yet consumed.
+#if !NETWORK_EMBEDDED
+/// What a transport tells the flow about a Fast Open attempt: it connected ahead of the connection, to take the data that
+/// goes with its first packet, and then it connected.
+@_spi(ProtocolProvider)
+@available(Network 0.1.0, *)
+public enum EndpointFlowFastOpenEvent: DomainSpecificNetworkProtocolEvent {
+    case waitingForOutboundDataAvailability
+    case connectedAfterFastOpen
+
+    public var domain: NetworkEventDomain { .init(domain: "EndpointFlowFastOpen") }
+
+    public var description: String {
+        switch self {
+        case .waitingForOutboundDataAvailability: "Waiting for outbound data availability"
+        case .connectedAfterFastOpen: "Connected after Fast Open"
+        }
+    }
+}
+#endif
+
 @available(Network 0.1.0, *)
 struct EndpointFlowPendingEvents {
     /// `.some(nil)` when the connect succeeded, `.some(error)` when it failed.
