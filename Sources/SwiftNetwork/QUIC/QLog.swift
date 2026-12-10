@@ -169,7 +169,7 @@ struct EventParametersSet: EventProtocol {
     let initialSCID: QUICConnectionID?
     let retrySCID: QUICConnectionID?
     let disableActiveMigration: Bool?
-    let maxIdleTimeout: Int?
+    let maxIdleTimeout: NetworkDuration?
     let maxUDPPayloadSize: Int?
     let ackDelayExponent: Int?
     let maxAckDelay: NetworkDuration?
@@ -192,7 +192,8 @@ struct EventParametersSet: EventProtocol {
         data["retry_source_connection_id"] = retrySCID?.description
         data["initial_source_connection_id"] = initialSCID?.description
         data["disable_active_migration"] = disableActiveMigration?.description
-        data["max_idle_timeout"] = maxIdleTimeout
+        // qlog reports max_idle_timeout in milliseconds, matching the wire encoding.
+        data["max_idle_timeout"] = maxIdleTimeout.map { Int($0.milliseconds) }
         data["max_udp_payload_size"] = maxUDPPayloadSize
         data["ack_delay_exponent"] = ackDelayExponent
         // qlog reports max_ack_delay in milliseconds, matching the wire encoding.
@@ -929,7 +930,7 @@ final class QLog {
         initialSCID: QUICConnectionID?,
         retrySCID: QUICConnectionID?,
         disableActiveMigration: Bool?,
-        maxIdleTimeout: Int?,
+        maxIdleTimeout: NetworkDuration?,
         maxUDPPayloadSize: Int?,
         ackDelayExponent: Int?,
         maxAckDelay: NetworkDuration?,
@@ -985,7 +986,7 @@ final class QLog {
             disableActiveMigration: transportParameters[
                 TransportParameterTypes.disableActiveMigration
             ] != nil ? true : false,
-            maxIdleTimeout: transportParameters[TransportParameterTypes.maxIdleTimeout]?.value,
+            maxIdleTimeout: transportParameters[TransportParameterTypes.maxIdleTimeout]?.duration,
             maxUDPPayloadSize: transportParameters[TransportParameterTypes.maxUDPPayloadSize]?
                 .value,
             ackDelayExponent: transportParameters[TransportParameterTypes.ackDelayExponent]?.value,

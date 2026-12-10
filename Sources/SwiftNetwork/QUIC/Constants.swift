@@ -58,7 +58,6 @@ enum Constants {
     static let maxPacketReorderThreshold = 20
     static let adaptiveTimeThreshold = true
     static let adaptivePacketThreshold = true
-    static let defaultKeepaliveValue = UInt16.max
     static let defaultKeepaliveDuration: NetworkDuration = .seconds(20)
     static let defaultVersion: QUICVersion = .v1
     static let retryTokenMaxLength: UInt8 = 128

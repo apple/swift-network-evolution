@@ -88,7 +88,7 @@ enum TransportParameter: Equatable {
         _ type: TransportParameterTypes = .originalDCID,
         connectionID: QUICConnectionID
     )
-    case maxIdleTimeout(_ type: TransportParameterTypes = .maxIdleTimeout, value: UInt64)
+    case maxIdleTimeout(_ type: TransportParameterTypes = .maxIdleTimeout, duration: NetworkDuration)
     case statelessResetToken(
         _ type: TransportParameterTypes = .statelessResetToken,
         statelessResetToken: QUICStatelessResetToken
@@ -178,7 +178,7 @@ enum TransportParameter: Equatable {
         }
         // Duration parameters are compared in their wire unit.
         switch self {
-        case .maxAckDelay(_, let duration):
+        case .maxAckDelay(_, let duration), .maxIdleTimeout(_, let duration):
             return duration.milliseconds == defaultValue
         case .minAckDelay(_, let duration):
             return duration.microseconds == defaultValue
@@ -217,10 +217,9 @@ enum TransportParameter: Equatable {
     var value: Int {
         switch self {
         case .originalDCID, .statelessResetToken, .preferredAddress, .disableActiveMigration,
-            .initialSCID, .retrySCID, .maxAckDelay, .minAckDelay:
+            .initialSCID, .retrySCID, .maxAckDelay, .minAckDelay, .maxIdleTimeout:
             fatalError("invalid function call")
-        case .maxIdleTimeout(_, let value),
-            .maxUDPPayloadSize(_, let value),
+        case .maxUDPPayloadSize(_, let value),
             .initialMaxData(_, let value),
             .initialMaxStreamDataBidirectionalLocal(_, let value),
             .initialMaxStreamDataBidirectionalRemote(_, let value),
@@ -238,7 +237,8 @@ enum TransportParameter: Equatable {
     var duration: NetworkDuration {
         switch self {
         case .maxAckDelay(_, let duration),
-            .minAckDelay(_, let duration):
+            .minAckDelay(_, let duration),
+            .maxIdleTimeout(_, let duration):
             return duration
         default:
             fatalError("invalid function call")
@@ -284,8 +284,7 @@ enum TransportParameter: Equatable {
             logPrefixer.debug("\(type)=\(statelessResetToken)")
         case .preferredAddress(let type, let preferredAddress):
             logPrefixer.debug("\(type)=\(preferredAddress)")
-        case .maxIdleTimeout(let type, let value),
-            .maxUDPPayloadSize(let type, let value),
+        case .maxUDPPayloadSize(let type, let value),
             .initialMaxData(let type, let value),
             .initialMaxStreamDataBidirectionalLocal(let type, let value),
             .initialMaxStreamDataBidirectionalRemote(let type, let value),
@@ -297,7 +296,8 @@ enum TransportParameter: Equatable {
             .maxDatagramFrameSize(let type, let value),
             .migrationVersion(let type, let value):
             logPrefixer.debug("\(type)=\(value)")
-        case .maxAckDelay(let type, let duration),
+        case .maxIdleTimeout(let type, let duration),
+            .maxAckDelay(let type, let duration),
             .minAckDelay(let type, let duration):
             logPrefixer.debug("\(type)=\(duration)")
         }
@@ -361,8 +361,7 @@ enum TransportParameter: Equatable {
                     write.buffer(preferredAddress.statelessResetToken.token)
                 }
             )
-        case .maxIdleTimeout(let type, let value),
-            .maxUDPPayloadSize(let type, let value),
+        case .maxUDPPayloadSize(let type, let value),
             .initialMaxData(let type, let value),
             .initialMaxStreamDataBidirectionalLocal(let type, let value),
             .initialMaxStreamDataBidirectionalRemote(let type, let value),
@@ -380,8 +379,9 @@ enum TransportParameter: Equatable {
                     write.vle(value)
                 }
             )
-        // N.B.: maxAckDelay is serialized in *milliseconds*.
-        case .maxAckDelay(let type, let duration):
+        // N.B.: maxIdleTimeout and maxAckDelay are serialized in *milliseconds*.
+        case .maxIdleTimeout(let type, let duration),
+            .maxAckDelay(let type, let duration):
             buffer.append(
                 contentsOf: Serializer.serialize { write in
                     write.vle(type.rawValue)
@@ -438,6 +438,12 @@ enum TransportParameter: Equatable {
             throw QUICError.transportParametersDecode(TransportParameterDecodeErrors.invalidSize)
         }
         return value
+    }
+
+    // max_idle_timeout is encoded in milliseconds. The raw value is peer-controlled and may be as
+    // large as 2^62 - 1, which would overflow NetworkDuration, so it is clamped.
+    private static func deserializeMaxIdleTimeout(_ buffer: Span<UInt8>) throws(QUICError) -> NetworkDuration {
+        .milliseconds(clamping: try deserializeUInt64(buffer))
     }
 
     // max_ack_delay is encoded in milliseconds. The raw value is peer-controlled, so it is
@@ -627,7 +633,7 @@ enum TransportParameter: Equatable {
         case .originalDCID:
             parameter = try .originalDCID(connectionID: deserializeConnectionID(buffer))
         case .maxIdleTimeout:
-            parameter = try .maxIdleTimeout(value: deserializeUInt64(buffer))
+            parameter = try .maxIdleTimeout(duration: deserializeMaxIdleTimeout(buffer.span))
         case .statelessResetToken:
             parameter = try .statelessResetToken(
                 statelessResetToken: deserializeStatelessResetToken(buffer)
@@ -692,7 +698,7 @@ enum TransportParameter: Equatable {
         case .originalDCID:
             parameter = try .originalDCID(connectionID: deserializeConnectionID(buffer))
         case .maxIdleTimeout:
-            parameter = try .maxIdleTimeout(value: deserializeUInt64(buffer))
+            parameter = try .maxIdleTimeout(duration: deserializeMaxIdleTimeout(buffer))
         case .statelessResetToken:
             parameter = try .statelessResetToken(
                 statelessResetToken: deserializeStatelessResetToken(buffer)
@@ -757,7 +763,7 @@ enum TransportParameter: Equatable {
             return lhs.connectionID == rhs.connectionID
         case .preferredAddress:
             return lhs.preferredAddress == rhs.preferredAddress
-        case .maxIdleTimeout, .maxUDPPayloadSize, .initialMaxData,
+        case .maxUDPPayloadSize, .initialMaxData,
             .initialMaxStreamDataBidirectionalLocal,
             .initialMaxStreamDataBidirectionalRemote, .initialMaxStreamDataUnidirectional,
             .initialMaxStreamsBidirectional,
@@ -767,7 +773,7 @@ enum TransportParameter: Equatable {
             .maxDatagramFrameSize,
             .migrationVersion:
             return lhs.value == rhs.value
-        case .maxAckDelay, .minAckDelay:
+        case .maxIdleTimeout, .maxAckDelay, .minAckDelay:
             return lhs.duration == rhs.duration
         }
     }
@@ -962,6 +968,11 @@ public struct TransportParameters: PrefixedLoggable {
             }
         }
         return parameters
+    }
+
+    /// The max_idle_timeout parameter, or zero (no idle timeout) when it was not sent.
+    var maxIdleTimeout: NetworkDuration {
+        self[.maxIdleTimeout]?.duration ?? .zero
     }
 
     // Return the integer value for the specified TransportParameter type
