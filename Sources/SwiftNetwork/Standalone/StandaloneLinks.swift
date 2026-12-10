@@ -1010,6 +1010,22 @@ struct StandaloneLowerLink: Hashable {
         return context.eventContext.standalone.links[slot].pendingOutbound.drainArrayKeepingCapacity()
     }
 
+    /// Tells the protocol the network below the path is gone. The protocol marks the path unavailable and,
+    /// unless it is the path the connection runs on, takes it down.
+    func deliverDisconnected(error: NetworkError?, context: NetworkContext) {
+        identifier.fromExternal(in: &context.eventContext) { eventContext in
+            guard !eventContext.standalone.links[slot].closed else { return }
+            switch eventContext.standalone.links[slot].kind {
+            case .stream:
+                let upper = eventContext.standalone.links[slot].streamUpper
+                upper.deliverDisconnectedEvent(error: error, from: identifier, in: &eventContext)
+            case .datagram:
+                let upper = eventContext.standalone.links[slot].datagramUpper
+                upper.deliverDisconnectedEvent(error: error, from: identifier, in: &eventContext)
+            }
+        }
+    }
+
     /// Tells the protocol about something that happened to the network, such as viability.
     func deliverNetworkProtocolEvent(_ event: NetworkProtocolEvent, context: NetworkContext) {
         identifier.fromExternal(in: &context.eventContext) { eventContext in

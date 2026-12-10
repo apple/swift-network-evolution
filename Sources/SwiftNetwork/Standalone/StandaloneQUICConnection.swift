@@ -485,6 +485,20 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
         return pathID
     }
 
+    /// Tells the protocol the network below a path is gone, so that it takes the path down: a server always
+    /// does, and a client does for the paths it was given to use.
+    ///
+    /// Use it to drop a path the owner no longer wants to keep, such as the oldest of the unvalidated paths a
+    /// peer opened when there are too many. The protocol reports `pathRemoved` when the path is down; call
+    /// `removePath(_:)` then. A path whose datagrams are being handled is taken down once they have been.
+    ///
+    /// Not for the path the connection runs on: the protocol marks it unavailable like any other, and the
+    /// connection has no path to send on unless it has migrated to one. Drop only paths the connection has
+    /// moved off, or never moved onto.
+    public func abandonPath(_ path: StandalonePathID) {
+        paths[path]?.deliverDisconnected(error: nil, context: context)
+    }
+
     /// Frees what the owner holds for a path the protocol removed: call it when `pathRemoved` reports the
     /// path. Datagrams that arrive from the path after this are dropped.
     ///

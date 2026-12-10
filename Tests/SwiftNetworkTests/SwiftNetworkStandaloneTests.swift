@@ -570,6 +570,47 @@ final class SwiftNetworkStandaloneTests: NetTestCase {
         server.close()
     }
 
+    /// The owner can have the protocol take a path down, to keep the paths a peer can make it hold in
+    /// check: `abandonPath` makes the protocol drop it, which it reports with `pathRemoved`, and
+    /// `removePath` then frees it. The connection goes on over its own path.
+    func testStandaloneQUICAbandonsAPath() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback)
+        var server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(drive(loopback, client, server) { loopback.clientEvents.contains(connected: stream) })
+
+        // The peer shows up from a second address: the server makes a path for it.
+        let extra = try server.addPath(
+            local: remoteEndpoint,
+            remote: Endpoint(address: IPv4Address("10.0.0.30")!, port: 5555)
+        )
+        func removed() -> Bool {
+            loopback.serverEvents.contains { if case .pathRemoved(extra) = $0 { return true } else { return false } }
+        }
+        server.abandonPath(extra)
+        XCTAssertTrue(
+            drive(loopback, client, server) { removed() },
+            "the protocol should take the abandoned path down: \(loopback.serverEvents)"
+        )
+        server.removePath(extra)
+        XCTAssertTrue(server.takeOutbound(path: extra).isEmpty)
+
+        // The connection goes on, over the path it runs on.
+        XCTAssertTrue(client.writeStream(flow: stream, Array("still here".utf8), sendFIN: true))
+        XCTAssertTrue(drive(loopback, client, server) { !loopback.serverEvents.newInboundFlows.isEmpty })
+        let serverStream = try XCTUnwrap(loopback.serverEvents.newInboundFlows.first)
+        XCTAssertTrue(drive(loopback, client, server) { server.readStream(flow: serverStream)?.bytes.isEmpty == false })
+
+        client.teardown(flow: stream)
+        server.teardown(flow: serverStream)
+        client.close()
+        server.close()
+    }
+
     /// `removePath` frees a path only once the protocol has removed it: the protocol keeps calling the
     /// link of a path it uses.
     func testStandaloneQUICRemovePathLeavesPathsTheProtocolUses() throws {
