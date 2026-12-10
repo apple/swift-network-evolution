@@ -1316,7 +1316,7 @@ final class SwiftNetworkQUICStackTests: NetTestCase {
                     }
                     XCTAssertEqual(server.pathState(paths.newPath), .unreachable)
                     server.fromExternal { eventContext in
-                        server.migration.timerFired(at: now, connection: server, in: &eventContext)
+                        server.migrationTimerFired(at: now, in: &eventContext)
                     }
                     XCTAssertTrue(server.currentPathID == paths.firstPath, "Server did not fall back to the first path")
                     XCTAssertFalse(
