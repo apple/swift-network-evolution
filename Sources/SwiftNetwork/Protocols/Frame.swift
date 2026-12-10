@@ -592,6 +592,8 @@ public struct Frame: ~Copyable {
             // RX: the link layer addressed the frame to a multicast or broadcast address.
             static let isLinkMulticast = Flags(rawValue: 1 << 11)
             static let isLinkBroadcast = Flags(rawValue: 1 << 12)
+            // TX: set by IP on the frame it makes for a datagram too big for the lower protocol to support.
+            static let isPendingIPFragmentation = Flags(rawValue: 1 << 13)
         }
 
         /// The time at which the kernel should send the packet, for kernel pacing.
@@ -739,6 +741,11 @@ public struct Frame: ~Copyable {
         set {
             setExtraFlag(.isLastPacket, newValue)
         }
+    }
+
+    var isPendingIPFragmentation: Bool {
+        get { extraFlag(.isPendingIPFragmentation) }
+        set { setExtraFlag(.isPendingIPFragmentation, newValue) }
     }
 
     var isLinkMulticast: Bool {
