@@ -755,11 +755,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             maxPTODuration = quicConnectionOptions.maxPTODuration
             pathRecoveryTimeout = quicConnectionOptions.pathRecoveryTimeout
 
-            multipathService = quicConnectionOptions.multipathService ?? .handover
-            migration.fallbackThreshold = quicConnectionOptions.fallbackThreshold
-            migration.ignoreLinkQuality = quicConnectionOptions.ignoreLinkQuality
-            migration.ptoThreshold = quicConnectionOptions.migrationPTOThreshold
-            migration.keepaliveThreshold = quicConnectionOptions.migrationKeepaliveThreshold
 
             allowPMTUD = quicConnectionOptions.pmtud
             pmtudIgnoreCost = quicConnectionOptions.pmtudIgnoreCost
