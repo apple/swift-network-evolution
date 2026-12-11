@@ -257,12 +257,169 @@ final class SwiftNetworkQUICPacketParsingTests: NetTestCase {
         XCTAssertEqual(server.instance.state, .versionSent)
     }
 
+    // How the second client Initial is addressed. The first one always goes to the client's
+    // original DCID.
+    private enum LaterInitialAddressing {
+        case originalDCID
+        case serverSCID
+        case unknownDCID
+        case differentSCID
+    }
+
+    // Sends a first Initial, then a second one addressed as `addressing` describes. Both use keys
+    // derived from the original DCID. Returns the largest Initial packet number the server accepted.
+    private func largestInitialTakenAfterSecondInitial(
+        _ addressing: LaterInitialAddressing
+    ) throws -> PacketNumber? {
+        let harness = QUICTestHarness()
+        let server = try attachIdleServer(harness)
+        defer {
+            harness.onContext {
+                server.harness.stop()
+                server.harness.teardown()
+                harness.storage.releaseHeldInstances()
+            }
+        }
+
+        let originalDCID = QUICConnectionID(8)
+        let clientSCID = QUICConnectionID(8)
+        var receivedBefore = server.instance.stats.connectionStatistics[.rxPackets] ?? 0
+        injectClientInitial(
+            datagramSize: Constants.minimumInitialDatagramSize,
+            destinationConnectionID: originalDCID,
+            sourceConnectionID: clientSCID,
+            harness
+        )
+        harness.wait(
+            until: { (server.instance.stats.connectionStatistics[.rxPackets] ?? 0) > receivedBefore },
+            timeout: 5.0,
+            "the server to receive the first Initial"
+        )
+        XCTAssertEqual(server.instance.state, .initialProcessed)
+
+        var serverSCID: QUICConnectionID?
+        harness.onContext { serverSCID = server.instance.localCIDs.managedConnectionIDs.first?.connectionID }
+        let serverCID = try XCTUnwrap(serverSCID)
+        let (destinationConnectionID, sourceConnectionID): (QUICConnectionID, QUICConnectionID) =
+            switch addressing {
+            case .originalDCID: (originalDCID, clientSCID)
+            case .serverSCID: (serverCID, clientSCID)
+            case .unknownDCID: (QUICConnectionID(8), clientSCID)
+            case .differentSCID: (originalDCID, QUICConnectionID(8))
+            }
+
+        receivedBefore = server.instance.stats.connectionStatistics[.rxPackets] ?? 0
+        injectClientInitial(
+            datagramSize: Constants.minimumInitialDatagramSize,
+            destinationConnectionID: destinationConnectionID,
+            sourceConnectionID: sourceConnectionID,
+            keysConnectionID: originalDCID,
+            packetNumber: 1,
+            harness
+        )
+        harness.wait(
+            until: { (server.instance.stats.connectionStatistics[.rxPackets] ?? 0) > receivedBefore },
+            timeout: 5.0,
+            "the server to receive the second Initial"
+        )
+        XCTAssertNil(server.instance.closeError, "A discarded Initial must not close the connection")
+        XCTAssertEqual(server.instance.state, .initialProcessed)
+
+        var largest: PacketNumber?
+        harness.onContext {
+            largest = server.instance.withAckState { $0.getLargestReceivedPacketNumber(packetNumberSpace: .initial) }
+        }
+        return largest
+    }
+
+    // A large ClientHello spans several Initials, all sent to the original DCID.
+    func testLaterInitialToOriginalDCIDIsTaken() throws {
+        XCTAssertEqual(try largestInitialTakenAfterSecondInitial(.originalDCID), PacketNumber(1))
+    }
+
+    // After receiving the server's Initial, the client sends to the server's SCID.
+    func testLaterInitialToServerSCIDIsTaken() throws {
+        XCTAssertEqual(try largestInitialTakenAfterSecondInitial(.serverSCID), PacketNumber(1))
+    }
+
+    func testLaterInitialToUnknownDCIDIsDiscarded() throws {
+        XCTAssertEqual(try largestInitialTakenAfterSecondInitial(.unknownDCID), PacketNumber(0))
+    }
+
+    // RFC 9000, Section 7.2: "if subsequent Initial packets include a different Source Connection ID,
+    // they MUST be discarded."
+    func testLaterInitialWithDifferentSCIDIsDiscarded() throws {
+        XCTAssertEqual(try largestInitialTakenAfterSecondInitial(.differentSCID), PacketNumber(0))
+    }
+
+    // Without a Retry, the client keeps using its original DCID until it receives the server's
+    // Initial, so the server must report that DCID for routing along with its own CIDs.
+    func testOriginalDCIDIsReportedForRouting() throws {
+        let harness = QUICTestHarness()
+        let server = try attachIdleServer(harness)
+        defer {
+            harness.onContext {
+                server.harness.stop()
+                server.harness.teardown()
+                harness.storage.releaseHeldInstances()
+            }
+        }
+
+        let originalDCID = QUICConnectionID(8)
+        let receivedBefore = server.instance.stats.connectionStatistics[.rxPackets] ?? 0
+        injectClientInitial(
+            datagramSize: Constants.minimumInitialDatagramSize,
+            destinationConnectionID: originalDCID,
+            harness
+        )
+        harness.wait(
+            until: { (server.instance.stats.connectionStatistics[.rxPackets] ?? 0) > receivedBefore },
+            timeout: 5.0,
+            "the server to receive the Initial"
+        )
+
+        harness.onContext {
+            let routed = server.instance.localConnectionIDsForRouting
+            XCTAssertTrue(routed.contains(originalDCID), "The original DCID should be routed to the server")
+            for localCID in server.instance.localCIDs.managedConnectionIDs {
+                XCTAssertTrue(routed.contains(localCID.connectionID))
+            }
+            XCTAssertFalse(
+                server.instance.localCIDs.managedConnectionIDs.contains { $0.connectionID == originalDCID },
+                "The original DCID has no sequence number, so it must not count as an issued CID"
+            )
+        }
+    }
+
+    // After the handshake is confirmed, the original DCID is no longer reported for routing.
+    func testOriginalDCIDIsNotReportedAfterHandshake() throws {
+        let harness = QUICTestHarness()
+        harness.runQUICTest(
+            afterHandshake: { harness in
+                harness.onContext {
+                    guard let serverInstance = harness.state?.serverInstance else {
+                        XCTFail("Server instance missing after handshake")
+                        return
+                    }
+                    XCTAssertNil(serverInstance.acceptedOriginalDCID)
+                    XCTAssertEqual(
+                        serverInstance.localConnectionIDsForRouting,
+                        serverInstance.localCIDs.managedConnectionIDs.map { $0.connectionID }
+                    )
+                }
+            }
+        )
+    }
+
     /// Delivers a client Initial of `datagramSize` bytes to the server, sealed with Initial keys so that
     /// it decrypts. It carries a PING padded to fill the datagram, so the server has nothing to process.
+    /// The keys are derived from `keysConnectionID` (the client's original DCID), or from
+    /// `destinationConnectionID` when it is nil.
     private func injectClientInitial(
         datagramSize: Int,
         destinationConnectionID: QUICConnectionID = QUICConnectionID(8),
         sourceConnectionID: QUICConnectionID = QUICConnectionID(8),
+        keysConnectionID: QUICConnectionID? = nil,
         packetNumber: Int64 = 0,
         version: QUICVersion = .v1,
         _ harness: QUICTestHarness
@@ -270,7 +427,7 @@ final class SwiftNetworkQUICPacketParsingTests: NetTestCase {
         harness.onContext {
             var protector = Protector(
                 isClient: true,
-                destinationCID: destinationConnectionID,
+                destinationCID: keysConnectionID ?? destinationConnectionID,
                 logPrefixer: LogPrefixer("[SwiftNetworkQUICPacketParsingTests]")
             )
             let tagLength = protector.getTagSize(for: .initial)
@@ -502,6 +659,14 @@ final class SwiftNetworkQUICPacketParsingTests: NetTestCase {
         let payload: [UInt8] =
             [0x18, 0x01, 0x00, 21]
             + [UInt8](repeating: 0xAA, count: 21)
+            + [UInt8](repeating: 0xBB, count: QUICStatelessResetToken.size)
+        runLocalCloseTest(payload: payload, expectedCode: .frameEncodingError)
+    }
+
+    // RFC 9000, Section 19.15: a Retire Prior To greater than the Sequence Number is a FRAME_ENCODING_ERROR.
+    func testNewConnectionIDRetiringAboveItsSequenceClosesWithFrameEncodingError() {
+        let payload: [UInt8] =
+            [0x18, 0x01, 0x02, 0x04, 0xAA, 0xAA, 0xAA, 0xAA]
             + [UInt8](repeating: 0xBB, count: QUICStatelessResetToken.size)
         runLocalCloseTest(payload: payload, expectedCode: .frameEncodingError)
     }

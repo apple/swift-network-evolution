@@ -272,4 +272,58 @@ class QUICConnectionIDListTests: XCTestCase {
     }
 }
 
+@available(Network 0.1.0, *)
+final class ReceivedConnectionIDSequenceNumbersTests: XCTestCase {
+    func testHandshakeSequenceNumberIsReceived() {
+        let received = ReceivedConnectionIDSequenceNumbers()
+        XCTAssertTrue(received.contains(0))
+        XCTAssertFalse(received.contains(1))
+    }
+
+    func testInOrderNumbersKeepNothingAside() {
+        var received = ReceivedConnectionIDSequenceNumbers()
+        for sequenceNumber in UInt64(1)...100 {
+            XCTAssertTrue(received.insert(sequenceNumber, maximumOutOfOrder: 4))
+        }
+        XCTAssertEqual(received.contiguousEnd, 101)
+        XCTAssertEqual(received.outOfOrder.count, 0)
+        XCTAssertTrue(received.contains(57))
+        XCTAssertFalse(received.contains(101))
+    }
+
+    // Numbers that arrive ahead of a missing one wait in `outOfOrder` until it arrives.
+    func testFillingAGapFoldsInTheNumbersAboveIt() {
+        var received = ReceivedConnectionIDSequenceNumbers()
+        for sequenceNumber: UInt64 in [4, 2, 3] {
+            XCTAssertTrue(received.insert(sequenceNumber, maximumOutOfOrder: 4))
+        }
+        XCTAssertEqual(received.contiguousEnd, 1)
+        XCTAssertEqual(received.outOfOrder.count, 3)
+        XCTAssertTrue(received.contains(3))
+        XCTAssertFalse(received.contains(1))
+
+        XCTAssertTrue(received.insert(1, maximumOutOfOrder: 4))
+        XCTAssertEqual(received.contiguousEnd, 5)
+        XCTAssertEqual(received.outOfOrder.count, 0)
+    }
+
+    func testRepeatedNumberIsNotKeptTwice() {
+        var received = ReceivedConnectionIDSequenceNumbers()
+        XCTAssertTrue(received.insert(3, maximumOutOfOrder: 1))
+        XCTAssertTrue(received.insert(3, maximumOutOfOrder: 1))
+        XCTAssertEqual(received.outOfOrder.count, 1)
+    }
+
+    func testNumbersAboveAGapAreCapped() {
+        var received = ReceivedConnectionIDSequenceNumbers()
+        XCTAssertTrue(received.insert(2, maximumOutOfOrder: 2))
+        XCTAssertTrue(received.insert(3, maximumOutOfOrder: 2))
+        XCTAssertFalse(received.insert(4, maximumOutOfOrder: 2))
+        XCTAssertFalse(received.contains(4), "A number that is turned away must not be recorded")
+        // The missing number is accepted even when `outOfOrder` is full.
+        XCTAssertTrue(received.insert(1, maximumOutOfOrder: 2))
+        XCTAssertEqual(received.contiguousEnd, 4)
+    }
+}
+
 #endif

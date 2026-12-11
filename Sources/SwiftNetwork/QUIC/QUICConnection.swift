@@ -263,6 +263,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     // The largest "retire prior to" value received
     private var retiredRemoteCIDSequenceNumberThreshold: UInt64 = 0
 
+    // Every sequence number the peer has used for a CID. A sequence number that is here but no
+    // longer in `remoteCIDs` was retired, so a repeated NEW_CONNECTION_ID for it is ignored.
+    var receivedRemoteCIDSequenceNumbers = ReceivedConnectionIDSequenceNumbers()
+
     private(set) var remoteTransportParametersForEarlyData = false
     private(set) var remoteTransportParameters: TransportParameters?
     private(set) var localTransportParameters: TransportParameters
@@ -547,6 +551,23 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
     private var originalDCID: QUICConnectionID
     var initialDCID: QUICConnectionID?
+    // Server only: the SCID of the client's first Initial. Later Initials must carry the same one.
+    private var clientInitialSCID: QUICConnectionID?
+    // Server only: the DCID the client picked for its first Initial. The client keeps sending to
+    // it until it receives our Initial, so the listener must route it to this connection. Cleared
+    // once the handshake is confirmed. It has no sequence number, so it is not in `localCIDs`.
+    private(set) var acceptedOriginalDCID: QUICConnectionID?
+
+    // The CIDs a listener should route to this connection: the ones we issued, plus the client's
+    // original DCID during the handshake
+    var localConnectionIDsForRouting: [QUICConnectionID] {
+        var connectionIDs = localCIDs.managedConnectionIDs.map { $0.connectionID }
+        if let acceptedOriginalDCID {
+            connectionIDs.append(acceptedOriginalDCID)
+        }
+        return connectionIDs
+    }
+
     var initialToken: [UInt8]?
     var newToken: [UInt8]?
 
@@ -1046,7 +1067,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
 
         self.connectionMetadata.getLocalConnectionIDs {
-            self.localCIDs.managedConnectionIDs.map { $0.connectionID }
+            self.localConnectionIDsForRouting
         }
         #endif
     }
@@ -1361,6 +1382,12 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     log.error("Error inserting remote CID for a preferred address: \(error)")
                 }
             }
+            // The preferred address CID is sequence 1, so the peer's NEW_CONNECTION_ID frames
+            // start at 2 (RFC 9000, Section 5.1.1).
+            _ = receivedRemoteCIDSequenceNumbers.insert(
+                QUICConnectionIDList.preferredAddressSequenceNumber,
+                maximumOutOfOrder: 2 * remoteCIDs.activeConnectionIDLimit
+            )
             migrationSupported = true
             migration.addPreferredAddress(preferredAddress)
         }
@@ -2683,26 +2710,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
 
         switch state {
-        case .idle:
-            if !isServerConnection {
-                let error = "invalid state for client: idle"
-                log.fault(error)
-                close(with: .internalError, error, in: &eventContext)
-                return false
-            }
-            if packet.keyState != .initial {
-                let error = "first packet received from the client was not INITIAL"
-                log.error(error)
-                close(with: .protocolViolation, error, in: &eventContext)
-                return false
-            }
-            // Server must set the negotiated version to the version that
-            // it accepts on INITIAL packet
-            negotiatedVersion = packet.version
-            state = .initialReceived
-            keyState = .handshake
-            break
-
         case .initialReceived:
             if !isServerConnection {
                 let error = "invalid state for client: initialReceived"
@@ -2719,80 +2726,52 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 return false
             }
 
-            // When receiving multiple Initial packets, the initial SCID is known after the first one.
-            if self.initialSourceConnectionID != nil {
-                // When the INITIAL crypto payload exceeds the size available in a single QUIC packet,
-                // more than one INITIAL packet may be received. Check that the connection IDs match
-                // and pass the packet on for further processing, but do not repeat the connection setup.
-                guard
-                    self.originalDCID == peerDestinationConnectionID
-                        && self.initialSourceConnectionID == peerSourceConnectionID
-                else {
-                    log.error("Received multiple Initials with different DCIDs")
-                    return false
-                }
-            } else {
-                // Save the client's original DCID.
-                originalDCID = peerDestinationConnectionID
+            // Only the first Initial reaches this case, because it moves the state to
+            // .initialProcessed. Later Initials are checked by `matchesFirstInitial`.
+            // Save the client's original DCID.
+            originalDCID = peerDestinationConnectionID
+            clientInitialSCID = peerSourceConnectionID
+            // Accepting the first Initial commits the server to the client's version
+            // (RFC 9000, Section 5.2.2).
+            negotiatedVersion = packet.version
 
-                // Don't overwrite the initial set during RETRY.
-                if initialDCID == nil {
-                    initialDCID = peerDestinationConnectionID
-                }
+            // Don't overwrite the initial set during RETRY.
+            if initialDCID == nil {
+                initialDCID = peerDestinationConnectionID
+            }
 
-                _ = withCurrentPath { (path: inout QUICPath) in
-                    // Use the client's SCID as our DCID.
-                    path.assignDCID(peerSourceConnectionID, in: &eventContext)
+            // Without a Retry, the client keeps sending to this DCID until it receives our Initial.
+            // After a Retry, the client's DCID is our own SCID, which is already in `localCIDs`.
+            if retrySCID == nil {
+                acceptedOriginalDCID = peerDestinationConnectionID
+            }
 
-                    // The server SCID should already be set
-                    setCIDsOnLocalTransportParameters(path: path)
-                }
+            _ = withCurrentPath { (path: inout QUICPath) in
+                // Use the client's SCID as our DCID.
+                path.assignDCID(peerSourceConnectionID, in: &eventContext)
 
-                guard let tlsOptions,
-                    crypto.start(with: self, tlsOptions: tlsOptions, in: &eventContext)
-                else {
-                    log.error("Server failed to start TLS")
-                    return false
-                }
+                // The server SCID should already be set
+                setCIDsOnLocalTransportParameters(path: path)
+            }
+
+            guard let tlsOptions,
+                crypto.start(with: self, tlsOptions: tlsOptions, in: &eventContext)
+            else {
+                log.error("Server failed to start TLS")
+                return false
             }
 
             state = .initialProcessed
             break
 
-        case .versionSent:
-            if packet.keyState != .initial {
-                close(with: .protocolViolation, "non-initial packet during VN", in: &eventContext)
-                log.error(
-                    "Bogus server first packet \(packet.keyState.description), expecting version negotiation"
-                )
-                return false
-            }
-            // Server only supports the initial version. The client cannot be in this state.
-            if let initialVersion = self.initialVersion,
-                initialVersion == packet.version
-            {
-                // Perform the scid / dcid checks separately
-                guard let scid = packet.sourceConnectionID,
-                    let dcid = packet.destinationConnectionID
-                else {
-                    log.error("Could not extract scid and dcid from long header")
-                    return false
-                }
-                negotiatedVersion = packet.version
-                state = .initialReceived
-                keyState = .handshake
-
-                log.info("New SCID: \(scid)")
-                _ = withCurrentPath { (path: inout QUICPath) in path.setSCID(scid) }
-                log.info("New DCID: \(dcid)")
-                _ = withCurrentPath { (path: inout QUICPath) in path.assignDCID(dcid, in: &eventContext) }
-                protector.deriveInitialSecrets(destinationCID: dcid)
-            } else {
-                close(with: .internalError, "version negotiation failed", in: &eventContext)
-                log.error("Version negotiation failed")
-                return false
-            }
-            break
+        case .idle, .versionSent:
+            // Unreachable. A server in these states gets its first Initial through preDecryption,
+            // which moves it to .initialReceived before this runs. A client leaves .idle before it
+            // can receive anything.
+            let error = "invalid state: \(state)"
+            log.fault(error)
+            close(with: .internalError, error, in: &eventContext)
+            return false
 
         case .initialSent:
             guard packet.keyState == .initial else {
@@ -2821,6 +2800,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         case .initialProcessed, .handshake, .connected, .retryReceived, .versionReceived,
             .retrySent:
+            // More Initials arrive when the ClientHello spans several packets or the client retransmits.
+            if isServerConnection, packet.keyState == .initial, !matchesFirstInitial(packet) {
+                return false
+            }
             // NOTE: compare token
             log.info("State \(state)")
             break
@@ -2856,6 +2839,28 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             now: self.now
         )
 
+        return true
+    }
+
+    // Checks that a later client Initial uses the same CIDs as the first one.
+    // RFC 9000 §7.2: "if subsequent Initial packets include a different Source Connection ID,
+    // they MUST be discarded." The DCID is the client's original DCID until the client receives
+    // our Initial, and one of our CIDs after that.
+    private func matchesFirstInitial(_ packet: borrowing Packet) -> Bool {
+        guard let clientInitialSCID, let packetSCID = packet.sourceConnectionID,
+            let packetDCID = packet.destinationConnectionID
+        else {
+            log.error("Discarding Initial: connection IDs not available")
+            return false
+        }
+        guard packetSCID == clientInitialSCID else {
+            log.error("Discarding Initial with SCID \(packetSCID), expected \(clientInitialSCID)")
+            return false
+        }
+        guard packetDCID == originalDCID || localCIDs.find(connectionID: packetDCID) != nil else {
+            log.error("Discarding Initial with unknown DCID \(packetDCID)")
+            return false
+        }
         return true
     }
 
@@ -5877,6 +5882,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
 
         isHandshakeConfirmed = true
+        // The client has received our Initial, so it no longer sends to its original DCID
+        acceptedOriginalDCID = nil
         log.debug("Handshake keys discarded")
         // Migration is not allowed during the handshake, so it ran on the current path.
         _ = withCurrentPath { (path: inout QUICPath) in path.handshakeValidated() }
@@ -8124,13 +8131,26 @@ extension QUICConnection {
             return true
         }
 
-        // Retire-prior-to values greater than the Sequence Number MUST be treated as a
-        // connection error.
-        if frame.retirePriorToSequence > frame.sequence {
-            log.error(
-                "Received NEW_CONNECTION_ID frame on with retire prior to field larger than seq field"
-            )
-            close(with: .protocolViolation, "NEW_CONNECTION_ID: invalid retire prior field", in: &eventContext)
+        // The frame parser has already rejected a Retire Prior To greater than the Sequence Number,
+        // with FRAME_ENCODING_ERROR.
+
+        // A sequence number seen before whose CID is no longer active was retired by us, so this
+        // frame is a retransmission. Ignore it: RFC 9000 §19.15 forbids treating it as an error,
+        // and it must not count against the limit below.
+        if receivedRemoteCIDSequenceNumbers.contains(frame.sequence) {
+            guard remoteCIDs.find(sequenceNumber: frame.sequence) != nil else {
+                log.debug("Ignoring NEW_CONNECTION_ID for retired sequence \(frame.sequence)")
+                return true
+            }
+        } else if !receivedRemoteCIDSequenceNumbers.insert(
+            frame.sequence,
+            maximumOutOfOrder: 2 * remoteCIDs.activeConnectionIDLimit
+        ) {
+            // The peer must number its CIDs consecutively. This many arriving ahead of a missing
+            // one can't be explained by loss or reordering.
+            let error = "NEW_CONNECTION_ID: too many sequence numbers received above a missing one"
+            log.error(error)
+            close(with: .connectionIDLimitError, error, in: &eventContext)
             return false
         }
 
@@ -8218,41 +8238,47 @@ extension QUICConnection {
             return true
         }
 
-        // If we have not seen this frame before and haven't reached the
-        // active CID limit, add it to the CID table.
+        // RFC 9000 §5.1.1: "After processing a NEW_CONNECTION_ID frame and adding and retiring
+        // active connection IDs, if the number of active connection IDs exceeds the value
+        // advertised in its active_connection_id_limit transport parameter, an endpoint MUST close
+        // the connection with an error of type CONNECTION_ID_LIMIT_ERROR."
+        // Retire Prior To has already been applied above. A frame whose sequence number is already
+        // active adds no CID, so it is not counted here; the insert below rejects it.
         let cidLimit = remoteCIDs.activeConnectionIDLimit
+        if remoteCIDs.count >= cidLimit, remoteCIDs.find(sequenceNumber: frame.sequence) == nil {
+            let error = "NEW_CONNECTION_ID: exceeds active_connection_id_limit (\(cidLimit))"
+            log.error(error)
+            close(with: .connectionIDLimitError, error, in: &eventContext)
+            return false
+        }
         var insertedCID = false
-        if remoteCIDs.count < cidLimit {
-            do {
-                try remoteCIDs.insert(
-                    sequenceNumber: frame.sequence,
-                    connectionID: frame.connectionID,
-                    token: frame.statelessResetToken,
-                    used: false
-                )
-                insertedCID = true
-                deliverNetworkProtocolEvent(
-                    flow: .allFlows,
-                    event: .init(
-                        quicEvent: .newOutboundConnectionID(
-                            frame.connectionID,
-                            statelessResetToken: frame.statelessResetToken
-                        )
-                    ),
-                    in: &eventContext
-                )
-            } catch {
-                // RFC 9000: 19.15:
-                // Transmission errors, timeouts, and retransmissions might cause the same NEW_CONNECTION_ID frame
-                // to be received multiple times. Receipt of the same frame multiple times MUST NOT be treated as
-                // a connection error. A receiver can use the sequence number supplied in the NEW_CONNECTION_ID
-                // frame to handle receiving the same NEW_CONNECTION_ID frame multiple times.
-                log.debug(
-                    "Unable to insert received NEW_CONNECTION_ID, may be a duplicate: \(error)"
-                )
-            }
-        } else {
-            log.info("Attempt to add new CID that exceeds the configured cid limit (\(cidLimit))")
+        do {
+            try remoteCIDs.insert(
+                sequenceNumber: frame.sequence,
+                connectionID: frame.connectionID,
+                token: frame.statelessResetToken,
+                used: false
+            )
+            insertedCID = true
+            deliverNetworkProtocolEvent(
+                flow: .allFlows,
+                event: .init(
+                    quicEvent: .newOutboundConnectionID(
+                        frame.connectionID,
+                        statelessResetToken: frame.statelessResetToken
+                    )
+                ),
+                in: &eventContext
+            )
+        } catch {
+            // RFC 9000: 19.15:
+            // Transmission errors, timeouts, and retransmissions might cause the same NEW_CONNECTION_ID frame
+            // to be received multiple times. Receipt of the same frame multiple times MUST NOT be treated as
+            // a connection error. A receiver can use the sequence number supplied in the NEW_CONNECTION_ID
+            // frame to handle receiving the same NEW_CONNECTION_ID frame multiple times.
+            log.debug(
+                "Unable to insert received NEW_CONNECTION_ID, may be a duplicate: \(error)"
+            )
         }
 
         // Re-point the path only after the insert above: the CID this frame supplies may be
