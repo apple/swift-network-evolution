@@ -32,21 +32,21 @@ enum Constants {
     static let quicIPv6HeaderSize = (UDPProtocol.headerLength + IPProtocol.ipv6HeaderLength)
 
     #if NETWORK_EMBEDDED
-    // Check burst every 40 packets
-    static let packetBurstCount = 40
+    // Check burst every 50 packets
+    static let packetBurstCount = 50
     #else
     // Check burst every 10 packets
     static let packetBurstCount = 10
     #endif
 
-    // Don't burst more than 40 packets at a time
-    static let maxPacketBurstCount = 40
+    // Don't burst more than 50 packets at a time
+    static let maxPacketBurstCount = 50
 
     // A PTO sends one or two probe datagrams (RFC 9002 Section 6.2.4); each packet here is its own datagram.
     static let maxProbeBurstCount = 2
 
     #if NETWORK_EMBEDDED
-    static let maxPacketBurstDuration = NetworkDuration.milliseconds(5)
+    static let maxPacketBurstDuration = NetworkDuration.milliseconds(6)
     #else
     // Don't burst for more than 1 millisecond at a time
     static let maxPacketBurstDuration = NetworkDuration.milliseconds(1)
