@@ -2316,16 +2316,16 @@ class QUICFrameTests: XCTestCase {
     func testNewConnectionIDParsing() throws {
         let bytes: [UInt8] = [
             0x18,
-            0x07,
             0x0a,
+            0x07,
             0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
             0x07, 0x08, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x10, 0x20, 0xaa, 0xbb,
             0xcc, 0xdd, 0xee, 0xff, 0x10, 0x20,
         ]
         var frame = Frame(copyBuffer: bytes)
         let quicFrame = try FrameNewConnectionID(frame: &frame)
-        XCTAssertEqual(quicFrame.sequence, 7)
-        XCTAssertEqual(quicFrame.retirePriorToSequence, 10)
+        XCTAssertEqual(quicFrame.sequence, 10)
+        XCTAssertEqual(quicFrame.retirePriorToSequence, 7)
         XCTAssertEqual(
             quicFrame.connectionID,
             QUICConnectionID([1, 2, 3, 4, 5, 6, 7, 8])
@@ -2351,6 +2351,21 @@ class QUICFrameTests: XCTestCase {
         var frame = Frame(copyBuffer: bytes)
         XCTAssertThrowsError(try FrameNewConnectionID(frame: &frame))
         frame.finalize(success: true)
+    }
+
+    // RFC 9000, Section 19.15: Retire Prior To may equal the Sequence Number, but not exceed it.
+    func testNewConnectionIDRetirePriorToAboveSequenceIsRejected() throws {
+        func bytes(sequence: UInt8, retirePriorTo: UInt8) -> [UInt8] {
+            [0x18, sequence, retirePriorTo, 0x04, 0xfa, 0x16, 0x33, 0x31]
+                + [UInt8](repeating: 0xBB, count: QUICStatelessResetToken.size)
+        }
+        var equal = Frame(copyBuffer: bytes(sequence: 7, retirePriorTo: 7))
+        XCTAssertEqual(try FrameNewConnectionID(frame: &equal).retirePriorToSequence, 7)
+        equal.finalize(success: true)
+
+        var above = Frame(copyBuffer: bytes(sequence: 7, retirePriorTo: 8))
+        XCTAssertThrowsError(try FrameNewConnectionID(frame: &above))
+        above.finalize(success: true)
     }
 
     func testNewConnectionIDWriting() throws {

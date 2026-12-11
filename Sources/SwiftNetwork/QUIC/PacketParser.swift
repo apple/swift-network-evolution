@@ -684,9 +684,6 @@ struct PacketParser: ~Copyable, PrefixedLoggable {
         frame: inout Frame,
         protector: inout Protector
     ) -> Bool {
-        if connection.state == .versionSent, let dcid = packet.destinationConnectionID {
-            protector.deriveInitialSecrets(destinationCID: dcid)
-        }
         if !protector.openKeyReady(for: packet.keyState)
             || (!connection.state.isConnected && (packet.keyState == .phase0 || packet.keyState == .phase1))
         {

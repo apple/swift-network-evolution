@@ -295,6 +295,193 @@ final class ConnectionIDRotationTests: XCTestCase {
         }
         wait(for: [expectation], timeout: 5.0)
     }
+
+    // Sends NEW_CONNECTION_ID frames from sequence 1 until `remoteCIDs` is full, and returns them
+    // so a test can send them again.
+    private func fillRemoteCIDsToLimit(in eventContext: inout NetworkContext.EventContext) -> [FrameNewConnectionID] {
+        var frames: [FrameNewConnectionID] = []
+        var sequence: UInt64 = 1
+        while connection.remoteCIDs.count < connection.remoteCIDs.activeConnectionIDLimit {
+            let frame = FrameNewConnectionID(
+                sequence: sequence,
+                retirePriorToSequence: 0,
+                connectionID: QUICConnectionID([0xC0, UInt8(sequence)])!,
+                statelessResetToken: QUICStatelessResetToken()
+            )
+            XCTAssertTrue(connection.processNewConnectionIDFrame(frame, in: &eventContext))
+            frames.append(frame)
+            sequence += 1
+        }
+        return frames
+    }
+
+    // RFC 9000, Section 5.1.1: a NEW_CONNECTION_ID that takes the active CIDs past our limit closes
+    // the connection with CONNECTION_ID_LIMIT_ERROR, instead of the CID being silently dropped.
+    func testNewConnectionIDOverLimitCloses() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let path = self.makePath(dcid: QUICConnectionID([0xA1, 0xA2, 0xA3, 0xA4])!, sequenceNumber: 0, used: true)
+            self.connection.currentPathID = path
+
+            let accepted = self.connection.fromExternal { eventContext in
+                let frames = self.fillRemoteCIDsToLimit(in: &eventContext)
+                // Resending a CID that is already active adds nothing, so it is accepted at the limit.
+                for frame in frames {
+                    XCTAssertTrue(self.connection.processNewConnectionIDFrame(frame, in: &eventContext))
+                }
+                XCTAssertNil(self.connection.closeError)
+                let excess = FrameNewConnectionID(
+                    sequence: UInt64(frames.count + 1),
+                    retirePriorToSequence: 0,
+                    connectionID: QUICConnectionID([0xD1, 0xD2, 0xD3, 0xD4])!,
+                    statelessResetToken: QUICStatelessResetToken()
+                )
+                return self.connection.processNewConnectionIDFrame(excess, in: &eventContext)
+            }
+
+            XCTAssertFalse(accepted)
+            XCTAssertEqual(
+                self.connection.closeError?.code,
+                QUICTransportError.QUICTransportErrorCode.connectionIDLimitError.rawValue,
+                "Connection should close with CONNECTION_ID_LIMIT_ERROR"
+            )
+
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // At the limit, a frame is still accepted if its Retire Prior To frees room for its own CID.
+    func testNewConnectionIDRetiringToMakeRoomIsAcceptedAtLimit() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let path = self.makePath(dcid: QUICConnectionID([0xA1, 0xA2, 0xA3, 0xA4])!, sequenceNumber: 0, used: true)
+            self.connection.currentPathID = path
+
+            let accepted = self.connection.fromExternal { eventContext in
+                let frames = self.fillRemoteCIDsToLimit(in: &eventContext)
+                let rotation = FrameNewConnectionID(
+                    sequence: UInt64(frames.count + 1),
+                    retirePriorToSequence: 1,
+                    connectionID: QUICConnectionID([0xD1, 0xD2, 0xD3, 0xD4])!,
+                    statelessResetToken: QUICStatelessResetToken()
+                )
+                return self.connection.processNewConnectionIDFrame(rotation, in: &eventContext)
+            }
+
+            XCTAssertTrue(accepted)
+            XCTAssertNil(self.connection.closeError)
+            XCTAssertEqual(self.connection.remoteCIDs.count, self.connection.remoteCIDs.activeConnectionIDLimit)
+
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // A resent NEW_CONNECTION_ID for a CID we already retired must not close the connection, even at
+    // the limit (RFC 9000, Section 19.15), and must not bring the CID back.
+    func testRetransmittedNewConnectionIDForRetiredCIDIsIgnored() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let path = self.makePath(dcid: QUICConnectionID([0xA1, 0xA2, 0xA3, 0xA4])!, sequenceNumber: 0, used: true)
+            self.connection.currentPathID = path
+
+            let (accepted, retiredCID) = self.connection.fromExternal { eventContext in
+                let frames = self.fillRemoteCIDsToLimit(in: &eventContext)
+                let retired = frames[0]
+                self.connection.retireOutboundCID(retired.connectionID)
+                // The peer replaces the retired CID, so we are at the limit again.
+                let replacement = FrameNewConnectionID(
+                    sequence: UInt64(frames.count + 1),
+                    retirePriorToSequence: 0,
+                    connectionID: QUICConnectionID([0xD1, 0xD2, 0xD3, 0xD4])!,
+                    statelessResetToken: QUICStatelessResetToken()
+                )
+                XCTAssertTrue(self.connection.processNewConnectionIDFrame(replacement, in: &eventContext))
+                return (self.connection.processNewConnectionIDFrame(retired, in: &eventContext), retired.connectionID)
+            }
+
+            XCTAssertTrue(accepted)
+            XCTAssertNil(self.connection.closeError)
+            XCTAssertNil(self.connection.remoteCIDs.find(connectionID: retiredCID), "A retired CID must stay retired")
+
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    private func newConnectionID(sequence: UInt64) -> FrameNewConnectionID {
+        FrameNewConnectionID(
+            sequence: sequence,
+            retirePriorToSequence: 0,
+            connectionID: QUICConnectionID([0xE0, UInt8(sequence)])!,
+            statelessResetToken: QUICStatelessResetToken()
+        )
+    }
+
+    // The frame for sequence 1 is delayed. Sequences 2 and 3 arrive and are retired meanwhile. Once
+    // sequence 1 arrives, a resent frame for sequence 3 must still be recognized as retired.
+    func testRetiredCIDAboveAGapStaysRetiredOnceTheGapFills() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let path = self.makePath(dcid: QUICConnectionID([0xA1, 0xA2, 0xA3, 0xA4])!, sequenceNumber: 0, used: true)
+            self.connection.currentPathID = path
+
+            let accepted = self.connection.fromExternal { eventContext in
+                for sequence: UInt64 in [2, 3] {
+                    let frame = self.newConnectionID(sequence: sequence)
+                    XCTAssertTrue(self.connection.processNewConnectionIDFrame(frame, in: &eventContext))
+                    self.connection.retireOutboundCID(frame.connectionID)
+                }
+                let missing = self.newConnectionID(sequence: 1)
+                XCTAssertTrue(self.connection.processNewConnectionIDFrame(missing, in: &eventContext))
+                return self.connection.processNewConnectionIDFrame(self.newConnectionID(sequence: 3), in: &eventContext)
+            }
+
+            XCTAssertTrue(accepted)
+            XCTAssertNil(self.connection.closeError)
+            XCTAssertEqual(self.connection.receivedRemoteCIDSequenceNumbers.contiguousEnd, 4)
+            XCTAssertNil(self.connection.remoteCIDs.find(sequenceNumber: 3), "A retired CID must stay retired")
+
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // The peer must number its CIDs consecutively, so it can't keep sending new ones while one stays
+    // missing. Only a limited number of early arrivals is remembered; going past that closes.
+    func testTooManyCIDsAboveAMissingOneCloses() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let path = self.makePath(dcid: QUICConnectionID([0xA1, 0xA2, 0xA3, 0xA4])!, sequenceNumber: 0, used: true)
+            self.connection.currentPathID = path
+            let cap = 2 * self.connection.remoteCIDs.activeConnectionIDLimit
+
+            let accepted = self.connection.fromExternal { eventContext in
+                // Sequence 1 never arrives. Each CID is retired right away to stay under the limit.
+                for sequence in UInt64(2)..<UInt64(2 + cap) {
+                    let frame = self.newConnectionID(sequence: sequence)
+                    XCTAssertTrue(self.connection.processNewConnectionIDFrame(frame, in: &eventContext))
+                    self.connection.retireOutboundCID(frame.connectionID)
+                }
+                XCTAssertNil(self.connection.closeError)
+                return self.connection.processNewConnectionIDFrame(
+                    self.newConnectionID(sequence: UInt64(2 + cap)),
+                    in: &eventContext
+                )
+            }
+
+            XCTAssertFalse(accepted)
+            XCTAssertEqual(
+                self.connection.closeError?.code,
+                QUICTransportError.QUICTransportErrorCode.connectionIDLimitError.rawValue
+            )
+            XCTAssertEqual(self.connection.receivedRemoteCIDSequenceNumbers.outOfOrder.count, cap)
+
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
 }
 
 #endif

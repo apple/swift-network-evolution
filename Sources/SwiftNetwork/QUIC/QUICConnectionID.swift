@@ -400,6 +400,60 @@ struct QUICConnectionIDList: Sequence, IteratorProtocol {
     }
 }
 
+// Tracks which sequence numbers the peer has used for its connection IDs. The peer must number
+// them consecutively (RFC 9000, Section 5.1.1), so rather than storing every number, this keeps
+// `contiguousEnd`, below which every number has been received, plus the few that arrived ahead of
+// a missing one. A gap appears only when a NEW_CONNECTION_ID frame is lost or reordered, and
+// closes when the frame is resent.
+@available(Network 0.1.0, *)
+struct ReceivedConnectionIDSequenceNumbers: ~Copyable {
+    // Every sequence number below this has been received. It starts at 1 because sequence 0 is
+    // the connection ID from the handshake.
+    private(set) var contiguousEnd: UInt64 = 1
+
+    // Numbers above `contiguousEnd` that arrived before a lower one, in no particular order
+    private(set) var outOfOrder = NetworkUniqueArray<UInt64>()
+
+    func contains(_ sequenceNumber: UInt64) -> Bool {
+        if sequenceNumber < contiguousEnd {
+            return true
+        }
+        for index in 0..<outOfOrder.count where outOfOrder[index] == sequenceNumber {
+            return true
+        }
+        return false
+    }
+
+    // Records `sequenceNumber`. Returns false without recording it if it would put more than
+    // `maximumOutOfOrder` numbers in `outOfOrder`.
+    mutating func insert(_ sequenceNumber: UInt64, maximumOutOfOrder: Int) -> Bool {
+        guard !contains(sequenceNumber) else {
+            return true
+        }
+        guard sequenceNumber == contiguousEnd else {
+            guard outOfOrder.count < maximumOutOfOrder else {
+                return false
+            }
+            outOfOrder.append(sequenceNumber)
+            return true
+        }
+        contiguousEnd += 1
+        // Move past this number, and past any early arrivals that are now contiguous with it.
+        var index = 0
+        while index < outOfOrder.count {
+            if outOfOrder[index] == contiguousEnd {
+                outOfOrder.swapAt(index, outOfOrder.count - 1)
+                _ = outOfOrder.removeLast()
+                contiguousEnd += 1
+                index = 0
+            } else {
+                index += 1
+            }
+        }
+        return true
+    }
+}
+
 // In QUIC, connection IDs are always serialized with a prefixed 8 bit length.
 @available(Network 0.1.0, *)
 extension Serializer {
