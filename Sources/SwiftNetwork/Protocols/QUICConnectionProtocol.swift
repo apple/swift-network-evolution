@@ -643,55 +643,68 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             }
             #endif
             // Only pick a subsection of the state because certain properties are not comparable
-            if lhs.initialMaxData == rhs.initialMaxData
-                && lhs.initialMaxStreamDataBidirectionalLocal == rhs.initialMaxStreamDataBidirectionalLocal
-                && lhs.initialMaxStreamDataBidirectionalRemote == rhs.initialMaxStreamDataBidirectionalRemote
-                && lhs.initialMaxStreamDataUnidirectional == rhs.initialMaxStreamDataUnidirectional
-                && lhs.initialMaxStreamsBidirectional == rhs.initialMaxStreamsBidirectional
-                && lhs.initialMaxStreamsUnidirectional == rhs.initialMaxStreamsUnidirectional
-                && lhs.peerMaxStreamDataBidirectionalLocal == rhs.peerMaxStreamDataBidirectionalLocal
-                && lhs.peerMaxStreamDataBidirectionalRemote == rhs.peerMaxStreamDataBidirectionalRemote
-                && lhs.peerMaxData == rhs.peerMaxData && lhs.peerMaxDataUnidirectional == rhs.peerMaxDataUnidirectional
-                && lhs.peerMaxStreamsBidirectional == rhs.peerMaxStreamsBidirectional
-                && lhs.peerMaxStreamsUnidirectional == rhs.peerMaxStreamsUnidirectional
-                && lhs.idleTimeout == rhs.idleTimeout && lhs.maxPTODuration == rhs.maxPTODuration
-                && lhs.enableL4S == rhs.enableL4S
-                && lhs.maxUDPPayloadSize == rhs.maxUDPPayloadSize
-                && rhs.maxDatagramFrameSize == lhs.maxDatagramFrameSize
-                && lhs.initialPacketSize == rhs.initialPacketSize && lhs.keepaliveCount == rhs.keepaliveCount
-                && lhs.ackDelaySize == rhs.ackDelaySize && lhs.maxPathsPerInterface == rhs.maxPathsPerInterface
-                && lhs.keyIndex == rhs.keyIndex && lhs.pqtlsMode == rhs.pqtlsMode && lhs.pmtud == rhs.pmtud
-                && lhs.pmtudIgnoreCost == rhs.pmtudIgnoreCost && lhs.pmtudForNonTransport == rhs.pmtudForNonTransport
-                && lhs.retry == rhs.retry && lhs.forceVersionNegotiation == rhs.forceVersionNegotiation
-                && lhs.datagramEnableFlowID == rhs.datagramEnableFlowID
-                && lhs.datagramQuarterStreamID == rhs.datagramQuarterStreamID
-                && lhs.datagramContextID == rhs.datagramContextID && lhs.disableECNEcho == rhs.disableECNEcho
-                && lhs.trustCerts == rhs.trustCerts && lhs.addH3ALPN == rhs.addH3ALPN
-                && lhs.useSwiftTLS == rhs.useSwiftTLS && lhs.useX25519 == rhs.useX25519
-                && lhs.migrationForNonTransport == rhs.migrationForNonTransport
-                && lhs.isSpeculativeAttempt == rhs.isSpeculativeAttempt && lhs.disableSpinBit == rhs.disableSpinBit
-                && lhs.peerParametersOverriden == rhs.peerParametersOverriden
-                && lhs.probeSimultaneously == rhs.probeSimultaneously
-                && lhs.phoneCallRelayOptimization == rhs.phoneCallRelayOptimization
-                && lhs.ignorePathErrors == rhs.ignorePathErrors
-                && lhs.multipathService == rhs.multipathService
-                && lhs.migrationPTOThreshold == rhs.migrationPTOThreshold
-                && lhs.migrationKeepaliveThreshold == rhs.migrationKeepaliveThreshold
-                && lhs.fallbackThreshold == rhs.fallbackThreshold
-                && lhs.ignoreLinkQuality == rhs.ignoreLinkQuality
-                && lhs.setupPlaceholder == rhs.setupPlaceholder
-                && lhs.pathRecoveryTimeout == rhs.pathRecoveryTimeout
-                && lhs.disableAutomaticNewConnectionIDs == rhs.disableAutomaticNewConnectionIDs
-                && lhs.testSendingShortPackets == rhs.testSendingShortPackets
-                && lhs.supportWebTransport == rhs.supportWebTransport
-                && lhs.supportResetStreamAt == rhs.supportResetStreamAt
-                && lhs.resendRejectedEarlyDataAutomatically == rhs.resendRejectedEarlyDataAutomatically
-                && lhs.enablePacing == rhs.enablePacing
-                && lhs.forceUnsupportedClientVersion == rhs.forceUnsupportedClientVersion
-            {
-                return true
+            // A condition list, not &&: each && operand is an autoclosure that copies both options onto the stack
+            guard lhs.initialMaxData == rhs.initialMaxData,
+                lhs.initialMaxStreamDataBidirectionalLocal == rhs.initialMaxStreamDataBidirectionalLocal,
+                lhs.initialMaxStreamDataBidirectionalRemote == rhs.initialMaxStreamDataBidirectionalRemote,
+                lhs.initialMaxStreamDataUnidirectional == rhs.initialMaxStreamDataUnidirectional,
+                lhs.initialMaxStreamsBidirectional == rhs.initialMaxStreamsBidirectional,
+                lhs.initialMaxStreamsUnidirectional == rhs.initialMaxStreamsUnidirectional,
+                lhs.peerMaxStreamDataBidirectionalLocal == rhs.peerMaxStreamDataBidirectionalLocal,
+                lhs.peerMaxStreamDataBidirectionalRemote == rhs.peerMaxStreamDataBidirectionalRemote,
+                lhs.peerMaxData == rhs.peerMaxData,
+                lhs.peerMaxDataUnidirectional == rhs.peerMaxDataUnidirectional,
+                lhs.peerMaxStreamsBidirectional == rhs.peerMaxStreamsBidirectional,
+                lhs.peerMaxStreamsUnidirectional == rhs.peerMaxStreamsUnidirectional,
+                lhs.idleTimeout == rhs.idleTimeout,
+                lhs.maxPTODuration == rhs.maxPTODuration,
+                lhs.enableL4S == rhs.enableL4S,
+                lhs.maxUDPPayloadSize == rhs.maxUDPPayloadSize,
+                rhs.maxDatagramFrameSize == lhs.maxDatagramFrameSize,
+                lhs.initialPacketSize == rhs.initialPacketSize,
+                lhs.keepaliveCount == rhs.keepaliveCount,
+                lhs.ackDelaySize == rhs.ackDelaySize,
+                lhs.maxPathsPerInterface == rhs.maxPathsPerInterface,
+                lhs.keyIndex == rhs.keyIndex,
+                lhs.pqtlsMode == rhs.pqtlsMode,
+                lhs.pmtud == rhs.pmtud,
+                lhs.pmtudIgnoreCost == rhs.pmtudIgnoreCost,
+                lhs.pmtudForNonTransport == rhs.pmtudForNonTransport,
+                lhs.retry == rhs.retry,
+                lhs.forceVersionNegotiation == rhs.forceVersionNegotiation,
+                lhs.datagramEnableFlowID == rhs.datagramEnableFlowID,
+                lhs.datagramQuarterStreamID == rhs.datagramQuarterStreamID,
+                lhs.datagramContextID == rhs.datagramContextID,
+                lhs.disableECNEcho == rhs.disableECNEcho,
+                lhs.trustCerts == rhs.trustCerts,
+                lhs.addH3ALPN == rhs.addH3ALPN,
+                lhs.useSwiftTLS == rhs.useSwiftTLS,
+                lhs.useX25519 == rhs.useX25519,
+                lhs.migrationForNonTransport == rhs.migrationForNonTransport,
+                lhs.isSpeculativeAttempt == rhs.isSpeculativeAttempt,
+                lhs.disableSpinBit == rhs.disableSpinBit,
+                lhs.peerParametersOverriden == rhs.peerParametersOverriden,
+                lhs.probeSimultaneously == rhs.probeSimultaneously,
+                lhs.phoneCallRelayOptimization == rhs.phoneCallRelayOptimization,
+                lhs.ignorePathErrors == rhs.ignorePathErrors,
+                lhs.multipathService == rhs.multipathService,
+                lhs.migrationPTOThreshold == rhs.migrationPTOThreshold,
+                lhs.migrationKeepaliveThreshold == rhs.migrationKeepaliveThreshold,
+                lhs.fallbackThreshold == rhs.fallbackThreshold,
+                lhs.ignoreLinkQuality == rhs.ignoreLinkQuality,
+                lhs.setupPlaceholder == rhs.setupPlaceholder,
+                lhs.pathRecoveryTimeout == rhs.pathRecoveryTimeout,
+                lhs.disableAutomaticNewConnectionIDs == rhs.disableAutomaticNewConnectionIDs,
+                lhs.testSendingShortPackets == rhs.testSendingShortPackets,
+                lhs.supportWebTransport == rhs.supportWebTransport,
+                lhs.supportResetStreamAt == rhs.supportResetStreamAt,
+                lhs.resendRejectedEarlyDataAutomatically == rhs.resendRejectedEarlyDataAutomatically,
+                lhs.enablePacing == rhs.enablePacing,
+                lhs.forceUnsupportedClientVersion == rhs.forceUnsupportedClientVersion
+            else {
+                return false
             }
-            return false
+            return true
         }
 
         #if !NETWORK_STANDALONE
