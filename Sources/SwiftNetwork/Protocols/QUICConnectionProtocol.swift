@@ -1035,7 +1035,7 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             }
         }
 
-        public func setKeepalive(handler: @escaping QUICMetadataKeepaliveSetterHandler) {
+        public func setKeepalive(handler: QUICMetadataKeepaliveSetterHandler?) {
             mutex.withLock { _ in
                 self.setKeepaliveHandler = handler
             }
@@ -1175,13 +1175,13 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             }
         }
 
-        func getPeerIdleTimeout(handler: @escaping QUICMetadataDurationGetterHandler) {
+        func getPeerIdleTimeout(handler: QUICMetadataDurationGetterHandler?) {
             mutex.withLock { _ in
                 self.getPeerIdleTimeoutHandler = handler
             }
         }
 
-        func getKeepalive(handler: @escaping QUICMetadataKeepaliveGetterHandler) {
+        func getKeepalive(handler: QUICMetadataKeepaliveGetterHandler?) {
             mutex.withLock { _ in
                 self.getKeepaliveHandler = handler
             }
