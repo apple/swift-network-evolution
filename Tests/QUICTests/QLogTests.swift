@@ -327,7 +327,7 @@ final class QLogTests: XCTestCase {
         transportParameters.append(initialSCID)
         let maxAckDelay = TransportParameter.maxAckDelay(duration: .milliseconds(25))
         transportParameters.append(maxAckDelay)
-        let maxIdleTimeout = TransportParameter.maxIdleTimeout(value: 0)
+        let maxIdleTimeout = TransportParameter.maxIdleTimeout(duration: .zero)
         transportParameters.append(maxIdleTimeout)
         let maxUDPPayloadSize = TransportParameter.maxUDPPayloadSize(value: 65527)
         transportParameters.append(maxUDPPayloadSize)

@@ -461,7 +461,7 @@ extension NetworkContext.EventContext {
     }
 
     // Removes an event state that is retiring once nothing still holds it.
-    fileprivate mutating func removeProtocolEventStateIfRetired(_ index: NetworkStateIndex) {
+    mutating func removeProtocolEventStateIfRetired(_ index: NetworkStateIndex) {
         guard protocolEventStates[index].retiring else { return }
         guard protocolEventStates[index].canRemove else { return }
         unregisterProtocolEventState(index)
@@ -540,7 +540,7 @@ extension NetworkContext.EventContext {
         drainPendingEvents(index: indexToTrigger)
     }
 
-    fileprivate mutating func drainPendingEvents(index: NetworkStateIndex) {
+    mutating func drainPendingEvents(index: NetworkStateIndex) {
         // A call that queued nothing has nothing to drain: all there is to do is to remove a retired
         // state that this call left idle.
         if protocolEventStates[index].pendingEventsFromLowerProtocol.isEmpty

@@ -260,6 +260,8 @@ public struct QUICPath: ~Copyable, MultiplexingDatapathPath, AutomaticLowerDatag
         static let isFlowControlled = Flags(rawValue: 1 << 9)
         static let l4sEnabled = Flags(rawValue: 1 << 10)
         static let reportedIdleEvent = Flags(rawValue: 1 << 11)
+        static let isFallback = Flags(rawValue: 1 << 12)
+        static let pendingFallback = Flags(rawValue: 1 << 13)
     }
     private var flags = Flags()
 
@@ -302,6 +304,14 @@ public struct QUICPath: ~Copyable, MultiplexingDatapathPath, AutomaticLowerDatag
     var reportedIdleEvent: Bool {
         get { flags.contains(.reportedIdleEvent) }
         set { if newValue { flags.insert(.reportedIdleEvent) } else { flags.remove(.reportedIdleEvent) } }
+    }
+    var isFallback: Bool {
+        get { flags.contains(.isFallback) }
+        set { if newValue { flags.insert(.isFallback) } else { flags.remove(.isFallback) } }
+    }
+    var pendingFallback: Bool {
+        get { flags.contains(.pendingFallback) }
+        set { if newValue { flags.insert(.pendingFallback) } else { flags.remove(.pendingFallback) } }
     }
 
     // MARK: Forwarded path state

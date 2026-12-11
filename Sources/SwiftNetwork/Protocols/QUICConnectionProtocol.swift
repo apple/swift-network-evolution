@@ -33,6 +33,32 @@ import Dispatch
 internal import Synchronization
 #endif
 
+@available(Network 0.1.0, *)
+private struct MigrationOptionDefaults {
+    var ptoThreshold: Int
+    var keepaliveThreshold: Int
+    var fallbackThreshold: NetworkDuration
+    var ignoreLinkQuality: Bool
+
+    static var current: MigrationOptionDefaults {
+        #if !NETWORK_NO_SWIFT_QUIC
+        return MigrationOptionDefaults(
+            ptoThreshold: QUICPreferences.shared.migrationPTOThreshold,
+            keepaliveThreshold: QUICPreferences.shared.migrationKeepaliveThreshold,
+            fallbackThreshold: QUICPreferences.shared.migrationFallbackThreshold,
+            ignoreLinkQuality: QUICPreferences.shared.migrationIgnoreLinkQuality
+        )
+        #else
+        return MigrationOptionDefaults(
+            ptoThreshold: 3,
+            keepaliveThreshold: 2,
+            fallbackThreshold: .milliseconds(100),
+            ignoreLinkQuality: false
+        )
+        #endif
+    }
+}
+
 @_spi(ProtocolProvider)
 @available(Network 0.1.0, *)
 public struct QUICConnectionProtocol: NetworkProtocol {
@@ -43,8 +69,10 @@ public struct QUICConnectionProtocol: NetworkProtocol {
     #if !NETWORK_EMBEDDED
     typealias QUICMetadataSetterHandler = (@convention(block) (UInt64) -> Void)
     typealias QUICMetadataGetterHandler = (@convention(block) () -> UInt64)
-    public typealias QUICMetadata16SetterHandler = (@convention(block) (UInt16) -> Void)
-    public typealias QUICMetadata16GetterHandler = (@convention(block) () -> UInt16)
+    // NetworkDuration is not representable in Objective-C, so these cannot be blocks.
+    typealias QUICMetadataDurationGetterHandler = () -> NetworkDuration
+    public typealias QUICMetadataKeepaliveSetterHandler = (NetworkDuration?) -> Void
+    public typealias QUICMetadataKeepaliveGetterHandler = () -> NetworkDuration
     typealias QUICMetadataBoolSetterHandler = (@convention(block) (Bool) -> Void)
     typealias QUICMetadataBoolGetterHandler = (@convention(block) () -> Bool)
     typealias QUICMetadataInjectPacketHandler = (@convention(block) (UnsafePointer<UInt8>?, Int) -> Void)
@@ -223,6 +251,39 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         public var pathRecoveryTimeout: NetworkDuration {
             get { self._pathRecoveryTimeout }
             set { self._pathRecoveryTimeout = newValue }
+        }
+
+        internal var _multipathService: Parameters.MultipathServiceType?
+        public var multipathService: Parameters.MultipathServiceType? {
+            get { self._multipathService }
+            set { self._multipathService = newValue }
+        }
+
+        internal var _migrationPTOThreshold: Int = MigrationOptionDefaults.current.ptoThreshold
+        public var migrationPTOThreshold: Int {
+            get { self._migrationPTOThreshold }
+            set { self._migrationPTOThreshold = max(1, newValue) }
+        }
+
+        internal var _migrationKeepaliveThreshold: Int = MigrationOptionDefaults.current.keepaliveThreshold
+        public var migrationKeepaliveThreshold: Int {
+            get { self._migrationKeepaliveThreshold }
+            set { self._migrationKeepaliveThreshold = max(1, newValue) }
+        }
+
+        internal var _fallbackThreshold: NetworkDuration = MigrationOptionDefaults.current.fallbackThreshold
+        /// How slow the path's round trip has to be before the connection moves to a path the system advises falling
+        /// back to. A fallback that is preferred, or a path with worse link quality, does not wait for it.
+        public var fallbackThreshold: NetworkDuration {
+            get { self._fallbackThreshold }
+            set { self._fallbackThreshold = max(.zero, newValue) }
+        }
+
+        internal var _ignoreLinkQuality = MigrationOptionDefaults.current.ignoreLinkQuality
+        /// Whether the link quality of the paths is left out of the decision to fall back.
+        public var ignoreLinkQuality: Bool {
+            get { self._ignoreLinkQuality }
+            set { self._ignoreLinkQuality = newValue }
         }
 
         #if !NETWORK_EMBEDDED
@@ -582,49 +643,68 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             }
             #endif
             // Only pick a subsection of the state because certain properties are not comparable
-            if lhs.initialMaxData == rhs.initialMaxData
-                && lhs.initialMaxStreamDataBidirectionalLocal == rhs.initialMaxStreamDataBidirectionalLocal
-                && lhs.initialMaxStreamDataBidirectionalRemote == rhs.initialMaxStreamDataBidirectionalRemote
-                && lhs.initialMaxStreamDataUnidirectional == rhs.initialMaxStreamDataUnidirectional
-                && lhs.initialMaxStreamsBidirectional == rhs.initialMaxStreamsBidirectional
-                && lhs.initialMaxStreamsUnidirectional == rhs.initialMaxStreamsUnidirectional
-                && lhs.peerMaxStreamDataBidirectionalLocal == rhs.peerMaxStreamDataBidirectionalLocal
-                && lhs.peerMaxStreamDataBidirectionalRemote == rhs.peerMaxStreamDataBidirectionalRemote
-                && lhs.peerMaxData == rhs.peerMaxData && lhs.peerMaxDataUnidirectional == rhs.peerMaxDataUnidirectional
-                && lhs.peerMaxStreamsBidirectional == rhs.peerMaxStreamsBidirectional
-                && lhs.peerMaxStreamsUnidirectional == rhs.peerMaxStreamsUnidirectional
-                && lhs.idleTimeout == rhs.idleTimeout && lhs.maxPTODuration == rhs.maxPTODuration
-                && lhs.enableL4S == rhs.enableL4S
-                && lhs.maxUDPPayloadSize == rhs.maxUDPPayloadSize
-                && rhs.maxDatagramFrameSize == lhs.maxDatagramFrameSize
-                && lhs.initialPacketSize == rhs.initialPacketSize && lhs.keepaliveCount == rhs.keepaliveCount
-                && lhs.ackDelaySize == rhs.ackDelaySize && lhs.maxPathsPerInterface == rhs.maxPathsPerInterface
-                && lhs.keyIndex == rhs.keyIndex && lhs.pqtlsMode == rhs.pqtlsMode && lhs.pmtud == rhs.pmtud
-                && lhs.pmtudIgnoreCost == rhs.pmtudIgnoreCost && lhs.pmtudForNonTransport == rhs.pmtudForNonTransport
-                && lhs.retry == rhs.retry && lhs.forceVersionNegotiation == rhs.forceVersionNegotiation
-                && lhs.datagramEnableFlowID == rhs.datagramEnableFlowID
-                && lhs.datagramQuarterStreamID == rhs.datagramQuarterStreamID
-                && lhs.datagramContextID == rhs.datagramContextID && lhs.disableECNEcho == rhs.disableECNEcho
-                && lhs.trustCerts == rhs.trustCerts && lhs.addH3ALPN == rhs.addH3ALPN
-                && lhs.useSwiftTLS == rhs.useSwiftTLS && lhs.useX25519 == rhs.useX25519
-                && lhs.migrationForNonTransport == rhs.migrationForNonTransport
-                && lhs.isSpeculativeAttempt == rhs.isSpeculativeAttempt && lhs.disableSpinBit == rhs.disableSpinBit
-                && lhs.peerParametersOverriden == rhs.peerParametersOverriden
-                && lhs.probeSimultaneously == rhs.probeSimultaneously
-                && lhs.phoneCallRelayOptimization == rhs.phoneCallRelayOptimization
-                && lhs.ignorePathErrors == rhs.ignorePathErrors && lhs.setupPlaceholder == rhs.setupPlaceholder
-                && lhs.pathRecoveryTimeout == rhs.pathRecoveryTimeout
-                && lhs.disableAutomaticNewConnectionIDs == rhs.disableAutomaticNewConnectionIDs
-                && lhs.testSendingShortPackets == rhs.testSendingShortPackets
-                && lhs.supportWebTransport == rhs.supportWebTransport
-                && lhs.supportResetStreamAt == rhs.supportResetStreamAt
-                && lhs.resendRejectedEarlyDataAutomatically == rhs.resendRejectedEarlyDataAutomatically
-                && lhs.enablePacing == rhs.enablePacing
-                && lhs.forceUnsupportedClientVersion == rhs.forceUnsupportedClientVersion
-            {
-                return true
+            // A condition list, not &&: each && operand is an autoclosure that copies both options onto the stack
+            guard lhs.initialMaxData == rhs.initialMaxData,
+                lhs.initialMaxStreamDataBidirectionalLocal == rhs.initialMaxStreamDataBidirectionalLocal,
+                lhs.initialMaxStreamDataBidirectionalRemote == rhs.initialMaxStreamDataBidirectionalRemote,
+                lhs.initialMaxStreamDataUnidirectional == rhs.initialMaxStreamDataUnidirectional,
+                lhs.initialMaxStreamsBidirectional == rhs.initialMaxStreamsBidirectional,
+                lhs.initialMaxStreamsUnidirectional == rhs.initialMaxStreamsUnidirectional,
+                lhs.peerMaxStreamDataBidirectionalLocal == rhs.peerMaxStreamDataBidirectionalLocal,
+                lhs.peerMaxStreamDataBidirectionalRemote == rhs.peerMaxStreamDataBidirectionalRemote,
+                lhs.peerMaxData == rhs.peerMaxData,
+                lhs.peerMaxDataUnidirectional == rhs.peerMaxDataUnidirectional,
+                lhs.peerMaxStreamsBidirectional == rhs.peerMaxStreamsBidirectional,
+                lhs.peerMaxStreamsUnidirectional == rhs.peerMaxStreamsUnidirectional,
+                lhs.idleTimeout == rhs.idleTimeout,
+                lhs.maxPTODuration == rhs.maxPTODuration,
+                lhs.enableL4S == rhs.enableL4S,
+                lhs.maxUDPPayloadSize == rhs.maxUDPPayloadSize,
+                rhs.maxDatagramFrameSize == lhs.maxDatagramFrameSize,
+                lhs.initialPacketSize == rhs.initialPacketSize,
+                lhs.keepaliveCount == rhs.keepaliveCount,
+                lhs.ackDelaySize == rhs.ackDelaySize,
+                lhs.maxPathsPerInterface == rhs.maxPathsPerInterface,
+                lhs.keyIndex == rhs.keyIndex,
+                lhs.pqtlsMode == rhs.pqtlsMode,
+                lhs.pmtud == rhs.pmtud,
+                lhs.pmtudIgnoreCost == rhs.pmtudIgnoreCost,
+                lhs.pmtudForNonTransport == rhs.pmtudForNonTransport,
+                lhs.retry == rhs.retry,
+                lhs.forceVersionNegotiation == rhs.forceVersionNegotiation,
+                lhs.datagramEnableFlowID == rhs.datagramEnableFlowID,
+                lhs.datagramQuarterStreamID == rhs.datagramQuarterStreamID,
+                lhs.datagramContextID == rhs.datagramContextID,
+                lhs.disableECNEcho == rhs.disableECNEcho,
+                lhs.trustCerts == rhs.trustCerts,
+                lhs.addH3ALPN == rhs.addH3ALPN,
+                lhs.useSwiftTLS == rhs.useSwiftTLS,
+                lhs.useX25519 == rhs.useX25519,
+                lhs.migrationForNonTransport == rhs.migrationForNonTransport,
+                lhs.isSpeculativeAttempt == rhs.isSpeculativeAttempt,
+                lhs.disableSpinBit == rhs.disableSpinBit,
+                lhs.peerParametersOverriden == rhs.peerParametersOverriden,
+                lhs.probeSimultaneously == rhs.probeSimultaneously,
+                lhs.phoneCallRelayOptimization == rhs.phoneCallRelayOptimization,
+                lhs.ignorePathErrors == rhs.ignorePathErrors,
+                lhs.multipathService == rhs.multipathService,
+                lhs.migrationPTOThreshold == rhs.migrationPTOThreshold,
+                lhs.migrationKeepaliveThreshold == rhs.migrationKeepaliveThreshold,
+                lhs.fallbackThreshold == rhs.fallbackThreshold,
+                lhs.ignoreLinkQuality == rhs.ignoreLinkQuality,
+                lhs.setupPlaceholder == rhs.setupPlaceholder,
+                lhs.pathRecoveryTimeout == rhs.pathRecoveryTimeout,
+                lhs.disableAutomaticNewConnectionIDs == rhs.disableAutomaticNewConnectionIDs,
+                lhs.testSendingShortPackets == rhs.testSendingShortPackets,
+                lhs.supportWebTransport == rhs.supportWebTransport,
+                lhs.supportResetStreamAt == rhs.supportResetStreamAt,
+                lhs.resendRejectedEarlyDataAutomatically == rhs.resendRejectedEarlyDataAutomatically,
+                lhs.enablePacing == rhs.enablePacing,
+                lhs.forceUnsupportedClientVersion == rhs.forceUnsupportedClientVersion
+            else {
+                return false
             }
-            return false
+            return true
         }
 
         #if !NETWORK_STANDALONE
@@ -739,9 +819,9 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         var getRemoteMaxStreamsBidirectionalHandler: QUICMetadataGetterHandler?
         var getRemoteMaxStreamsUnidirectionalHandler: QUICMetadataGetterHandler?
         var closeWithErrorHandler: QUICMetadataSetterHandler?
-        var getPeerIdleTimeoutHandler: QUICMetadataGetterHandler?
-        var setKeepaliveHandler: QUICMetadata16SetterHandler?
-        var getKeepaliveHandler: QUICMetadata16GetterHandler?
+        var getPeerIdleTimeoutHandler: QUICMetadataDurationGetterHandler?
+        var setKeepaliveHandler: QUICMetadataKeepaliveSetterHandler?
+        var getKeepaliveHandler: QUICMetadataKeepaliveGetterHandler?
         var injectPacketHandler: QUICMetadataInjectPacketHandler?
         var setApplicationResultHandler: QUICMetadataBoolSetterHandler?
         var getApplicationResultHandler: QUICMetadataGetApplicationResultHandler?
@@ -850,7 +930,8 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             }
         }
 
-        public func setKeepalive(keepAlive: UInt16) {
+        /// Set the keepalive interval, or pass `nil` to use the default interval.
+        public func setKeepalive(keepAlive: NetworkDuration?) {
             mutex.withLock { _ in
                 guard let setKeepalive = self.setKeepaliveHandler else {
                     return
@@ -954,7 +1035,7 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             }
         }
 
-        public func setKeepalive(handler: @escaping QUICMetadata16SetterHandler) {
+        public func setKeepalive(handler: QUICMetadataKeepaliveSetterHandler?) {
             mutex.withLock { _ in
                 self.setKeepaliveHandler = handler
             }
@@ -1028,25 +1109,21 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             }
         }
 
-        public func getPeerIdleTimeout() -> UInt64 {
+        public func getPeerIdleTimeout() -> NetworkDuration {
             mutex.withLock { _ in
-                var peerIdleTimeout: UInt64 = 0
                 guard let getPeerIdleTimeout = self.getPeerIdleTimeoutHandler else {
-                    return peerIdleTimeout
+                    return .zero
                 }
-                peerIdleTimeout = getPeerIdleTimeout()
-                return peerIdleTimeout
+                return getPeerIdleTimeout()
             }
         }
 
-        public func getKeepalive() -> UInt16 {
+        public func getKeepalive() -> NetworkDuration {
             mutex.withLock { _ in
-                var keepAlive: UInt16 = 0
                 guard let getKeepalive = self.getKeepaliveHandler else {
-                    return keepAlive
+                    return .zero
                 }
-                keepAlive = getKeepalive()
-                return keepAlive
+                return getKeepalive()
             }
         }
 
@@ -1098,13 +1175,13 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             }
         }
 
-        func getPeerIdleTimeout(handler: @escaping QUICMetadataGetterHandler) {
+        func getPeerIdleTimeout(handler: QUICMetadataDurationGetterHandler?) {
             mutex.withLock { _ in
                 self.getPeerIdleTimeoutHandler = handler
             }
         }
 
-        func getKeepalive(handler: @escaping QUICMetadata16GetterHandler) {
+        func getKeepalive(handler: QUICMetadataKeepaliveGetterHandler?) {
             mutex.withLock { _ in
                 self.getKeepaliveHandler = handler
             }

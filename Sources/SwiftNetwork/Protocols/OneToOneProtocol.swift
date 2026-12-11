@@ -425,6 +425,19 @@ extension OneToOneProtocolHandler where Self: ~Copyable {
         lower = .init()
     }
 
+    public mutating func replaceUpperProtocol(
+        _ upperProtocol: UpperProtocol,
+        replacing instance: InstanceIdentifier
+    ) throws(NetworkError) {
+        do { try validate(upper: instance, #function) } catch { throw NetworkError.posix(EINVAL) }
+        // A swap is destructive, so the instance is checked in release builds too, where `validate` does nothing
+        guard instance == upper.identifier else { throw NetworkError.posix(EINVAL) }
+        // With passthrough, the lower protocol was handed the old upper's linkage directly, and calls into it are made
+        // as the old upper's instance, so swapping the upper would leave both pointing at the old one
+        guard !passthroughEvents else { throw NetworkError.posix(EINVAL) }
+        upper = upperProtocol
+    }
+
     public mutating func connect(for instance: InstanceIdentifier, in eventContext: inout NetworkContext.EventContext) {
         do { try validate(upper: instance, #function) } catch { return }
         if lower.protocolIsConnected(in: &eventContext) {
@@ -536,6 +549,17 @@ extension OneToOneProtocolHandler where Self: ~Copyable {
             var snapshot = DataTransferSnapshot()
             updateDataTransferSnapshot(&snapshot)
             return .dataTransferSnapshot(snapshot)
+        #if !NETWORK_EMBEDDED
+        case .protocolMetadata:
+            var all = [AbstractProtocolMetadata]()
+            if case .protocolMetadata(let lowerMetadata) = lowerMetrics {
+                all = lowerMetadata
+            }
+            if let metadata {
+                all.append(metadata)
+            }
+            return .protocolMetadata(all)
+        #endif
         }
     }
 

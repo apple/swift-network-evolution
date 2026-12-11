@@ -404,7 +404,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         let quicFrame = try FrameResetStream(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 55)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(55))
         XCTAssertEqual(quicFrame.code, 41)
         XCTAssertEqual(quicFrame.finalSize, 33344)
         frame.finalize(success: true)
@@ -435,7 +435,7 @@ class QUICFrameTests: XCTestCase {
             0x80, 0x00, 0x82, 0x40,
         ]
         var frame = Frame(count: 7)
-        try FrameResetStream.write(frame: &frame, id: 55, code: 41, finalSize: 33344, stats: &stats)
+        try FrameResetStream.write(frame: &frame, id: QUICStreamID(55), code: 41, finalSize: 33344, stats: &stats)
         XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
         frame.finalize(success: true)
     }
@@ -445,7 +445,7 @@ class QUICFrameTests: XCTestCase {
         XCTAssertThrowsError(
             try FrameResetStream.write(
                 frame: &frame,
-                id: 55,
+                id: QUICStreamID(55),
                 code: 41,
                 finalSize: 33344,
                 stats: &stats
@@ -464,7 +464,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         let quicFrame = try FrameStopSending(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 92)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(92))
         XCTAssertEqual(quicFrame.code, 11111)
         frame.finalize(success: true)
     }
@@ -492,7 +492,7 @@ class QUICFrameTests: XCTestCase {
             0x5c, 0x6b, 0x67,
         ]
         var frame = Frame(count: expectedBytes.count)
-        try FrameStopSending.write(frame: &frame, id: 92, code: 11111, stats: &stats)
+        try FrameStopSending.write(frame: &frame, id: QUICStreamID(92), code: 11111, stats: &stats)
         XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
         frame.finalize(success: true)
     }
@@ -500,7 +500,7 @@ class QUICFrameTests: XCTestCase {
     func testStopSendingShortBuffer() throws {
         var frame = Frame(count: 4)
         XCTAssertThrowsError(
-            try FrameStopSending.write(frame: &frame, id: 92, code: 11111, stats: &stats)
+            try FrameStopSending.write(frame: &frame, id: QUICStreamID(92), code: 11111, stats: &stats)
         )
         frame.finalize(success: true)
     }
@@ -640,7 +640,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 6)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(6))
         XCTAssertEqual(quicFrame.offset, 0)
         XCTAssertEqual(quicFrame.length, 4)
         XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
@@ -656,7 +656,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 4)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(4))
         XCTAssertEqual(quicFrame.offset, 0)
         XCTAssertEqual(quicFrame.length, 0)
         XCTAssertEqual(quicFrame.isFinal, false)
@@ -690,7 +690,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 6)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(6))
         XCTAssertEqual(quicFrame.offset, 0)
         XCTAssertEqual(quicFrame.length, 4)
         XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
@@ -706,7 +706,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 4)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(4))
         XCTAssertEqual(quicFrame.offset, 0)
         XCTAssertEqual(quicFrame.length, 0)
         XCTAssertEqual(quicFrame.isFinal, true)
@@ -741,7 +741,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 6)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(6))
         XCTAssertEqual(quicFrame.offset, 0)
         XCTAssertEqual(quicFrame.length, 4)
         XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
@@ -758,7 +758,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 4)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(4))
         XCTAssertEqual(quicFrame.offset, 0)
         XCTAssertEqual(quicFrame.length, 0)
         XCTAssertEqual(quicFrame.isFinal, false)
@@ -917,7 +917,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 6)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(6))
         XCTAssertEqual(quicFrame.offset, 0)
         XCTAssertEqual(quicFrame.length, 4)
         XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
@@ -934,7 +934,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 4)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(4))
         XCTAssertEqual(quicFrame.offset, 0)
         XCTAssertEqual(quicFrame.length, 0)
         XCTAssertEqual(quicFrame.isFinal, true)
@@ -1112,7 +1112,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 6)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(6))
         XCTAssertEqual(quicFrame.offset, 10)
         XCTAssertEqual(quicFrame.length, 4)
         XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
@@ -1129,7 +1129,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 4)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(4))
         XCTAssertEqual(quicFrame.offset, 10)
         XCTAssertEqual(quicFrame.length, 0)
         XCTAssertEqual(quicFrame.isFinal, false)
@@ -1165,7 +1165,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 6)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(6))
         XCTAssertEqual(quicFrame.offset, 10)
         XCTAssertEqual(quicFrame.length, 4)
         XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
@@ -1182,7 +1182,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 4)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(4))
         XCTAssertEqual(quicFrame.offset, 10)
         XCTAssertEqual(quicFrame.length, 0)
         XCTAssertEqual(quicFrame.isFinal, true)
@@ -1219,7 +1219,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 6)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(6))
         XCTAssertEqual(quicFrame.offset, 10)
         XCTAssertEqual(quicFrame.length, 4)
         XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
@@ -1236,7 +1236,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 4)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(4))
         XCTAssertEqual(quicFrame.offset, 1)
         XCTAssertEqual(quicFrame.length, 0)
         quicFrame.frame.finalize(success: true)
@@ -1674,7 +1674,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 6)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(6))
         XCTAssertEqual(quicFrame.offset, 10)
         XCTAssertEqual(quicFrame.length, 4)
         XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
@@ -1691,7 +1691,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         var quicFrame = try FrameStreamReceived(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 4)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(4))
         XCTAssertEqual(quicFrame.offset, 1)
         XCTAssertEqual(quicFrame.length, 0)
         quicFrame.frame.finalize(success: true)
@@ -2035,7 +2035,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         let quicFrame = try FrameMaxStreamData(frame: &frame)
-        XCTAssertEqual(quicFrame.id, 333)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(333))
         XCTAssertEqual(quicFrame.max, 1_987_573)
         frame.finalize(success: true)
     }
@@ -2063,14 +2063,14 @@ class QUICFrameTests: XCTestCase {
             0x80, 0x1e, 0x53, 0xf5,
         ]
         var frame = Frame(count: expectedBytes.count)
-        try FrameMaxStreamData.write(frame: &frame, id: 333, max: 1_987_573)
+        try FrameMaxStreamData.write(frame: &frame, id: QUICStreamID(333), max: 1_987_573)
         XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
         frame.finalize(success: true)
     }
 
     func testMaxStreamDataShortBuffer() throws {
         var frame = Frame(count: 6)
-        XCTAssertThrowsError(try FrameMaxStreamData.write(frame: &frame, id: 333, max: 1_987_573))
+        XCTAssertThrowsError(try FrameMaxStreamData.write(frame: &frame, id: QUICStreamID(333), max: 1_987_573))
         frame.finalize(success: true)
     }
 
@@ -2194,7 +2194,7 @@ class QUICFrameTests: XCTestCase {
         ]
         var frame = Frame(copyBuffer: bytes)
         let quicFrame = try FrameStreamDataBlocked(frame: &frame, stats: &stats)
-        XCTAssertEqual(quicFrame.id, 92)
+        XCTAssertEqual(quicFrame.id, QUICStreamID(92))
         XCTAssertEqual(quicFrame.limit, 8_883_883)
         frame.finalize(success: true)
     }
@@ -2222,7 +2222,7 @@ class QUICFrameTests: XCTestCase {
             0x80, 0x87, 0x8e, 0xab,
         ]
         var frame = Frame(count: expectedBytes.count)
-        try FrameStreamDataBlocked.write(frame: &frame, id: 92, limit: 8_883_883, stats: &stats)
+        try FrameStreamDataBlocked.write(frame: &frame, id: QUICStreamID(92), limit: 8_883_883, stats: &stats)
         XCTAssertTrue(frame.allBytesCopy!.elementsEqual(expectedBytes))
         frame.finalize(success: true)
     }
@@ -2230,7 +2230,7 @@ class QUICFrameTests: XCTestCase {
     func testStreamDataBlockedShortBuffer() throws {
         var frame = Frame(count: 6)
         XCTAssertThrowsError(
-            try FrameStreamDataBlocked.write(frame: &frame, id: 92, limit: 8_883_883, stats: &stats)
+            try FrameStreamDataBlocked.write(frame: &frame, id: QUICStreamID(92), limit: 8_883_883, stats: &stats)
         )
         frame.finalize(success: true)
     }
@@ -2738,7 +2738,7 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: false,
+                useQuarterStreamID: false,
                 useContextID: false,
                 connection: connection,
                 stats: &connection.stats,
@@ -2761,7 +2761,7 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: false,
+                useQuarterStreamID: false,
                 useContextID: false,
                 connection: connection,
                 stats: &connection.stats,
@@ -2786,14 +2786,14 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: true,
+                useQuarterStreamID: true,
                 useContextID: false,
                 connection: connection,
                 stats: &connection.stats,
                 in: &connection.context.eventContext
             )
             XCTAssertEqual(quicFrame.contextID, nil)
-            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.flowID?.value, 77)
             XCTAssertEqual(quicFrame.length, 4)
             XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
             quicFrame.frame.finalize(success: true)
@@ -2810,14 +2810,14 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: true,
+                useQuarterStreamID: true,
                 useContextID: false,
                 connection: connection,
                 stats: &connection.stats,
                 in: &connection.context.eventContext
             )
             XCTAssertEqual(quicFrame.contextID, nil)
-            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.flowID?.value, 77)
             XCTAssertEqual(quicFrame.length, 0)
             XCTAssertEqual(quicFrame.data, [])
             quicFrame.frame.finalize(success: true)
@@ -2835,7 +2835,7 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: false,
+                useQuarterStreamID: false,
                 useContextID: true,
                 connection: connection,
                 stats: &connection.stats,
@@ -2859,7 +2859,7 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: false,
+                useQuarterStreamID: false,
                 useContextID: true,
                 connection: connection,
                 stats: &connection.stats,
@@ -2885,14 +2885,14 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: true,
+                useQuarterStreamID: true,
                 useContextID: true,
                 connection: connection,
                 stats: &connection.stats,
                 in: &connection.context.eventContext
             )
             XCTAssertEqual(quicFrame.contextID, 13)
-            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.flowID?.value, 77)
             XCTAssertEqual(quicFrame.length, 4)
             XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
             quicFrame.frame.finalize(success: true)
@@ -2910,14 +2910,14 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: true,
+                useQuarterStreamID: true,
                 useContextID: true,
                 connection: connection,
                 stats: &connection.stats,
                 in: &connection.context.eventContext
             )
             XCTAssertEqual(quicFrame.contextID, 13)
-            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.flowID?.value, 77)
             XCTAssertEqual(quicFrame.length, 0)
             XCTAssertEqual(quicFrame.data, [])
             quicFrame.frame.finalize(success: true)
@@ -2938,7 +2938,7 @@ class QUICFrameTests: XCTestCase {
                 }
                 _ = try FrameDatagram(
                     frame: &frame,
-                    useFlowID: true,
+                    useQuarterStreamID: true,
                     useContextID: true,
                     connection: connection,
                     stats: &connection.stats,
@@ -2948,6 +2948,112 @@ class QUICFrameTests: XCTestCase {
             }
         } catch {
             // Expect error
+        }
+    }
+
+    // `FrameDatagram` is noncopyable, so it cannot go through `XCTAssertThrowsError`.
+    private func assertDatagramFlowIDParseFails(
+        _ bytes: [UInt8],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        connection.context.onQueue {
+            var frame = Frame(copyBuffer: bytes)
+            defer { frame.finalize(success: true) }
+            do {
+                var quicFrame = try FrameDatagram(
+                    frame: &frame,
+                    useQuarterStreamID: true,
+                    useContextID: false,
+                    connection: connection,
+                    stats: &connection.stats,
+                    in: &connection.context.eventContext
+                )
+                quicFrame.frame.finalize(success: true)
+                XCTFail("Parsed \(bytes) instead of throwing", file: file, line: line)
+            } catch {
+                // Expect error
+            }
+        }
+    }
+
+    // The Length of a DATAGRAM frame covers the flow ID, so a Length shorter than the flow ID is
+    // malformed rather than a negative-length datagram.
+    func testDatagramFlowIDLongerThanLength() {
+        assertDatagramFlowIDParseFails([0x31, 0x00, 0x40, 0x4d, 0xaa])
+        assertDatagramFlowIDParseFails([0x31, 0x01, 0x40, 0x4d, 0xaa])
+    }
+
+    func testDatagramFlowIDWithLength() throws {
+        try connection.context.onQueue {
+            let bytes: [UInt8] = [
+                0x31, 0x03,
+                0x40, 0x4d,
+                0xaa,
+                0x01,
+            ]
+            var frame = Frame(copyBuffer: bytes)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useQuarterStreamID: true,
+                useContextID: false,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.flowID?.value, 77)
+            XCTAssertEqual(quicFrame.length, 1)
+            XCTAssertEqual(quicFrame.data, [0xaa])
+            XCTAssertEqual(frame.unclaimedLength, 1)
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
+    }
+
+    // RFC 9297, Section 2.1: the largest legal Quarter Stream ID is 2^60-1.
+    func testDatagramQuarterStreamIDLimit() throws {
+        try connection.context.onQueue {
+            let largest: [UInt8] = [0x30, 0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xaa]
+            var frame = Frame(copyBuffer: largest)
+            var quicFrame = try FrameDatagram(
+                frame: &frame,
+                useQuarterStreamID: true,
+                useContextID: false,
+                connection: connection,
+                stats: &connection.stats,
+                in: &connection.context.eventContext
+            )
+            XCTAssertEqual(quicFrame.flowID?.value, (1 << 60) - 1)
+            XCTAssertEqual(quicFrame.data, [0xaa])
+            quicFrame.frame.finalize(success: true)
+            frame.finalize(success: true)
+        }
+
+        assertDatagramFlowIDParseFails([0x30, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa])
+    }
+
+    // RFC 9297, Section 2.1: a Quarter Stream ID is at most 2^60-1.
+    func testDatagramFlowIDRange() {
+        XCTAssertEqual(QUICDatagramFlowID.maxValid, (1 << 60) - 1)
+        XCTAssertEqual(QUICDatagramFlowID(0)?.value, 0)
+        XCTAssertEqual(QUICDatagramFlowID(QUICDatagramFlowID.maxValid)?.value, QUICDatagramFlowID.maxValid)
+        XCTAssertNil(QUICDatagramFlowID(QUICDatagramFlowID.maxValid + 1))
+    }
+
+    // Only client-initiated bidirectional streams have a Quarter Stream ID.
+    func testDatagramFlowIDFromAssociatedStreamID() throws {
+        let expected: [(streamID: UInt64, flowID: UInt64?)] = [
+            (0, 0),
+            (8, 2),
+            (QUICStreamID.maxValid - 3, QUICDatagramFlowID.maxValid),
+            (1, nil),
+            (2, nil),
+            (3, nil),
+            (6, nil),
+        ]
+        for (rawStreamID, flowID) in expected {
+            let streamID = try XCTUnwrap(QUICStreamID(rawStreamID))
+            XCTAssertEqual(QUICDatagramFlowID(associatedStreamID: streamID)?.value, flowID, "\(rawStreamID)")
         }
     }
 
@@ -3015,7 +3121,7 @@ class QUICFrameTests: XCTestCase {
         try FrameDatagram.write(
             frame: &frame,
             hasLength: false,
-            flowID: 77,
+            flowID: QUICDatagramFlowID(77),
             contextID: nil,
             data: sendData,
             stats: &stats
@@ -3039,7 +3145,7 @@ class QUICFrameTests: XCTestCase {
         try FrameDatagram.write(
             frame: &frame,
             hasLength: false,
-            flowID: 77,
+            flowID: QUICDatagramFlowID(77),
             contextID: nil,
             data: sendData,
             stats: &stats
@@ -3116,7 +3222,7 @@ class QUICFrameTests: XCTestCase {
         try FrameDatagram.write(
             frame: &frame,
             hasLength: false,
-            flowID: 77,
+            flowID: QUICDatagramFlowID(77),
             contextID: 13,
             data: sendData,
             stats: &stats
@@ -3141,7 +3247,7 @@ class QUICFrameTests: XCTestCase {
         try FrameDatagram.write(
             frame: &frame,
             hasLength: false,
-            flowID: 77,
+            flowID: QUICDatagramFlowID(77),
             contextID: 13,
             data: sendData,
             stats: &stats
@@ -3182,7 +3288,7 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: false,
+                useQuarterStreamID: false,
                 useContextID: false,
                 connection: connection,
                 stats: &connection.stats,
@@ -3206,7 +3312,7 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: false,
+                useQuarterStreamID: false,
                 useContextID: false,
                 connection: connection,
                 stats: &connection.stats,
@@ -3232,14 +3338,14 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: true,
+                useQuarterStreamID: true,
                 useContextID: false,
                 connection: connection,
                 stats: &connection.stats,
                 in: &connection.context.eventContext
             )
             XCTAssertEqual(quicFrame.contextID, nil)
-            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.flowID?.value, 77)
             XCTAssertEqual(quicFrame.length, 4)
             XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
             quicFrame.frame.finalize(success: true)
@@ -3257,14 +3363,14 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: true,
+                useQuarterStreamID: true,
                 useContextID: false,
                 connection: connection,
                 stats: &connection.stats,
                 in: &connection.context.eventContext
             )
             XCTAssertEqual(quicFrame.contextID, nil)
-            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.flowID?.value, 77)
             XCTAssertEqual(quicFrame.length, 0)
             XCTAssertEqual(quicFrame.data, [])
             quicFrame.frame.finalize(success: true)
@@ -3283,7 +3389,7 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: false,
+                useQuarterStreamID: false,
                 useContextID: true,
                 connection: connection,
                 stats: &connection.stats,
@@ -3308,7 +3414,7 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: false,
+                useQuarterStreamID: false,
                 useContextID: true,
                 connection: connection,
                 stats: &connection.stats,
@@ -3335,14 +3441,14 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: true,
+                useQuarterStreamID: true,
                 useContextID: true,
                 connection: connection,
                 stats: &connection.stats,
                 in: &connection.context.eventContext
             )
             XCTAssertEqual(quicFrame.contextID, 13)
-            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.flowID?.value, 77)
             XCTAssertEqual(quicFrame.length, 4)
             XCTAssertEqual(quicFrame.data, [0xaa, 0xbb, 0xcc, 0x44])
             quicFrame.frame.finalize(success: true)
@@ -3361,14 +3467,14 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: true,
+                useQuarterStreamID: true,
                 useContextID: true,
                 connection: connection,
                 stats: &connection.stats,
                 in: &connection.context.eventContext
             )
             XCTAssertEqual(quicFrame.contextID, 13)
-            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.flowID?.value, 77)
             XCTAssertEqual(quicFrame.length, 0)
             XCTAssertEqual(quicFrame.data, [])
             quicFrame.frame.finalize(success: true)
@@ -3390,7 +3496,7 @@ class QUICFrameTests: XCTestCase {
                 }
                 _ = try FrameDatagram(
                     frame: &frame,
-                    useFlowID: true,
+                    useQuarterStreamID: true,
                     useContextID: true,
                     connection: connection,
                     stats: &connection.stats,
@@ -3470,7 +3576,7 @@ class QUICFrameTests: XCTestCase {
         try FrameDatagram.write(
             frame: &frame,
             hasLength: true,
-            flowID: 77,
+            flowID: QUICDatagramFlowID(77),
             contextID: nil,
             data: sendData,
             stats: &stats
@@ -3495,7 +3601,7 @@ class QUICFrameTests: XCTestCase {
         try FrameDatagram.write(
             frame: &frame,
             hasLength: true,
-            flowID: 77,
+            flowID: QUICDatagramFlowID(77),
             contextID: nil,
             data: sendData,
             stats: &stats
@@ -3573,7 +3679,7 @@ class QUICFrameTests: XCTestCase {
         try FrameDatagram.write(
             frame: &frame,
             hasLength: true,
-            flowID: 77,
+            flowID: QUICDatagramFlowID(77),
             contextID: 13,
             data: sendData,
             stats: &stats
@@ -3599,7 +3705,7 @@ class QUICFrameTests: XCTestCase {
         try FrameDatagram.write(
             frame: &frame,
             hasLength: true,
-            flowID: 77,
+            flowID: QUICDatagramFlowID(77),
             contextID: 13,
             data: sendData,
             stats: &stats
@@ -3644,14 +3750,14 @@ class QUICFrameTests: XCTestCase {
             var frame = Frame(copyBuffer: bytes)
             var quicFrame = try FrameDatagram(
                 frame: &frame,
-                useFlowID: true,
+                useQuarterStreamID: true,
                 useContextID: true,
                 connection: connection,
                 stats: &connection.stats,
                 in: &connection.context.eventContext
             )
 
-            XCTAssertEqual(quicFrame.flowID, 77)
+            XCTAssertEqual(quicFrame.flowID?.value, 77)
             XCTAssertEqual(quicFrame.contextID, 13)
             XCTAssertEqual(quicFrame.length, 8)
             XCTAssertEqual(quicFrame.data, data)
@@ -3684,7 +3790,7 @@ class QUICFrameTests: XCTestCase {
                 // Ask to parse flow ID and context ID, even though the length doesn't allow for them
                 var quicFrame = try FrameDatagram(
                     frame: &frame,
-                    useFlowID: true,
+                    useQuarterStreamID: true,
                     useContextID: false,
                     connection: connection,
                     stats: &connection.stats,
@@ -3723,7 +3829,7 @@ class QUICFrameTests: XCTestCase {
                 }
                 var quicFrame = try FrameDatagram(
                     frame: &frame,
-                    useFlowID: useFlowID,
+                    useQuarterStreamID: useFlowID,
                     useContextID: false,
                     connection: connection,
                     stats: &connection.stats,
@@ -3799,12 +3905,12 @@ class QUICFrameTests: XCTestCase {
 
         XCTAssertTrue(
             QUICFrame.resetStream(
-                frame: FrameResetStream(id: 1, code: 2, finalSize: 3)
+                frame: FrameResetStream(id: QUICStreamID(1), code: 2, finalSize: 3)
             ).isAckEliciting
         )
 
         XCTAssertTrue(
-            QUICFrame.stopSending(frame: FrameStopSending(id: 1, code: 2)).isAckEliciting
+            QUICFrame.stopSending(frame: FrameStopSending(id: QUICStreamID(1), code: 2)).isAckEliciting
         )
         XCTAssertTrue(
             QUICFrame.crypto(
@@ -3821,7 +3927,7 @@ class QUICFrameTests: XCTestCase {
         )
 
         XCTAssertTrue(
-            QUICFrame.stream(frame: FrameStreamReceived(id: 0, offset: 0, data: [])).isAckEliciting
+            QUICFrame.stream(frame: FrameStreamReceived(id: QUICStreamID(0), offset: 0, data: [])).isAckEliciting
         )
 
         XCTAssertTrue(
@@ -3830,7 +3936,7 @@ class QUICFrameTests: XCTestCase {
 
         XCTAssertTrue(
             QUICFrame.maxStreamData(
-                frame: FrameMaxStreamData(id: 42, max: 4200)
+                frame: FrameMaxStreamData(id: QUICStreamID(42), max: 4200)
             ).isAckEliciting
         )
 
@@ -3852,7 +3958,7 @@ class QUICFrameTests: XCTestCase {
 
         XCTAssertTrue(
             QUICFrame.streamDataBlocked(
-                frame: FrameStreamDataBlocked(id: 0, limit: 20000)
+                frame: FrameStreamDataBlocked(id: QUICStreamID(0), limit: 20000)
             ).isAckEliciting
         )
 

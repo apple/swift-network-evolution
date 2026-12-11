@@ -1141,6 +1141,230 @@ final class SwiftNetworkIPTests: NetTestCase {
         wait(for: [expectation], timeout: 10.0)
     }
 
+    func testIPv4FollowsAPathItIsGiven() {
+        // The path starts with room for the whole payload, so nothing is fragmented. After a path with an MTU of 40
+        // is given to the flow, the same payload is sent in two fragments.
+        let payload = [UInt8](1...29)
+        let parameters = Parameters()
+        let expectation = XCTestExpectation()
+        let context = parameters.context
+        context.async {
+            defer { expectation.fulfill() }
+            func makePath(mtu: Int) -> PathProperties {
+                var path = PathProperties(parameters: parameters)
+                path.directInterface = Interface(index: 1, name: "lo0", type: .loopback, subtype: .other, mtu: mtu)
+                path.effectiveMTU = UInt32(mtu)
+                return path
+            }
+            let path = makePath(mtu: 1500)
+
+            let storage = TestNetworkProtocolStorage(context: context)
+            let (ipUpper, ipLower) = storage.createTestIPInstance()
+            let ipOptions = IPProtocol.options()
+            ipOptions.flags = IPProtocol.IPOptions.Flags(rawValue: ipOptions.flags.rawValue)
+                .union(.fragmentationEnabledOverridden)
+                .union(.fragmentationEnabled)
+            ipOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 2)
+            ipOptions.setProtocolInstance(ipUpper.identifier)
+            parameters.defaultStack.internet = .ip(ipOptions)
+            let udpOptions = UDPProtocol.options()
+            udpOptions.noMetadata = true
+            udpOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
+            parameters.defaultStack.transport = .udp(udpOptions)
+
+            let localEndpoint = Endpoint(address: IPv4Address(SwiftNetworkIPTests.localIPv4Address)!, port: 0)
+            let remoteEndpoint = Endpoint(address: IPv4Address(SwiftNetworkIPTests.remoteIPv4Address)!, port: 0)
+            let (upperHarness, upperHarnessLinkage) = storage.createDatagramUpperHarness(
+                identifier: "Client",
+                local: localEndpoint,
+                remote: remoteEndpoint,
+                parameters: parameters,
+                path: path,
+                context: parameters.context
+            )
+            let (lowerHarness, lowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Client",
+                context: parameters.context
+            )
+            do {
+                try upperHarnessLinkage.invokeAttachLowerProtocol(
+                    ipLower,
+                    remote: remoteEndpoint,
+                    local: localEndpoint,
+                    parameters: parameters,
+                    path: path
+                )
+                try ipUpper.invokeAttachLowerProtocol(
+                    lowerHarnessLinkage,
+                    remote: remoteEndpoint,
+                    local: localEndpoint,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTFail("Failed to attach IP: \(error)")
+                return
+            }
+            upperHarness.start { connected in XCTAssertTrue(connected) }
+
+            _ = upperHarness.write(payload)
+            var whole: [[UInt8]] = []
+            while lowerHarness.hasOutboundPackets {
+                if let packet = lowerHarness.extractLastOutboundPacket() { whole.append(packet) }
+            }
+            XCTAssertEqual(whole.count, 1, "The payload fits the first path")
+
+            upperHarness.invokeApplicationEvent(.pathUpdated(makePath(mtu: 40)))
+            _ = upperHarness.write(payload)
+            var fragments: [[UInt8]] = []
+            while lowerHarness.hasOutboundPackets {
+                if let packet = lowerHarness.extractLastOutboundPacket() { fragments.append(packet) }
+            }
+            XCTAssertEqual(fragments.count, 2, "The payload no longer fits")
+
+            upperHarness.stop()
+            upperHarness.teardown()
+        }
+        wait(for: [expectation], timeout: 10.0)
+    }
+
+    /// A protocol asks for more than a packet holds on this path, and then uses only a part of what it asked for that fits.
+    /// When the protocol below can give a frame as big as was asked for, the datagram is sent in that frame as it is.
+    /// When it cannot, IP makes a frame of its own and fragments it into frames from the protocol below, which cannot
+    /// send a frame it did not allocate.
+    private func sendLessThanRequested(
+        localAddress: Endpoint,
+        remoteAddress: Endpoint,
+        lowerMaximumOutputSize: Int,
+        expectFragmented: Bool,
+        expectedHeaderLength: Int
+    ) {
+        let payload = [UInt8](1...20)
+        let parameters = Parameters()
+        let expectation = XCTestExpectation()
+        let context = parameters.context
+        context.async {
+            defer { expectation.fulfill() }
+            var path = PathProperties(parameters: parameters)
+            path.directInterface = Interface(index: 1, name: "lo0", type: .loopback, subtype: .other, mtu: 100)
+            path.effectiveMTU = 100
+
+            let storage = TestNetworkProtocolStorage(context: context)
+            let (ipUpper, ipLower) = storage.createTestIPInstance()
+            let ipOptions = IPProtocol.options()
+            ipOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 2)
+            ipOptions.setProtocolInstance(ipUpper.identifier)
+            parameters.defaultStack.internet = .ip(ipOptions)
+            let udpOptions = UDPProtocol.options()
+            udpOptions.noMetadata = true
+            udpOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
+            parameters.defaultStack.transport = .udp(udpOptions)
+
+            let (upperHarness, upperHarnessLinkage) = storage.createDatagramUpperHarness(
+                identifier: "Client",
+                local: localAddress,
+                remote: remoteAddress,
+                parameters: parameters,
+                path: path,
+                context: parameters.context
+            )
+            let (lowerHarness, lowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Client",
+                context: parameters.context
+            )
+            lowerHarness.maximumOutputSize = lowerMaximumOutputSize
+            do {
+                try upperHarnessLinkage.invokeAttachLowerProtocol(
+                    ipLower,
+                    remote: remoteAddress,
+                    local: localAddress,
+                    parameters: parameters,
+                    path: path
+                )
+                try ipUpper.invokeAttachLowerProtocol(
+                    lowerHarnessLinkage,
+                    remote: remoteAddress,
+                    local: localAddress,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTFail("Failed to attach IP: \(error)")
+                return
+            }
+            upperHarness.start { connected in XCTAssertTrue(connected) }
+
+            _ = upperHarness.write(payload, requestingSize: 200)
+            var packets: [[UInt8]] = []
+            while lowerHarness.hasOutboundPackets {
+                if let packet = lowerHarness.extractLastOutboundPacket() { packets.append(packet) }
+            }
+            XCTAssertEqual(packets.count, 1, "The datagram is sent")
+            XCTAssertEqual(packets.first?.count, expectedHeaderLength + payload.count)
+            XCTAssertEqual(packets.first.map { Array($0.suffix(payload.count)) }, payload)
+            if let packet = packets.first, packet.count > 6, packet[0] >> 4 == 4 {
+                // IPv4: a datagram that is sent as it is has Don't Fragment set, and a fragment does not
+                XCTAssertEqual(packet[6] & 0x40 != 0, !expectFragmented)
+            }
+            // The frame the protocol below could not give is given back, and the fragment is one it gives
+            XCTAssertEqual(lowerHarness.allocatedFrameCount, expectFragmented ? 2 : 1)
+
+            upperHarness.stop()
+            upperHarness.teardown()
+        }
+        wait(for: [expectation], timeout: 10.0)
+    }
+
+    private static let ipv4Endpoints = (
+        local: Endpoint(address: IPv4Address(SwiftNetworkIPTests.localIPv4Address)!, port: 0),
+        remote: Endpoint(address: IPv4Address(SwiftNetworkIPTests.remoteIPv4Address)!, port: 0)
+    )
+    private static let ipv6Endpoints = (
+        local: Endpoint(address: IPv6Address(SwiftNetworkIPTests.localIPv6Address)!, port: 0),
+        remote: Endpoint(address: IPv6Address(SwiftNetworkIPTests.remoteIPv6Address)!, port: 0)
+    )
+
+    func testIPv4UsesTheFrameFromBelowForARequestBiggerThanAPacketWhenItCanGiveOne() {
+        sendLessThanRequested(
+            localAddress: Self.ipv4Endpoints.local,
+            remoteAddress: Self.ipv4Endpoints.remote,
+            lowerMaximumOutputSize: 1500,
+            expectFragmented: false,
+            expectedHeaderLength: 20
+        )
+    }
+
+    func testIPv6UsesTheFrameFromBelowForARequestBiggerThanAPacketWhenItCanGiveOne() {
+        sendLessThanRequested(
+            localAddress: Self.ipv6Endpoints.local,
+            remoteAddress: Self.ipv6Endpoints.remote,
+            lowerMaximumOutputSize: 1500,
+            expectFragmented: false,
+            expectedHeaderLength: 40
+        )
+    }
+
+    func testIPv4MakesAFrameWhenTheOneFromBelowIsTooSmallAndSendsItInFramesFromBelow() {
+        sendLessThanRequested(
+            localAddress: Self.ipv4Endpoints.local,
+            remoteAddress: Self.ipv4Endpoints.remote,
+            lowerMaximumOutputSize: 100,
+            expectFragmented: true,
+            expectedHeaderLength: 20
+        )
+    }
+
+    func testIPv6MakesAFrameWhenTheOneFromBelowIsTooSmallAndSendsItInFramesFromBelow() {
+        // The IPv6 header, and the fragment extension header the datagram is sent with
+        sendLessThanRequested(
+            localAddress: Self.ipv6Endpoints.local,
+            remoteAddress: Self.ipv6Endpoints.remote,
+            lowerMaximumOutputSize: 100,
+            expectFragmented: true,
+            expectedHeaderLength: 48
+        )
+    }
+
     func testIPv6OutboundFragmentation() {
         // Send a 29-byte payload on a path with MTU set to 64 and fragmentation enabled.
         // IPv6 base header is 40 bytes, Fragment Extension Header is 8 bytes (total overhead = 48).
