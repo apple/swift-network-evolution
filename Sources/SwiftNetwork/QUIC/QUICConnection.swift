@@ -770,7 +770,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             // believes that the network path and peer both support the size that it chooses
             let requestedInitialPacketSize = Int(quicConnectionOptions.initialPacketSize)
             if requestedInitialPacketSize > 0 {
-                initialMSS = requestedInitialPacketSize
+                // A requested size is used only as far as the path carries it: an Initial larger than the
+                // path's MTU allows is dropped, and the handshake never completes
+                initialMSS = pathPropertiesMTU > 0 ? min(requestedInitialPacketSize, initialMSS) : requestedInitialPacketSize
             }
 
             pacingEnabled = quicConnectionOptions.enablePacing
