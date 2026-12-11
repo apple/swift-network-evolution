@@ -2582,6 +2582,16 @@ struct FrameNewConnectionID: QUICFrameProtocol {
                 )
             )
         }
+        // RFC 9000, Section 19.15: "Receiving a value in the Retire Prior To field that is greater
+        // than that in the Sequence Number field MUST be treated as a connection error of type
+        // FRAME_ENCODING_ERROR."
+        guard retirePriorToSequence <= sequence else {
+            throw QUICError.frameParse(
+                FrameParseError.invalidValue(
+                    "Retire Prior To \(retirePriorToSequence) greater than Sequence Number \(sequence)"
+                )
+            )
+        }
 
         // N.B.: size of tokenBuffer is guaranteed to be correct.
         self.connectionID = QUICConnectionID(storage: connectionIDStorage, size: Int(cidLength))

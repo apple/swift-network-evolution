@@ -400,6 +400,85 @@ struct QUICConnectionIDList: Sequence, IteratorProtocol {
     }
 }
 
+// Tracks which sequence numbers the peer has used for its connection IDs. The peer must number
+// them consecutively (RFC 9000, Section 5.1.1), so rather than storing every number, this keeps
+// `contiguousEnd`, below which every number has been received, plus the few that arrived ahead of
+// a missing one. A gap appears only when a NEW_CONNECTION_ID frame is lost or reordered. It closes
+// when the frame is resent, or when the peer's Retire Prior To moves past it.
+@available(Network 0.1.0, *)
+struct ReceivedConnectionIDSequenceNumbers: ~Copyable {
+    // Every sequence number below this has been received or is below the largest Retire Prior To.
+    // It starts at 1 because sequence 0 is the connection ID from the handshake.
+    private(set) var contiguousEnd: UInt64 = 1
+
+    // Numbers above `contiguousEnd` that arrived before a lower one, in no particular order
+    private(set) var outOfOrder = NetworkUniqueArray<UInt64>()
+
+    func contains(_ sequenceNumber: UInt64) -> Bool {
+        if sequenceNumber < contiguousEnd {
+            return true
+        }
+        for index in 0..<outOfOrder.count where outOfOrder[index] == sequenceNumber {
+            return true
+        }
+        return false
+    }
+
+    // Records `sequenceNumber`. Returns false without recording it if it would put more than
+    // `maximumOutOfOrder` numbers in `outOfOrder`.
+    mutating func insert(_ sequenceNumber: UInt64, maximumOutOfOrder: Int) -> Bool {
+        guard !contains(sequenceNumber) else {
+            return true
+        }
+        guard sequenceNumber == contiguousEnd else {
+            guard outOfOrder.count < maximumOutOfOrder else {
+                return false
+            }
+            outOfOrder.append(sequenceNumber)
+            return true
+        }
+        contiguousEnd += 1
+        moveContiguousEndPastEarlyArrivals()
+        return true
+    }
+
+    // Treats every number below `retirePriorTo` as received. The peer has asked us to retire those
+    // CIDs, so it may never resend a lost frame for one of them, and a gap left there would never
+    // close. The caller retires a CID below Retire Prior To as soon as its frame arrives, without
+    // consulting this set.
+    mutating func advance(to retirePriorTo: UInt64) {
+        guard retirePriorTo > contiguousEnd else {
+            return
+        }
+        contiguousEnd = retirePriorTo
+        var index = 0
+        while index < outOfOrder.count {
+            if outOfOrder[index] < contiguousEnd {
+                outOfOrder.swapAt(index, outOfOrder.count - 1)
+                _ = outOfOrder.removeLast()
+            } else {
+                index += 1
+            }
+        }
+        moveContiguousEndPastEarlyArrivals()
+    }
+
+    // Moves `contiguousEnd` past any early arrivals that are now contiguous with it.
+    private mutating func moveContiguousEndPastEarlyArrivals() {
+        var index = 0
+        while index < outOfOrder.count {
+            if outOfOrder[index] == contiguousEnd {
+                outOfOrder.swapAt(index, outOfOrder.count - 1)
+                _ = outOfOrder.removeLast()
+                contiguousEnd += 1
+                index = 0
+            } else {
+                index += 1
+            }
+        }
+    }
+}
+
 // In QUIC, connection IDs are always serialized with a prefixed 8 bit length.
 @available(Network 0.1.0, *)
 extension Serializer {
