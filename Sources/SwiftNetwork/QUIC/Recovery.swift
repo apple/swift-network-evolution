@@ -973,7 +973,8 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         connection: QUICConnection
     ) {
         let now = connection.now
-        while let packet = packets.popFirst() {
+        while !packets.isEmpty {
+            let packet = packets.removeFirst()
             let time = packet.pacedSendTime ?? now
             recordSentPacket(packet, time: time, connection: connection)
         }
@@ -985,8 +986,8 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         into collected: inout NetworkUniqueDeque<SentPacketRecord>
     ) -> Bool {
         let hadPackets = !packets.isEmpty
-        while let packet = packets.popFirst() {
-            collected.append(packet)
+        while !packets.isEmpty {
+            collected.append(packets.removeFirst())
         }
         return hadPackets
     }
@@ -1023,7 +1024,8 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         in eventContext: inout NetworkContext.EventContext
     ) {
         let now = connection.now
-        while let packet = sentPackets.popFirst() {
+        while !sentPackets.isEmpty {
+            let packet = sentPackets.removeFirst()
             let time = packet.pacedSendTime ?? now
             recordSentPacket(packet, time: time, connection: connection)
         }
