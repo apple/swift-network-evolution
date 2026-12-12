@@ -757,9 +757,10 @@ extension QUICConnection {
     /// Takes a client connection that has been set up through the states a handshake moves it
     /// through, to connected, without running the handshake.
     func moveToConnectedFromExternalTest() {
-        state = .initialSent
-        state = .handshake
-        state = .connected
+        for next: QUICConnectionState in [.idle, .initialSent, .handshake, .connected]
+        where state.canTransition(to: next) {
+            state = next
+        }
     }
 }
 

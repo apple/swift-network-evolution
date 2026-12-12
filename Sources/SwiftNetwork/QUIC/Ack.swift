@@ -822,7 +822,7 @@ struct Ack: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
 
     private mutating func processPending(
         on path: inout QUICPath,
-        connectionWindow: Int,
+        receiveWindow: Int,
         isAckSet: (PacketNumberSpace) -> Bool,
         setAckFrame: (PacketNumberSpace, consuming QUICFrame, Bool) -> Void,
         ecn: borrowing ECN,
@@ -842,7 +842,7 @@ struct Ack: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         let now = path.parentProtocol.now
         if immediateAcks == 0
             && (unackedPacketCount == 1
-                || connectionWindow > 2 * FlowControlGlobals.shared.initialConnectionReceiveSpace
+                || receiveWindow > 2 * FlowControlGlobals.shared.initialConnectionReceiveSpace
                     && path.bdp.currentBDP > FlowControlGlobals.shared.initialStreamReceiveSpace
                         >> 1
                     && unackedPacketCount < packetThreshold
@@ -863,7 +863,7 @@ struct Ack: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
     }
 
     mutating func processPending(
-        connectionWindow: Int,
+        receiveWindow: Int,
         isAckSet: (PacketNumberSpace) -> Bool,
         setAckFrame: (PacketNumberSpace, consuming QUICFrame, Bool) -> Void,
         ecn: borrowing ECN,
@@ -877,7 +877,7 @@ struct Ack: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         let result: Bool? = connection.withCurrentPath { (path: inout QUICPath) in
             processPending(
                 on: &path,
-                connectionWindow: connectionWindow,
+                receiveWindow: receiveWindow,
                 isAckSet: isAckSet,
                 setAckFrame: setAckFrame,
                 ecn: ecn,

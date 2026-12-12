@@ -1340,6 +1340,60 @@ final class SwiftNetworkQUICStackTests: NetTestCase {
             }
         )
     }
+
+    // After the handshake the server validates its current path to the client again: it sends a
+    // PATH_CHALLENGE on it, with a PING. The client answers with a PATH_RESPONSE carrying the same
+    // data, which validates the path for the server, in one datagram padded to the client's full
+    // packet size of 1472 bytes. RFC 9000, Section 8.2.2: "An endpoint MUST expand datagrams that
+    // contain a PATH_RESPONSE frame to at least the smallest allowed maximum datagram size of 1200
+    // bytes." The PING is there because the server sends path frames on its current path only along
+    // with other frames.
+    func testClientAnswersAPathChallengeWithAPaddedPathResponse() {
+        QUICTestHarness().runQUICTest(
+            afterHandshake: { harness in
+                guard let client = harness.state?.clientInstance, let server = harness.state?.serverInstance else {
+                    XCTFail("Connections missing after handshake")
+                    return
+                }
+                harness.wait(
+                    until: { client.isHandshakeConfirmed },
+                    timeout: 5.0,
+                    "the client to confirm the handshake"
+                )
+
+                let clientDatagrams = QUICBridgeSentDatagrams(harness)
+                var challengesSent = 0
+                harness.onContext {
+                    var found = false
+                    harness.storage.bridgeDatagramInstances.forEachElement { bridge in
+                        if bridge.localEndpoint?.port == harness.clientPort {
+                            bridge.observeFrameHandler = clientDatagrams.handler
+                            found = true
+                        }
+                    }
+                    XCTAssertTrue(found, "Client bridge not found")
+
+                    server.fromExternal { eventContext in
+                        _ = server.withCurrentPath { (path: inout QUICPath) in
+                            path.beginValidation(ifNecessary: false, in: &eventContext)
+                        }
+                        server.applicationPendingItems.ping = true
+                        _ = server.sendFrames(in: &eventContext)
+                    }
+                    challengesSent = server.withCurrentPath { (path: inout QUICPath) in path.challengesSent } ?? 0
+                }
+                XCTAssertEqual(challengesSent, 1)
+
+                harness.wait(
+                    until: { server.withCurrentPath { (path: inout QUICPath) in path.state } == .validated },
+                    timeout: 5.0,
+                    "the client's answer to validate the server's path"
+                )
+                let largeDatagrams = clientDatagrams.all.filter { $0.firstByte & 0x80 == 0 && $0.size >= 1200 }
+                XCTAssertEqual(largeDatagrams.map(\.size), [1472], "Expected one padded datagram for the PATH_RESPONSE")
+            }
+        )
+    }
 }
 #endif
 #endif
