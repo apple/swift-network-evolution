@@ -272,4 +272,84 @@ class QUICConnectionIDListTests: XCTestCase {
     }
 }
 
+@available(Network 0.1.0, *)
+final class ReceivedConnectionIDSequenceNumbersTests: XCTestCase {
+    func testHandshakeSequenceNumberIsReceived() {
+        let received = ReceivedConnectionIDSequenceNumbers()
+        XCTAssertTrue(received.contains(0))
+        XCTAssertFalse(received.contains(1))
+    }
+
+    func testInOrderNumbersKeepNothingAside() {
+        var received = ReceivedConnectionIDSequenceNumbers()
+        for sequenceNumber in UInt64(1)...100 {
+            XCTAssertTrue(received.insert(sequenceNumber, maximumOutOfOrder: 4))
+        }
+        XCTAssertEqual(received.contiguousEnd, 101)
+        XCTAssertEqual(received.outOfOrder.count, 0)
+        XCTAssertTrue(received.contains(57))
+        XCTAssertFalse(received.contains(101))
+    }
+
+    // Numbers that arrive ahead of a missing one wait in `outOfOrder` until it arrives.
+    func testFillingAGapFoldsInTheNumbersAboveIt() {
+        var received = ReceivedConnectionIDSequenceNumbers()
+        for sequenceNumber: UInt64 in [4, 2, 3] {
+            XCTAssertTrue(received.insert(sequenceNumber, maximumOutOfOrder: 4))
+        }
+        XCTAssertEqual(received.contiguousEnd, 1)
+        XCTAssertEqual(received.outOfOrder.count, 3)
+        XCTAssertTrue(received.contains(3))
+        XCTAssertFalse(received.contains(1))
+
+        XCTAssertTrue(received.insert(1, maximumOutOfOrder: 4))
+        XCTAssertEqual(received.contiguousEnd, 5)
+        XCTAssertEqual(received.outOfOrder.count, 0)
+    }
+
+    func testRepeatedNumberIsNotKeptTwice() {
+        var received = ReceivedConnectionIDSequenceNumbers()
+        XCTAssertTrue(received.insert(3, maximumOutOfOrder: 1))
+        XCTAssertTrue(received.insert(3, maximumOutOfOrder: 1))
+        XCTAssertEqual(received.outOfOrder.count, 1)
+    }
+
+    func testNumbersAboveAGapAreCapped() {
+        var received = ReceivedConnectionIDSequenceNumbers()
+        XCTAssertTrue(received.insert(2, maximumOutOfOrder: 2))
+        XCTAssertTrue(received.insert(3, maximumOutOfOrder: 2))
+        XCTAssertFalse(received.insert(4, maximumOutOfOrder: 2))
+        XCTAssertFalse(received.contains(4), "A number that is turned away must not be recorded")
+        // The missing number is accepted even when `outOfOrder` is full.
+        XCTAssertTrue(received.insert(1, maximumOutOfOrder: 2))
+        XCTAssertEqual(received.contiguousEnd, 4)
+    }
+
+    // Sequences 2 and 4 are missing and 3, 5 and 7 have arrived. Advancing to 5 drops 3, treats 2
+    // and 4 as received, and moves on past 5, which is now contiguous. 7 stays ahead of the missing 6.
+    func testAdvancingPastAGapDropsTheNumbersBelowIt() {
+        var received = ReceivedConnectionIDSequenceNumbers()
+        for sequenceNumber: UInt64 in [1, 3, 5, 7] {
+            XCTAssertTrue(received.insert(sequenceNumber, maximumOutOfOrder: 4))
+        }
+        XCTAssertEqual(received.contiguousEnd, 2)
+
+        received.advance(to: 5)
+        XCTAssertEqual(received.contiguousEnd, 6)
+        XCTAssertEqual(received.outOfOrder.count, 1)
+        XCTAssertTrue(received.contains(2))
+        XCTAssertFalse(received.contains(6))
+        XCTAssertTrue(received.contains(7))
+    }
+
+    // A Retire Prior To that does not increase has no effect (RFC 9000, Section 19.15).
+    func testAdvancingBackwardsDoesNothing() {
+        var received = ReceivedConnectionIDSequenceNumbers()
+        received.advance(to: 5)
+        received.advance(to: 3)
+        XCTAssertEqual(received.contiguousEnd, 5)
+        XCTAssertFalse(received.contains(5))
+    }
+}
+
 #endif
