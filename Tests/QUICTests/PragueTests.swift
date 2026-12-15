@@ -666,6 +666,106 @@ final class PragueTests: XCTestCase {
             path.destroyFromExternalTest()
         }
     }
+
+    // Prague in slow start with a 100 ms RTT is given windows of 21949 and 30328 bytes; each time it
+    // must pace at twice the window per RTT, which sends 1200-byte packets about 2.7 ms apart (between
+    // 2.3 and 3.3 ms) and about 2.0 ms apart (between 1.5 and 2.5 ms). Prague's burst is the rate
+    // shifted down by 12 bits, about 100 bytes, so every packet is paced on its own.
+    func testPragueSlowStartPacesAtTwiceTheWindowPerRTT() {
+        let smoothedRTT = NetworkDuration.milliseconds(100)
+        var state = CongestionControlState()
+        var pacer = Pacer(enabled: true)
+        let prague = Prague(
+            state: &state,
+            pacer: &pacer,
+            mss: mss,
+            logPrefixer: LogPrefixer("[PragueTests]")
+        )
+        XCTAssertEqual(state.slowStartThreshold, UInt64.max)
+        let now = NetworkClock.Instant.testBase
+
+        for (window, rate) in [(UInt64(21949), UInt64(438_980)), (30328, 606_560)] {
+            state.congestionWindow = window
+            prague.updatePacerState(state: state, pacer: &pacer, smoothedRTT: smoothedRTT)
+            XCTAssertEqual(pacer.rate, rate, "window \(window)")
+            XCTAssertEqual(pacer.burstSize, UInt32(rate >> 12))
+
+            var windowPacer = Pacer(enabled: true)
+            windowPacer.setRate(rate: pacer.rate)
+            windowPacer.setBurstSize(burstSize: pacer.burstSize)
+            let intervals = pacedSendIntervals(&windowPacer, lengths: [1200, 1200, 1200], now: now)
+            XCTAssertEqual(intervals, Array(repeating: pacedBurstDuration(bytes: 1200, rate: rate), count: 2))
+        }
+        XCTAssertGreaterThan(pacedBurstDuration(bytes: 1200, rate: 438_980), .microseconds(2300))
+        XCTAssertLessThan(pacedBurstDuration(bytes: 1200, rate: 438_980), .microseconds(3300))
+        XCTAssertGreaterThan(pacedBurstDuration(bytes: 1200, rate: 606_560), .microseconds(1500))
+        XCTAssertLessThan(pacedBurstDuration(bytes: 1200, rate: 606_560), .microseconds(2500))
+    }
+
+    // Prague grows its window in slow start, pacing at twice the window per RTT, and then a loss cuts
+    // the window and ends slow start. The pacer must switch at once to the reduced window per RTT,
+    // without waiting for the next ACK, so packets sent after the loss are spaced further apart than
+    // before it.
+    func testPacerFollowsTheWindowCutByALossAtOnce() {
+        let smoothedRTT = NetworkDuration.milliseconds(100)
+        var state = CongestionControlState()
+        var pacer = Pacer(enabled: true)
+        let prague = Prague(
+            state: &state,
+            pacer: &pacer,
+            mss: mss,
+            logPrefixer: LogPrefixer("[PragueTests]")
+        )
+        var congestionControl = CongestionControl(state: state, algorithm: .prague(algorithm: prague))
+        var rtt = RTT(logPrefixer: LogPrefixer("[PragueTests]"))
+        rtt.smoothedRTT = smoothedRTT
+        let sentTime = NetworkClock.Instant.testBase
+
+        for _ in 0..<12 {
+            congestionControl.packetSent(bytesSent: 1000)
+        }
+        congestionControl.ackBegin()
+        for _ in 0..<6 {
+            congestionControl.packetsAcked(bytesAcked: 1000, sentTime: sentTime)
+        }
+        congestionControl.ackEnd(
+            rtt: rtt,
+            pacer: &pacer,
+            mss: mss,
+            packetsLost: false,
+            now: sentTime + smoothedRTT
+        )
+        let slowStartWindow = congestionControl.congestionWindow
+        XCTAssertEqual(slowStartWindow, 18000)
+        XCTAssertEqual(pacer.rate, 2 * slowStartWindow * 1_000_000 / 100_000)
+
+        let reduced = congestionControl.packetsLost(
+            bytesLost: 1000,
+            largestLostSentTime: sentTime,
+            mss: mss,
+            smoothedRTT: smoothedRTT,
+            now: sentTime + smoothedRTT + .milliseconds(1),
+            pacer: &pacer
+        )
+        XCTAssertTrue(reduced)
+        let reducedWindow = congestionControl.congestionWindow
+        XCTAssertLessThan(reducedWindow, slowStartWindow)
+        XCTAssertEqual(congestionControl.state.slowStartThreshold, reducedWindow)
+        XCTAssertEqual(pacer.rate, reducedWindow * 1_000_000 / 100_000, "The pacer must follow the reduced window")
+
+        let intervals = pacedSendIntervals(&pacer, lengths: [1163, 1163], now: sentTime + smoothedRTT)
+        XCTAssertEqual(intervals, [pacedBurstDuration(bytes: 1163, rate: pacer.rate)])
+        XCTAssertGreaterThan(
+            intervals[0],
+            pacedBurstDuration(bytes: 1163, rate: 2 * slowStartWindow * 1_000_000 / 100_000)
+        )
+    }
+}
+
+/// The time a burst of `bytes` takes at `rate` bytes per second, as `Pacer` computes it.
+@available(Network 0.1.0, *)
+private func pacedBurstDuration(bytes: UInt64, rate: UInt64) -> NetworkDuration {
+    .nanoseconds(Int64(bytes * 1_000_000_000 / rate))
 }
 
 #endif

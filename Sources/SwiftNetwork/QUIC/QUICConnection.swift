@@ -3038,7 +3038,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         var sendAckImmediately = false
         if !state.isTerminal {
             sendAckImmediately = ack.processPending(
-                connectionWindow: Int(self.flowControlState.remainingOutboundBytesAllowed),
+                receiveWindow: Int(self.flowControlState.maximumUnreadInboundBytesAllowed),
                 isAckSet: isAckSet,
                 setAckFrame: scheduleAckFrame,
                 ecn: ecn,
@@ -3524,7 +3524,12 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 sendConnectionClose(packetNumberSpace: .initial)
             }
         } else if state == .handshake {
-            space = .handshake
+            // A client that has not yet received the server's Handshake packets has no Handshake keys,
+            // for example when the server's first Initial has a frame that is not allowed there. A
+            // CONNECTION_CLOSE queued in the Handshake space could never be sent, so it goes in an
+            // Initial packet. RFC 9000, Section 10.2.3: "An endpoint can send a CONNECTION_CLOSE frame
+            // in an Initial packet."
+            space = protector.sealKeyReady(for: .handshake) ? .handshake : .initial
         }
         log.debug(
             "Closing connection in state \(self.state) (PN space \(space))"
@@ -7739,6 +7744,29 @@ extension QUICConnection {
                     in: &eventContext
                 )
             }
+        }
+    }
+
+    // Handles an ICMPv4 Fragmentation Needed or ICMPv6 Packet Too Big message about a packet this
+    // connection sent on `pathID`. `nextMTU` is the MTU the message reports, IP and UDP headers included.
+    func packetTooBigReceived(
+        nextMTU: Int,
+        on pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        guard !state.isTerminal, isHandshakeConfirmed else {
+            log.debug("Ignoring packet too big MTU \(nextMTU): handshake not confirmed or connection closing")
+            return
+        }
+        let handled: Void? = withPathWork(pathID, replayingSendsIn: &eventContext) {
+            (path: inout QUICPath, ctx) in
+            guard path.pmtudIsEnabled else { return }
+            path.withPMTUDState { (state: inout PMTUDState, path: inout QUICPath) in
+                state.packetTooBigReceived(on: &path, nextMTU: nextMTU, in: &ctx)
+            }
+        }
+        if handled == nil {
+            log.debug("Ignoring packet too big MTU \(nextMTU): path \(pathID) is gone or borrowed")
         }
     }
 

@@ -742,6 +742,26 @@ final class CubicTests: XCTestCase {
         }
     }
 
+    // A new Cubic controller seeds its pacer with a startup rate of the initial window per 100 ms and
+    // a burst of one MSS. Six full-size packets asked for at the same time must therefore go out
+    // 10 ms apart, the first at once.
+    func testCubicStartupRateSpacesFullSizePackets10msApart() {
+        var state = CongestionControlState()
+        var pacer = Pacer(enabled: true)
+        _ = Cubic(state: &state, pacer: &pacer, mss: mss, logPrefixer: LogPrefixer("[CubicTests]"))
+        XCTAssertEqual(state.congestionWindow, 12000)
+        XCTAssertEqual(pacer.startupRate, 120_000)
+        XCTAssertEqual(pacer.startUpBurstSize, UInt32(mss))
+        XCTAssertEqual(pacer.rate, pacer.startupRate)
+        XCTAssertEqual(pacer.burstSize, pacer.startUpBurstSize)
+
+        let now = NetworkClock.Instant.testBase
+        let sendTimes = pacedSendTimes(&pacer, lengths: Array(repeating: UInt16(mss), count: 6), now: now)
+        XCTAssertEqual(sendTimes.first, now, "The first packet goes out at once")
+        let intervals = zip(sendTimes, sendTimes.dropFirst()).map { $0.duration(to: $1) }
+        XCTAssertEqual(intervals, Array(repeating: .milliseconds(10), count: 5))
+    }
+
     // MARK: Aggregated ack accounting
 
     /// Puts `controlState` into recovery, with one packet in flight sent before it and ten after.
