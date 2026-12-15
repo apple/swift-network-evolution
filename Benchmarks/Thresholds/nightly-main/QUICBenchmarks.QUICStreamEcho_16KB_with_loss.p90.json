@@ -1,7 +1,7 @@
 {
-  "mallocCountTotal" : 2439,
+  "mallocCountTotal" : 2441,
   "objectAllocCount" : 1642,
-  "releaseCount" : 10239,
-  "retainCount" : 4371,
+  "releaseCount" : 10207,
+  "retainCount" : 4343,
   "writeSyscalls" : 21
 }
