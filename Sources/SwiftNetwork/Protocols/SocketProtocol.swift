@@ -564,7 +564,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
                     #if canImport(Darwin)
                     (result, packetInfo) = unsafe try receiveDatagram(on: socket, into: readBuffer, size: readSize)
                     #else
-                    result = try socket.readIOResult(buffer: readBuffer, size: readSize)
+                    result = unsafe try socket.readIOResult(buffer: readBuffer, size: readSize)
                     packetInfo = ReceivedPacketInfo()
                     #endif
                 } catch {
@@ -2532,7 +2532,7 @@ struct LinuxTCPInfo {
         var length = socklen_t(Self.capacity)
         let result = socket.withFileDescriptor { descriptor in
             buffer.withUnsafeMutableBytes {
-                getsockopt(descriptor, CInt(IPPROTO_TCP), Self.option, $0.baseAddress, &length)
+                unsafe getsockopt(descriptor, CInt(IPPROTO_TCP), Self.option, $0.baseAddress, &length)
             }
         }
         if result != 0 {
@@ -2543,7 +2543,7 @@ struct LinuxTCPInfo {
 
     private func value<T: FixedWidthInteger>(at offset: Int, as type: T.Type) -> T? {
         guard offset + MemoryLayout<T>.size <= bytes.count else { return nil }
-        return bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: T.self) }
+        return bytes.withUnsafeBytes { unsafe $0.loadUnaligned(fromByteOffset: offset, as: T.self) }
     }
 
     /// Fills the snapshot with the fields the kernel reported. Linux gives RTTs in microseconds,

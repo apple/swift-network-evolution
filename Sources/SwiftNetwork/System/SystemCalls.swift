@@ -46,8 +46,8 @@ let sysWrite = unsafe write
 let sysRead = unsafe read
 let sysBind = unsafe bind
 #if canImport(Android)
-let sysRecvMsg: @convention(c) (CInt, UnsafeMutablePointer<msghdr>, CInt) -> ssize_t = recvmsg
-let sysSendMsg: @convention(c) (CInt, UnsafePointer<msghdr>, CInt) -> ssize_t = sendmsg
+let sysRecvMsg: @convention(c) (CInt, UnsafeMutablePointer<msghdr>, CInt) -> ssize_t = unsafe recvmsg
+let sysSendMsg: @convention(c) (CInt, UnsafePointer<msghdr>, CInt) -> ssize_t = unsafe sendmsg
 #else
 let sysRecvMsg: @convention(c) (CInt, UnsafeMutablePointer<msghdr>?, CInt) -> ssize_t = unsafe recvmsg
 let sysSendMsg: @convention(c) (CInt, UnsafePointer<msghdr>?, CInt) -> ssize_t = unsafe sendmsg
@@ -58,7 +58,7 @@ let sysIfNameToIndex: @convention(c) (UnsafePointer<CChar>?) -> CUnsignedInt = u
 #if os(Linux)
 // if_indextoname is not in the Glibc Swift interface so it's bridged from c
 let sysIfIndexToName: @convention(c) (CInt, UnsafeMutablePointer<CChar>?) -> UnsafeMutablePointer<CChar>? =
-    SwiftNetworkLinuxShim_if_indextoname
+    unsafe SwiftNetworkLinuxShim_if_indextoname
 #elseif canImport(Android) && !NETWORK_STANDALONE
 // No need for this alias on Android
 #elseif !NETWORK_STANDALONE || NETWORK_DRIVERKIT

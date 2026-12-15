@@ -505,8 +505,13 @@ func discoverFreeLoopbackPort() -> UInt16 {
 /// Reads back the port `fd` is bound to.
 @available(Network 0.1.0, *)
 func boundPortOfDescriptor(_ fd: Int32) -> UInt16 {
+    #if canImport(Android)
+    var storage = unsafe sockaddr_storage()
+    var length = unsafe socklen_t(MemoryLayout<sockaddr_storage>.size)
+    #else
     var storage = sockaddr_storage()
     var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+    #endif
     let result = withUnsafeMutablePointer(to: &storage) { ptr in
         unsafe ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
             unsafe getsockname(fd, sa, &length)
@@ -516,7 +521,12 @@ func boundPortOfDescriptor(_ fd: Int32) -> UInt16 {
         XCTFail("could not read back the bound port: errno \(errno)")
         return 0
     }
-    if storage.ss_family == sa_family_t(AF_INET6) {
+    #if canImport(Android)
+    let family = unsafe storage.ss_family
+    #else
+    let family = storage.ss_family
+    #endif
+    if family == sa_family_t(AF_INET6) {
         return withUnsafePointer(to: &storage) { ptr in
             unsafe ptr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
                 unsafe UInt16(bigEndian: $0.pointee.sin6_port)

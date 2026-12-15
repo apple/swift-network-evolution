@@ -18,7 +18,7 @@
 #if canImport(CryptoKit)
 internal import CryptoKit
 #elseif canImport(Crypto)
-@preconcurrency internal import Crypto
+@preconcurrency @unsafe internal import Crypto
 #endif
 
 // Every entry point here seals or opens `message` where it lies. `sealInPlace` and `openInPlace` take CryptoKit's

@@ -68,7 +68,7 @@ extension System {
 
     static func interfaceNameToIndex(name: String) throws -> UInt32 {
         #if os(Linux) || os(Android)
-        return try SystemInterface.if_nametoindex(name)
+        return unsafe try SystemInterface.if_nametoindex(name)
         #elseif !NETWORK_STANDALONE || NETWORK_DRIVERKIT
         // Darwin just has if_nametoindex exposed
         let index = unsafe if_nametoindex(name)

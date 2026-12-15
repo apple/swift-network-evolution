@@ -38,7 +38,7 @@ internal import CryptoKit
 @available(macOS 10.15, iOS 13, tvOS 13, watchOS 6, *)
 typealias SymmetricKey = CryptoKit.SymmetricKey
 #elseif canImport(Crypto)
-@preconcurrency internal import Crypto
+@preconcurrency @unsafe internal import Crypto
 #endif
 
 #if canImport(CryptoExtras)
@@ -466,10 +466,10 @@ struct SecFramerAESGCM: ~Copyable, SecFramerProtocol {
         }
         #elseif canImport(CryptoExtras) || NETWORK_STANDALONE
         do {
-            let buffer = buffer.withUnsafeMutableBytes { $0 }
+            let buffer = buffer.withUnsafeMutableBytes { unsafe $0 }
             // Note that this copy is needed to make sure we are not operating on the buffer directly.
             // It is roughly equivalent to dataIn / dataOut concept from CCCrypt.
-            let packetBuffer = UnsafeMutableRawBufferPointer(
+            let packetBuffer = unsafe UnsafeMutableRawBufferPointer(
                 start: buffer.baseAddress! + packet.sampleRange.lowerBound,
                 count: packet.sampleRange.count
             )
@@ -477,10 +477,10 @@ struct SecFramerAESGCM: ~Copyable, SecFramerProtocol {
             // NOTE: Using result here to work around a withUnsafeMutableBytes that
             // uses rethrows rather than typed throws.
             try mask.withUnsafeMutableBytes { (dst) -> Result<(), CryptoKitMetaError> in
-                var dst = dst
-                dst.copyBytes(from: packetBuffer)
+                var dst = unsafe dst
+                unsafe dst.copyBytes(from: packetBuffer)
                 do throws(CryptoKitMetaError) {
-                    return .success(try AES.permute(&dst, key: keys.headerProtectionKey))
+                    return unsafe .success(try AES.permute(&dst, key: keys.headerProtectionKey))
                 } catch {
                     return .failure(error)
                 }

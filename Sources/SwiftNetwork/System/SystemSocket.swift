@@ -252,7 +252,7 @@ class SystemSocket {
                 )
             }
             #else
-            return try System.connect(descriptor: self.sockfd, addr: ptr, size: socklen_t(size))
+            return unsafe try System.connect(descriptor: self.sockfd, addr: ptr, size: socklen_t(size))
             #endif
         }
     }
@@ -497,7 +497,7 @@ class SystemSocket {
     public func availableBytesToRead() -> Int {
         guard self.sockfd > 0 else { return 0 }
         var value: CInt = 0
-        let result = ioctl(self.sockfd, UInt(FIONREAD), &value)
+        let result = unsafe ioctl(self.sockfd, UInt(FIONREAD), &value)
         return result == 0 ? Int(value) : 0
     }
     #endif
@@ -651,11 +651,11 @@ extension IPAddress {
             } else if addressFamily == .ipv6, let v6Address = self as? IPv6Address {
                 var sockaddr6 = sockaddr_in6()
                 #if canImport(Glibc)
-                sockaddr6.sin6_addr.__in6_u.__u6_addr32 = v6Address.address
+                unsafe sockaddr6.sin6_addr.__in6_u.__u6_addr32 = v6Address.address
                 #elseif canImport(Musl)
-                sockaddr6.sin6_addr.__in6_union.__s6_addr32 = v6Address.address
+                unsafe sockaddr6.sin6_addr.__in6_union.__s6_addr32 = v6Address.address
                 #elseif canImport(Android)
-                sockaddr6.sin6_addr.in6_u.u6_addr32 = v6Address.address
+                unsafe sockaddr6.sin6_addr.in6_u.u6_addr32 = v6Address.address
                 #elseif canImport(Darwin)
                 sockaddr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
                 unsafe sockaddr6.sin6_addr.__u6_addr.__u6_addr32 = v6Address.address
