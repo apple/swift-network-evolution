@@ -402,7 +402,7 @@ extension QUICConnection {
     }
 
     @inline(always)
-    fileprivate func updateMaximumUnreadInboundBytesAllowed(increment: UInt64) {
+    func updateMaximumUnreadInboundBytesAllowed(increment: UInt64) {
         let oldValue = flowControlState.maximumUnreadInboundBytesAllowed
         flowControlState.maximumUnreadInboundBytesAllowed = min(
             oldValue + increment,

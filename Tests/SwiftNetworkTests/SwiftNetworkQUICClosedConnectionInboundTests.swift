@@ -120,6 +120,105 @@ final class SwiftNetworkQUICClosedConnectionInboundTests: NetTestCase {
             }
         )
     }
+
+    /// Seals `payload` as a 1-RTT packet from the server with its current keys and its next packet number,
+    /// and returns the datagram, so the test can deliver it to the client later.
+    private func sealServerPacket(payload: [UInt8], _ harness: QUICTestHarness) -> [UInt8]? {
+        var bytes: [UInt8]?
+        harness.onContext {
+            guard var frame = harness.state?.serverInstance.sealTestOneRTTPacket(payload: payload) else { return }
+            bytes = frame.span?.withUnsafeBufferPointer { Array($0) }
+            frame.finalize(success: true)
+        }
+        return bytes
+    }
+
+    /// Runs an echo that leaves the client's stream open, then delivers a CONNECTION_CLOSE with `code` from
+    /// the server, followed by a PING. The client must send at most one packet after the close, and none
+    /// in answer to the PING (RFC 9000 Section 10.2.2). Passes `check` the error the client's stream closed
+    /// with.
+    private func runPeerClose(
+        code: UInt8,
+        check: @escaping (_ harness: QUICTestHarness, _ streamError: NetworkError?) -> Void
+    ) {
+        QUICTestHarness().runQUICTest(
+            dataBlock: Array("Hello World!".utf8),
+            sendFIN: false,
+            afterData: { harness in
+                guard let stream = harness.state?.clientHarness.upperHarnesses.first,
+                    let client = harness.state?.clientInstance
+                else {
+                    XCTFail("No client stream")
+                    return
+                }
+                var streamDisconnected = false
+                var streamError: NetworkError?
+                harness.onContext {
+                    stream.waitForDisconnected { streamDisconnected = true }
+                    stream.waitForError { streamError = $0 }
+                }
+                // Both are sealed now, while the server still has its keys, and delivered in this order.
+                // The CONNECTION_CLOSE frame has type 0x1c, `code`, frame type 0 and an empty reason phrase.
+                guard let close = self.sealServerPacket(payload: [0x1c, code, 0x00, 0x00], harness),
+                    let ping = self.sealServerPacket(payload: [0x01], harness)
+                else {
+                    return
+                }
+                let sentBefore = client.txPacketCount
+                harness.injectToClient(close)
+                harness.wait(until: { streamDisconnected }, timeout: 5.0, "the client stream to close")
+                harness.allow(.milliseconds(5))
+                let sentAfterClose = client.txPacketCount - sentBefore
+                harness.injectToClient(ping)
+                harness.allow(.milliseconds(5))
+                XCTAssertLessThanOrEqual(sentAfterClose, 1, "The client sent more than one packet after the close")
+                XCTAssertEqual(
+                    client.txPacketCount - sentBefore,
+                    sentAfterClose,
+                    "The client answered a packet while draining"
+                )
+                check(harness, streamError)
+            }
+        )
+    }
+
+    // With a stream open, the client receives a CONNECTION_CLOSE with NO_ERROR, then a PING. The stream
+    // must close without an error, because the peer reported none. RFC 9000 Section 10.2.2 lets the client
+    // send one packet with a CONNECTION_CLOSE before it enters the draining state, and no packet after that,
+    // so the PING gets no answer.
+    func testPeerConnectionCloseWithNoErrorClosesStreamAndClientStopsSending() {
+        runPeerClose(code: 0x00) { harness, streamError in
+            XCTAssertNil(streamError)
+            harness.onContext {
+                XCTAssertTrue(harness.state?.clientInstance.state.isTerminal ?? false)
+                XCTAssertNil(harness.state?.clientInstance.closeError)
+            }
+        }
+    }
+
+    // With a stream open, the client receives a CONNECTION_CLOSE with PROTOCOL_VIOLATION, then a PING. The
+    // stream must close with the peer's error, and the client must send at most one packet after the close
+    // and none in answer to the PING (RFC 9000 Section 10.2.2). The client then keeps the connection's state
+    // for three PTOs (RFC 9000 Section 10.2), after which it reaches `.draining`.
+    func testPeerConnectionCloseWithErrorReportsItAndDrains() {
+        runPeerClose(code: 0x0a) { harness, streamError in
+            XCTAssertEqual(
+                streamError,
+                NetworkError(
+                    quicTransportError: QUICTransportError(.protocolViolation, "")
+                )
+            )
+            guard let client = harness.state?.clientInstance else { return }
+            harness.onContext {
+                XCTAssertEqual(
+                    client.closeError?.code,
+                    QUICTransportError.QUICTransportErrorCode.protocolViolation.rawValue
+                )
+                XCTAssertTrue(client.receivedConnectionClose)
+            }
+            harness.wait(until: { client.state == .draining }, timeout: 5.0, "the client to finish draining")
+        }
+    }
 }
 #endif
 #endif

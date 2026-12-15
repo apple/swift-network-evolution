@@ -2448,7 +2448,7 @@ struct FrameStreamsBlockedBidirectional: ~Copyable, QUICFrameProtocol {
         try validateDeserializationResult(result)
         try validateType(rawType)
 
-        stats.increment(.rxStreamDataBlockedFrames)
+        stats.increment(.rxStreamBlockedFrames)
     }
 
     static func write(frame: inout Frame, limit: UInt64, stats: inout Statistics) throws(QUICError) {
@@ -2459,7 +2459,7 @@ struct FrameStreamsBlockedBidirectional: ~Copyable, QUICFrameProtocol {
 
         try validateSerializationResult(result)
 
-        stats.increment(.txStreamDataBlockedFrames)
+        stats.increment(.txStreamBlockedFrames)
     }
 }
 
@@ -2499,7 +2499,7 @@ struct FrameStreamsBlockedUnidirectional: ~Copyable, QUICFrameProtocol {
         try validateDeserializationResult(result)
         try validateType(rawType)
 
-        stats.increment(.rxStreamDataBlockedFrames)
+        stats.increment(.rxStreamBlockedFrames)
     }
 
     static func write(frame: inout Frame, limit: UInt64, stats: inout Statistics) throws(QUICError) {
@@ -2510,7 +2510,7 @@ struct FrameStreamsBlockedUnidirectional: ~Copyable, QUICFrameProtocol {
 
         try validateSerializationResult(result)
 
-        stats.increment(.txStreamDataBlockedFrames)
+        stats.increment(.txStreamBlockedFrames)
     }
 }
 

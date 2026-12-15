@@ -2311,6 +2311,37 @@ class QUICFrameTests: XCTestCase {
         frame.finalize(success: true)
     }
 
+    // STREAMS_BLOCKED frames of both directions are counted in the stream-blocked statistics,
+    // and STREAM_DATA_BLOCKED frames in the stream-data-blocked statistics. Each STREAMS_BLOCKED
+    // type is written once and parsed once, so the stream-blocked counters must be 2 and the
+    // stream-data-blocked counters 1.
+    func testStreamsBlockedFramesAreCountedSeparatelyFromStreamDataBlocked() throws {
+        var outbound = Frame(count: 3)
+        try FrameStreamsBlockedBidirectional.write(frame: &outbound, limit: 933, stats: &stats)
+        outbound.finalize(success: true)
+        outbound = Frame(count: 2)
+        try FrameStreamsBlockedUnidirectional.write(frame: &outbound, limit: 9, stats: &stats)
+        outbound.finalize(success: true)
+        outbound = Frame(count: 7)
+        try FrameStreamDataBlocked.write(frame: &outbound, id: QUICStreamID(92), limit: 8_883_883, stats: &stats)
+        outbound.finalize(success: true)
+
+        var inbound = Frame(copyBuffer: [0x16, 0x43, 0xa5])
+        _ = try FrameStreamsBlockedBidirectional(frame: &inbound, stats: &stats)
+        inbound.finalize(success: true)
+        inbound = Frame(copyBuffer: [0x17, 0x09])
+        _ = try FrameStreamsBlockedUnidirectional(frame: &inbound, stats: &stats)
+        inbound.finalize(success: true)
+        inbound = Frame(copyBuffer: [0x15, 0x40, 0x5c, 0x80, 0x87, 0x8e, 0xab])
+        _ = try FrameStreamDataBlocked(frame: &inbound, stats: &stats)
+        inbound.finalize(success: true)
+
+        XCTAssertEqual(stats[.txStreamBlockedFrames], 2)
+        XCTAssertEqual(stats[.rxStreamBlockedFrames], 2)
+        XCTAssertEqual(stats[.txStreamDataBlockedFrames], 1)
+        XCTAssertEqual(stats[.rxStreamDataBlockedFrames], 1)
+    }
+
     // MARK: New Connection ID (0x18)
 
     func testNewConnectionIDParsing() throws {
@@ -3840,6 +3871,119 @@ class QUICFrameTests: XCTestCase {
             }
         }
     }
+
+    /// The largest payload a datagram flow can send, with or without a flow ID, when the peer's
+    /// max_datagram_frame_size is `remoteMaxDatagramFrameSize` and the path's MSS is 1200 bytes.
+    private func usableDatagramSize(
+        remoteMaxDatagramFrameSize: Int,
+        flowID: QUICDatagramFlowID? = nil
+    ) -> (usable: Int, remoteMaximum: Int) {
+        let clock = TestClockContext("QUICFrameTests")
+        let connection = clock.onQueue {
+            QUICConnection(context: clock.context)
+        }
+        defer { clock.onQueue { connection.destroyFromExternalTest() } }
+
+        return clock.onQueue {
+            var path = QUICPath.makeFromExternalTest(parent: connection)
+            path.set(interface: nil, priority: 0, isInitial: true)
+            connection.fromExternal { eventContext in
+                path.assignDCID(QUICConnectionID(8), in: &eventContext)
+            }
+            path.mss = 1200
+            connection.remoteMaximumUDPPayloadSize = TransportParameters.maxUDPPayloadSize
+            connection.setRemoteMaxDatagramFrameSize(remoteMaxDatagramFrameSize)
+
+            var flow = QUICDatagramFlow(parent: connection, inbound: false)
+            flow.setup(datagramFlowID: flowID, contextID: nil, logPrefixer: LogPrefixer())
+            flow.updateUsableDatagramFrameSize(connection: connection, path: path)
+            let usable = flow.usableDatagramSize
+            connection.fromExternal { eventContext in
+                flow.unregisterEventManager(in: &eventContext)
+            }
+            path.destroyFromExternalTest()
+            return (usable, connection.remoteMaxDatagramFrameSize)
+        }
+    }
+
+    // The peer's max_datagram_frame_size is 1100 and the path's MSS is 1200 bytes. The limit covers
+    // the whole DATAGRAM frame (RFC 9221, Section 3), so a flow can send at most 1097 bytes: 1100 less
+    // a byte of frame type and two bytes of length. The packet builder drops a longer datagram
+    // without sending it.
+    func testDatagramSizeLeavesRoomForTheFrameTypeAndLength() {
+        XCTAssertEqual(usableDatagramSize(remoteMaxDatagramFrameSize: 1100).usable, 1097)
+    }
+
+    // As above, but the flow puts flow ID 0 in front of the payload. The one-byte encoding of the flow
+    // ID also counts towards the peer's max_datagram_frame_size of 1100, so the flow can send at most
+    // 1096 bytes.
+    func testFlowIDCountsTowardsThePeerMaximumDatagramFrameSize() {
+        XCTAssertEqual(
+            usableDatagramSize(remoteMaxDatagramFrameSize: 1100, flowID: QUICDatagramFlowID(0)).usable,
+            1096
+        )
+    }
+
+    // The peer sends a max_datagram_frame_size of 65537. That is a valid variable-length integer, so
+    // the transport parameters that carry it parse. The connection clamps it to 65535, the largest
+    // size it supports, and a flow can still send a datagram as large as a 1200-byte packet allows
+    // after the packet overhead and three bytes of frame header: at least 1095 bytes.
+    func testPeerMaximumDatagramFrameSizeAbove65535IsAcceptedAndClamped() throws {
+        var transportParameters = TransportParameters()
+        transportParameters.append(.maxDatagramFrameSize(value: 65537))
+        let data = try transportParameters.serialize()
+        let parsed = try TransportParameters.deserialize(data.span, logPrefixer: LogPrefixer())
+        let remoteMaxDatagramFrameSize = parsed.intValue(.maxDatagramFrameSize)
+        XCTAssertEqual(remoteMaxDatagramFrameSize, 65537)
+
+        let size = usableDatagramSize(remoteMaxDatagramFrameSize: remoteMaxDatagramFrameSize)
+        XCTAssertEqual(size.remoteMaximum, 65535)
+        XCTAssertGreaterThanOrEqual(size.usable, 1095)
+        XCTAssertLessThan(size.usable, 1200)
+    }
+
+    // A packet that carries only a DATAGRAM frame is declared lost and handed to `retransmitPacket`.
+    // The frame records nothing to retransmit, so nothing is sent or queued again. RFC 9221,
+    // Section 5.2: "Although DATAGRAM frames are not retransmitted upon loss detection, they are
+    // ack-eliciting ([RFC9002])."
+    func testLostDatagramIsNotRetransmitted() {
+        let clock = TestClockContext("QUICFrameTests")
+        let connection = clock.onQueue {
+            QUICConnection(context: clock.context)
+        }
+        defer { clock.onQueue { connection.destroyFromExternalTest() } }
+
+        clock.onQueue {
+            var pendingItems = PendingItems(packetNumberSpace: .applicationData)
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: .applicationData, number: 1)
+            packet.isAckEliciting = true
+            packet.isInFlightEligible = true
+            packet.totalLength = 1000
+            FrameDatagram.addToTransmittedItems(&packet.transmittedItems, from: &pendingItems)
+            XCTAssertFalse(packet.transmittedItems.hasRetransmissibleItems)
+
+            var discardInitialRecoveryState = false
+            let sentCount = connection.fromExternal { eventContext in
+                connection.retransmitPacket(
+                    packet,
+                    discardInitialRecoveryState: &discardInitialRecoveryState,
+                    in: &eventContext
+                ).count
+            }
+            XCTAssertEqual(sentCount, 0)
+            XCTAssertFalse(connection.applicationPendingItems.hasPendingItems)
+        }
+    }
+
+    // A DATAGRAM frame makes its packet ack-eliciting, so the receiver acknowledges it (RFC 9221,
+    // Section 5.2). It also counts towards bytes in flight, so DATAGRAM frames are congestion
+    // controlled and their loss reduces the congestion window (RFC 9221, Section 5.4).
+    func testDatagramFrameIsAckElicitingAndCongestionControlled() {
+        XCTAssertTrue(PrioritizedSendableItems.datagram.isAckEliciting)
+        XCTAssertTrue(PrioritizedSendableItems.datagram.isInFlightEligible)
+    }
+
     func testIsAckEliciting() throws {
         // padding, acks and close frames are not ack eliciting
         XCTAssertFalse(

@@ -76,8 +76,8 @@ final class SwiftNetworkQUICUngracefulCloseTests: NetTestCase {
 
     #if !os(Linux) && !os(Android) && canImport(Dispatch)
     func testQUICConcurrentClientConnectionTimeouts() throws {
-        // Threads need the system clock; a mock clock is driven from one thread.
-        try XCTSkipUnless(QUICTestHarness.usesRealTime, "Needs the system clock")
+        // Runs on the system clock whichever clock the other tests use: a mock clock is driven from
+        // one thread, and these clients run on many.
 
         // Drop 100% of packets from the client to make the server unreachable
         // Times out 100 clients connection close to the same time
@@ -410,6 +410,139 @@ final class SwiftNetworkQUICUngracefulCloseTests: NetTestCase {
                     XCTAssertNil(harness.state?.clientInstance.closeError)
                 }
                 XCTAssertNil(reportedError, "A reset with an unknown token must not close the connection")
+            }
+        )
+    }
+
+    // The client and server exchange stream data, then go quiet with the client's stream still open. When
+    // the client's 2 second idle timeout expires, the stream must close with ETIMEDOUT. RFC 9000 Section
+    // 10.1 says the connection is closed silently, so the client must send nothing to the server.
+    func testIdleTimeoutAfterDataClosesStreamWithTimeoutSilently() {
+        let clientOptions = QUICProtocol.options()
+        clientOptions.modifyConnectionOptions { $0.idleTimeout = .seconds(2) }
+        QUICTestHarness().runQUICTest(
+            dataBlock: [UInt8](repeating: 0x61, count: 1000),
+            sendFIN: false,
+            clientOptions: clientOptions,
+            afterData: { harness in
+                guard let stream = harness.state?.clientHarness.upperHarnesses.first,
+                    let client = harness.state?.clientInstance,
+                    let server = harness.state?.serverInstance
+                else {
+                    XCTFail("No client stream")
+                    return
+                }
+                // Let the last ACKs go out, so that nothing is owed when the idle period starts.
+                harness.allow(.milliseconds(100))
+                var streamError: NetworkError?
+                harness.onContext {
+                    stream.waitForError { streamError = $0 }
+                }
+                let sentBefore = client.txPacketCount
+                let serverReceivedBefore = server.rxPacketCount
+                let start = harness.now
+                harness.wait(until: { streamError != nil }, timeout: 5.0, "the client's idle timeout")
+                XCTAssertEqual(streamError, NetworkError.posix(ETIMEDOUT))
+                if !QUICTestHarness.usesRealTime {
+                    XCTAssertLessThanOrEqual(start.duration(to: harness.now), .seconds(2))
+                }
+                harness.onContext {
+                    XCTAssertTrue(client.state.isTerminal)
+                    XCTAssertEqual(client.txPacketCount, sentBefore, "The client sent on idle timeout")
+                    XCTAssertEqual(
+                        server.rxPacketCount,
+                        serverReceivedBefore,
+                        "The server received a packet from the client's idle timeout"
+                    )
+                }
+            }
+        )
+    }
+
+    /// The stateless reset token the server sends in its transport parameters: 0x0123456789abcdef, twice.
+    private static let serverResetToken: [UInt8] = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+    ]
+
+    private func serverOptionsWithResetToken(_ token: [UInt8]) -> ProtocolOptions<QUICProtocol> {
+        let options = QUICProtocol.options()
+        options.modifyConnectionOptions { $0.initialStatelessResetToken = QUICStatelessResetToken(token) }
+        return options
+    }
+
+    /// Delivers a datagram of `size` bytes to the client: a short header first byte, unpredictable bytes,
+    /// and `token` in the last 16 bytes. Waits for the client to receive it, and returns a closure that
+    /// reads the error the client has reported since.
+    private func deliverReset(
+        size: Int,
+        token: [UInt8],
+        _ harness: QUICTestHarness,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> () -> NetworkError? {
+        guard let client = harness.state?.clientInstance else {
+            XCTFail("No client", file: file, line: line)
+            return { nil }
+        }
+        var reportedError: NetworkError?
+        harness.onContext {
+            harness.state?.clientHarness.waitForError { error in
+                reportedError = error
+            }
+        }
+        let receivedBefore = client.rxPacketCount
+        let unpredictable = (0..<(size - token.count - 1)).map { _ in UInt8.random(in: 0...255) }
+        harness.injectToClient([0x40 | UInt8.random(in: 0...0x3f)] + unpredictable + token)
+        harness.wait(
+            until: { client.rxPacketCount > receivedBefore },
+            timeout: 5.0,
+            "the client to receive the \(size) byte datagram",
+            file: file,
+            line: line
+        )
+        return { reportedError }
+    }
+
+    // After the handshake, the client receives a 17 byte datagram and then a 20 byte one, each ending in the
+    // server's stateless reset token. RFC 9000 Section 10.3 says short header packets smaller than 21 bytes
+    // are never valid and must be discarded, so the client must stay connected, and the echo that follows
+    // must complete.
+    func testDatagramsShorterThan21BytesEndingInResetTokenAreIgnored() {
+        QUICTestHarness().runQUICTest(
+            dataBlock: Array("Hello World!".utf8),
+            serverOptions: serverOptionsWithResetToken(Self.serverResetToken),
+            afterHandshake: { harness in
+                for size in [17, 20] {
+                    let reportedError = self.deliverReset(size: size, token: Self.serverResetToken, harness)
+                    // Give a wrongly accepted reset time to surface as an error.
+                    harness.allow(.milliseconds(100))
+                    harness.onContext {
+                        XCTAssertEqual(harness.state?.clientInstance.state, .connected, "\(size) bytes")
+                        XCTAssertNil(harness.state?.clientInstance.closeError, "\(size) bytes")
+                    }
+                    XCTAssertNil(reportedError(), "A \(size) byte datagram closed the connection")
+                }
+            }
+        )
+    }
+
+    // After the handshake, the client receives a 21 byte stateless reset, the smallest a stateless reset
+    // can be (RFC 9000 Section 10.3), carrying the token from the server's transport parameters. The client
+    // must end the connection and report ECONNRESET. The client uses zero-length connection IDs, so a 21
+    // byte datagram is long enough to reach the token check. `testQUICStatelessResetTokenWithoutSCID`
+    // covers a longer reset.
+    func testStatelessResetWithServerTokenClosesConnection() {
+        QUICTestHarness().runQUICTest(
+            serverOptions: serverOptionsWithResetToken(Self.serverResetToken),
+            afterHandshake: { harness in
+                let reportedError = self.deliverReset(size: 21, token: Self.serverResetToken, harness)
+                harness.wait(until: { reportedError() != nil }, timeout: 5.0, "the client to report the reset")
+                XCTAssertEqual(reportedError(), NetworkError.posix(ECONNRESET))
+                harness.onContext {
+                    XCTAssertEqual(harness.state?.clientInstance.localCIDLength, 0)
+                    XCTAssertTrue(harness.state?.clientInstance.state.isTerminal ?? false)
+                }
             }
         )
     }

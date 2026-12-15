@@ -77,4 +77,37 @@ extension CongestionControlProtocol {
     }
 }
 
+/// Asks `pacer` when each packet of `lengths` should go out, all asked for at `now`, and returns
+/// the send times.
+@available(Network 0.1.0, *)
+func pacedSendTimes(
+    _ pacer: inout Pacer,
+    lengths: [UInt16],
+    now: NetworkClock.Instant
+) -> [NetworkClock.Instant] {
+    lengths.map { length in
+        var sendTimeAbsolute = NetworkClock.Instant.zero
+        var sendTimeContinuous = NetworkClock.Instant.zero
+        pacer.getSendTime(
+            now: now,
+            nowAbsolute: now,
+            packetLength: length,
+            sendTimeAbsolute: &sendTimeAbsolute,
+            sendTimeContinuous: &sendTimeContinuous
+        )
+        return sendTimeAbsolute
+    }
+}
+
+/// Like `pacedSendTimes`, but returns the time from each send time to the next.
+@available(Network 0.1.0, *)
+func pacedSendIntervals(
+    _ pacer: inout Pacer,
+    lengths: [UInt16],
+    now: NetworkClock.Instant
+) -> [NetworkDuration] {
+    let sendTimes = pacedSendTimes(&pacer, lengths: lengths, now: now)
+    return zip(sendTimes, sendTimes.dropFirst()).map { $0.duration(to: $1) }
+}
+
 #endif
