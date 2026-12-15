@@ -799,6 +799,60 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
     }
     #endif
 
+    #if canImport(SwiftNetwork)
+    /// An ACK that is due at once because enough packets arrived, not because of reordering or a CE
+    /// mark (`immediateAcks` stays 0), is held for the application batch and goes out when the batch
+    /// ends, instead of waiting for the delayed-ACK timer.
+    func testAnAckDueForThePacketCountGoesOutWhenAnApplicationBatchEnds() {
+        let manual = ManualTimeContext(#function)
+        QUICTestHarness(manual: manual).runQUICTest(
+            streamCount: 1,
+            blockSize: 1000,
+            blockCount: 1,
+            sendFIN: false,
+            afterData: { harness in
+                guard let state = harness.state else {
+                    XCTFail("State must be non-nil")
+                    return
+                }
+                let client = state.clientHarness.upperHarnesses[0]
+                let server = state.serverInstance
+
+                harness.allow(.milliseconds(200))
+                harness.flush()
+                harness.onContext {
+                    XCTAssertEqual(server.ack.immediateAcks, 0)
+                    state.serverHarness.invokeApplicationEvent(.outboundDataBatchStart)
+                    // More than one packet's worth, so the ACK is due at once for the packet count.
+                    XCTAssertTrue(client.write(Array(repeating: 0x2a, count: 3000)))
+                }
+                harness.allow(.milliseconds(2))
+                harness.flush()
+
+                var sentBefore = 0
+                harness.onContext {
+                    sentBefore = server.stats.connectionStatistics[.txPackets] ?? 0
+                    XCTAssertGreaterThan(server.ack.unackedPacketCount, 1, "more than one packet arrived")
+                    XCTAssertEqual(server.ack.immediateAcks, 0, "nothing forces an immediate ACK")
+                    XCTAssertTrue(server.applicationPendingItems.isAckOnly, "only an ACK is waiting")
+                }
+
+                var sentAfter = 0
+                harness.onContext {
+                    state.serverHarness.invokeApplicationEvent(.outboundDataBatchEnd)
+                    sentAfter = server.stats.connectionStatistics[.txPackets] ?? 0
+                    XCTAssertFalse(server.applicationPendingItems.hasPendingItems, "the ACK went out")
+                }
+                XCTAssertGreaterThan(
+                    sentAfter,
+                    sentBefore,
+                    "the ACK goes out when the batch ends, not when the delayed-ACK timer fires"
+                )
+            }
+        )
+    }
+    #endif
+
     func testQUICEcho40KiBSmallReads() {
         QUICTestHarness().runQUICTest(blockSize: 10240, blockCount: 4, clientReadChunkSize: 1000)
     }
