@@ -1786,13 +1786,17 @@ extension SwiftNetworkQUICHarnessTests {
 
     /// Processes `frames` on the client as if one packet from the server had carried them, then
     /// finishes the packet the way the receive path does: inbound stream data goes to the
-    /// application, and the frames the packet made pending are sent.
+    /// application, and the frames the packet made pending are sent. Like the receive path, it
+    /// stops at the first frame whose handler returns false, so the frames after it are not
+    /// processed. Returns what each processed frame's handler returned.
+    @discardableResult
     private func flowControlClientReceives(
         _ harness: QUICTestHarness,
         _ frames: [FlowControlServerFrame],
         file: StaticString = #filePath,
         line: UInt = #line
-    ) {
+    ) -> [Bool] {
+        var results: [Bool] = []
         harness.onContext(
             {
                 guard let client = harness.state?.clientInstance, let pathID = client.currentPathID else {
@@ -1801,12 +1805,14 @@ extension SwiftNetworkQUICHarnessTests {
                 }
                 client.fromExternal { eventContext in
                     for frame in frames where !client.state.isTerminal {
-                        _ = client.processFrame(
+                        let processed = client.processFrame(
                             frame.quicFrame,
                             packetNumberSpace: .applicationData,
                             pathID: pathID,
                             in: &eventContext
                         )
+                        results.append(processed)
+                        if !processed { break }
                     }
                     client.inboundStopping(path: pathID, in: &eventContext)
                 }
@@ -1814,6 +1820,7 @@ extension SwiftNetworkQUICHarnessTests {
             file: file,
             line: line
         )
+        return results
     }
 
     // MARK: RESET_STREAM
@@ -1943,6 +1950,252 @@ extension SwiftNetworkQUICHarnessTests {
                 )
             }
         })
+    }
+
+    // MARK: Frames that are ignored must not drop the rest of the packet
+
+    // A packet is acknowledged even when a frame handler returns false and the frames after it are
+    // not processed, so the peer never sends those frames again. A frame that is stale or reordered
+    // must therefore be ignored with its handler returning true. The tests below put such a frame
+    // first in a packet and a MAX_DATA that raises the client's connection limit by 1000 last, and
+    // check that the MAX_DATA is still applied.
+
+    /// The connection limit the server has given the client. Must run on the context.
+    private func frameLossClientMaxData(_ harness: QUICTestHarness) -> UInt64 {
+        harness.streamTestClient.flowControlState.outboundMaxData
+    }
+
+    /// Opens a bidirectional stream from the client, stops it with error 0, and waits until the
+    /// client has closed it and removed it from `knownFlows`. Returns the stream ID.
+    private func frameLossOpenAndCloseClientStream(
+        _ harness: QUICTestHarness,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> UInt32? {
+        guard let clientStream = harness.createNewStream(identifier: "C1"),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else {
+            XCTFail("Failed to create client stream", file: file, line: line)
+            return nil
+        }
+        harness.onContext {
+            clientStream.stop(error: NetworkError(quicApplicationError: 0))
+        }
+        harness.wait(until: { clientStream.receivedDisconnected }, timeout: 4.0, "client stream to close")
+        frameLossWaitUntilClientForgets(harness, streamID)
+        return UInt32(streamID)
+    }
+
+    private func frameLossWaitUntilClientForgets(_ harness: QUICTestHarness, _ streamID: UInt64) {
+        let client = harness.streamTestClient
+        harness.wait(
+            until: { client.knownFlows[QUICStreamID(UInt32(streamID))] == nil },
+            timeout: 4.0,
+            "client to forget the stream"
+        )
+    }
+
+    // One packet carries a MAX_DATA one byte below the client's connection limit, then a MAX_DATA
+    // that raises the limit by 1000. The first MAX_DATA is stale and must be ignored without an
+    // error, and the second must still raise the limit.
+    func testStaleMaxDataDoesNotDropTheRestOfThePacket() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        let client = harness.streamTestClient
+        var limit: UInt64 = 0
+        harness.onContext { limit = self.frameLossClientMaxData(harness) }
+
+        let results = flowControlClientReceives(harness, [.maxData(max: limit - 1), .maxData(max: limit + 1000)])
+        XCTAssertEqual(results, [true, true])
+        harness.onContext {
+            XCTAssertNil(client.closeError)
+            XCTAssertEqual(self.frameLossClientMaxData(harness), limit + 1000)
+        }
+        harness.stop()
+    }
+
+    // The client opens bidirectional stream 0 and closes it. One packet then carries a STREAM, a
+    // MAX_STREAM_DATA and a STREAM_DATA_BLOCKED for stream 0, which are late retransmissions, and a
+    // MAX_DATA. The three stream frames must be ignored without reopening the stream or closing the
+    // connection, and the MAX_DATA must still be applied.
+    func testFramesForClosedStreamDoNotDropTheRestOfThePacket() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        guard let streamID = frameLossOpenAndCloseClientStream(harness) else { return }
+        let client = harness.streamTestClient
+        var limit: UInt64 = 0
+        var flowsBefore = 0
+        harness.onContext {
+            limit = self.frameLossClientMaxData(harness)
+            flowsBefore = client.flowCount
+        }
+
+        let results = flowControlClientReceives(
+            harness,
+            [
+                .stream(id: streamID, offset: 0, length: 100),
+                .maxStreamData(id: streamID, max: 1 << 40),
+                .streamDataBlocked(id: streamID, limit: 0),
+                .maxData(max: limit + 1000),
+            ]
+        )
+        XCTAssertEqual(results, [true, true, true, true])
+        harness.onContext {
+            XCTAssertNil(client.closeError)
+            XCTAssertEqual(client.flowCount, flowsBefore, "The client must not reopen the stream")
+            XCTAssertEqual(self.frameLossClientMaxData(harness), limit + 1000)
+        }
+        harness.stop()
+    }
+
+    // The client sends 1000 bytes on unidirectional stream 2, and the server stops it, which makes the
+    // client reset and close the stream. One packet then carries a late MAX_STREAM_DATA for stream 2
+    // and a MAX_DATA. Stream 2 was created and closed, so the MAX_STREAM_DATA is stale and must be
+    // ignored, not treated as one for a stream that was never created, and the MAX_DATA must still
+    // be applied.
+    func testMaxStreamDataForClosedSendOnlyStreamIsIgnored() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        let options = QUICProtocol.options()
+        options.isUnidirectional = true
+        guard
+            let (clientStream, serverStream) = harness.streamTestOpenStreamWithServerSide(
+                firstWrite: Array(repeating: 0x61, count: 1000),
+                quicOptions: options
+            ),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else { return }
+        XCTAssertEqual(streamID, 2)
+        _ = harness.streamTestServerStopsSending(clientStream, serverStream, code: 0)
+        harness.wait(until: { clientStream.receivedDisconnected }, timeout: 4.0, "client stream to close")
+        frameLossWaitUntilClientForgets(harness, streamID)
+        let client = harness.streamTestClient
+        var limit: UInt64 = 0
+        harness.onContext { limit = self.frameLossClientMaxData(harness) }
+
+        let results = flowControlClientReceives(
+            harness,
+            [.maxStreamData(id: UInt32(streamID), max: 1 << 40), .maxData(max: limit + 1000)]
+        )
+        XCTAssertEqual(results, [true, true])
+        harness.onContext {
+            XCTAssertNil(client.closeError)
+            XCTAssertEqual(self.frameLossClientMaxData(harness), limit + 1000)
+        }
+        harness.stop()
+    }
+
+    // The client has not opened any unidirectional stream when the server sends MAX_STREAM_DATA for
+    // stream 2. The client must close the connection with STREAM_STATE_ERROR (RFC 9000,
+    // Section 19.10).
+    func testMaxStreamDataForUncreatedLocalStreamClosesWithStreamStateError() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        let client = harness.streamTestClient
+
+        let results = flowControlClientReceives(harness, [.maxStreamData(id: 2, max: 1 << 40)])
+        XCTAssertEqual(results, [false])
+        harness.onContext {
+            XCTAssertEqual(client.closeError?.code, QUICTransportError(.streamStateError, "").code)
+        }
+        harness.stop()
+    }
+
+    // The first frame the client receives for server-initiated bidirectional stream 1 is a
+    // MAX_STREAM_DATA of 2^40, followed by a MAX_DATA in the same packet. The MAX_STREAM_DATA must
+    // open the stream and set its send limit to 2^40, and the MAX_DATA must still be applied.
+    func testMaxStreamDataThatOpensStreamSetsItsLimit() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        let client = harness.streamTestClient
+        var limit: UInt64 = 0
+        harness.onContext { limit = self.frameLossClientMaxData(harness) }
+
+        let results = flowControlClientReceives(
+            harness,
+            [.maxStreamData(id: 1, max: 1 << 40), .maxData(max: limit + 1000)]
+        )
+        XCTAssertEqual(results, [true, true])
+        harness.onContext {
+            XCTAssertNil(client.closeError)
+            XCTAssertEqual(client.testStream(1) { $0.flowControlState.outboundMaxData }, 1 << 40)
+            XCTAssertEqual(self.frameLossClientMaxData(harness), limit + 1000)
+        }
+        harness.stop()
+    }
+
+    // The first frame the client receives for server-initiated bidirectional stream 1 is a
+    // STREAM_DATA_BLOCKED, followed by a MAX_DATA in the same packet. The STREAM_DATA_BLOCKED must
+    // open the stream (RFC 9000, Section 3.2), and the MAX_DATA must still be applied.
+    func testStreamDataBlockedThatOpensStreamDoesNotDropTheRestOfThePacket() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        let client = harness.streamTestClient
+        var limit: UInt64 = 0
+        harness.onContext { limit = self.frameLossClientMaxData(harness) }
+
+        let results = flowControlClientReceives(
+            harness,
+            [.streamDataBlocked(id: 1, limit: 0), .maxData(max: limit + 1000)]
+        )
+        XCTAssertEqual(results, [true, true])
+        harness.onContext {
+            XCTAssertNil(client.closeError)
+            XCTAssertNotNil(client.flowIdentifier(forStreamID: QUICStreamID(1)))
+            XCTAssertEqual(self.frameLossClientMaxData(harness), limit + 1000)
+        }
+        harness.stop()
+    }
+
+    // The client opens unidirectional stream 2, and the server sends a STREAM_DATA_BLOCKED for it.
+    // Stream 2 is send-only for the client, so the client must close the connection with
+    // STREAM_STATE_ERROR (RFC 9000, Section 19.13).
+    func testStreamDataBlockedForSendOnlyStreamClosesWithStreamStateError() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        let options = QUICProtocol.options()
+        options.isUnidirectional = true
+        guard harness.createNewStream(identifier: "C1", quicOptions: options) != nil else {
+            XCTFail("Failed to create client stream")
+            return
+        }
+        let client = harness.streamTestClient
+        harness.onContext {
+            XCTAssertNotNil(client.knownFlows[QUICStreamID(2)])
+        }
+
+        let results = flowControlClientReceives(harness, [.streamDataBlocked(id: 2, limit: 0)])
+        XCTAssertEqual(results, [false])
+        harness.onContext {
+            XCTAssertEqual(client.closeError?.code, QUICTransportError(.streamStateError, "").code)
+        }
+        harness.stop()
+    }
+
+    // After the handshake, the client has decided to discard all CRYPTO frames because one did not
+    // fit in its buffer. One packet then carries a CRYPTO frame and a MAX_DATA. The CRYPTO frame must
+    // be discarded and the MAX_DATA must still be applied, because the packet is acknowledged
+    // (RFC 9000, Section 7.5).
+    func testDiscardedCryptoFrameDoesNotDropTheRestOfThePacket() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        let client = harness.streamTestClient
+        var limit: UInt64 = 0
+        harness.onContext {
+            limit = self.frameLossClientMaxData(harness)
+            client.discardCryptoFrames = true
+        }
+
+        let results = flowControlClientReceives(
+            harness,
+            [.crypto(offset: 0, length: 100), .maxData(max: limit + 1000)]
+        )
+        XCTAssertEqual(results, [true, true])
+        harness.onContext {
+            XCTAssertNil(client.closeError)
+            XCTAssertEqual(self.frameLossClientMaxData(harness), limit + 1000)
+        }
+        harness.stop()
     }
 
     // MARK: Sending against the peer's stream limit
@@ -2144,6 +2397,10 @@ private enum FlowControlServerFrame {
     case resetStream(id: UInt32, code: UInt64, finalSize: UInt64)
     case stopSending(id: UInt32, code: UInt64)
     case maxStreamData(id: UInt32, max: UInt64)
+    case maxData(max: UInt64)
+    case streamDataBlocked(id: UInt32, limit: UInt64)
+    /// `length` bytes of CRYPTO data starting at `offset`, in the application data space.
+    case crypto(offset: UInt64, length: Int)
 
     var quicFrame: QUICFrame {
         switch self {
@@ -2156,6 +2413,13 @@ private enum FlowControlServerFrame {
             return .stopSending(frame: FrameStopSending(id: QUICStreamID(id), code: code))
         case .maxStreamData(let id, let max):
             return .maxStreamData(frame: FrameMaxStreamData(id: QUICStreamID(id), max: max))
+        case .maxData(let max):
+            return .maxData(frame: FrameMaxData(max: max))
+        case .streamDataBlocked(let id, let limit):
+            return .streamDataBlocked(frame: FrameStreamDataBlocked(id: QUICStreamID(id), limit: limit))
+        case .crypto(let offset, let length):
+            let data = testPatternBytes(Int(offset)..<(Int(offset) + length))
+            return .crypto(frame: FrameCrypto(packetNumberSpace: .applicationData, offset: offset, data: data))
         }
     }
 }

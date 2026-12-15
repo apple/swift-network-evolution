@@ -134,9 +134,9 @@ final class SwiftNetworkQUICClosedConnectionInboundTests: NetTestCase {
     }
 
     /// Runs an echo that leaves the client's stream open, then delivers a CONNECTION_CLOSE with `code` from
-    /// the server, followed by a PING. The client must send at most one packet after the close, and none
-    /// in answer to the PING (RFC 9000 Section 10.2.2). Passes `check` the error the client's stream closed
-    /// with.
+    /// the server, followed by a PING. The client must enter the draining state and send no packet at all
+    /// after the close, not even one in answer to the PING (RFC 9000 Section 10.2.2). Passes `check` the error
+    /// the client's stream closed with.
     private func runPeerClose(
         code: UInt8,
         check: @escaping (_ harness: QUICTestHarness, _ streamError: NetworkError?) -> Void
@@ -167,28 +167,25 @@ final class SwiftNetworkQUICClosedConnectionInboundTests: NetTestCase {
                 let sentBefore = client.txPacketCount
                 harness.injectToClient(close)
                 harness.wait(until: { streamDisconnected }, timeout: 5.0, "the client stream to close")
+                harness.onContext {
+                    XCTAssertEqual(client.state, .draining)
+                }
                 harness.allow(.milliseconds(5))
-                let sentAfterClose = client.txPacketCount - sentBefore
+                XCTAssertEqual(client.txPacketCount - sentBefore, 0, "The client answered the CONNECTION_CLOSE")
                 harness.injectToClient(ping)
                 harness.allow(.milliseconds(5))
-                XCTAssertLessThanOrEqual(sentAfterClose, 1, "The client sent more than one packet after the close")
-                XCTAssertEqual(
-                    client.txPacketCount - sentBefore,
-                    sentAfterClose,
-                    "The client answered a packet while draining"
-                )
+                XCTAssertEqual(client.txPacketCount - sentBefore, 0, "The client answered a packet while draining")
                 check(harness, streamError)
             }
         )
     }
 
     // With a stream open, the client receives a CONNECTION_CLOSE with NO_ERROR, then a PING. The stream
-    // must close without an error, because the peer reported none. RFC 9000 Section 10.2.2 lets the client
-    // send one packet with a CONNECTION_CLOSE before it enters the draining state, and no packet after that,
-    // so the PING gets no answer.
+    // must close with ENOTCONN, so the application learns that the peer closed the connection even though
+    // the peer gave no error, and the client must send nothing after the close.
     func testPeerConnectionCloseWithNoErrorClosesStreamAndClientStopsSending() {
         runPeerClose(code: 0x00) { harness, streamError in
-            XCTAssertNil(streamError)
+            XCTAssertEqual(streamError, NetworkError.posix(ENOTCONN))
             harness.onContext {
                 XCTAssertTrue(harness.state?.clientInstance.state.isTerminal ?? false)
                 XCTAssertNil(harness.state?.clientInstance.closeError)
@@ -197,9 +194,9 @@ final class SwiftNetworkQUICClosedConnectionInboundTests: NetTestCase {
     }
 
     // With a stream open, the client receives a CONNECTION_CLOSE with PROTOCOL_VIOLATION, then a PING. The
-    // stream must close with the peer's error, and the client must send at most one packet after the close
-    // and none in answer to the PING (RFC 9000 Section 10.2.2). The client then keeps the connection's state
-    // for three PTOs (RFC 9000 Section 10.2), after which it reaches `.draining`.
+    // stream must close with the peer's error, and the client must send nothing after the close (RFC 9000
+    // Section 10.2.2). The client keeps the connection's state for three PTOs (RFC 9000 Section 10.2) and
+    // then releases it.
     func testPeerConnectionCloseWithErrorReportsItAndDrains() {
         runPeerClose(code: 0x0a) { harness, streamError in
             XCTAssertEqual(
@@ -216,8 +213,49 @@ final class SwiftNetworkQUICClosedConnectionInboundTests: NetTestCase {
                 )
                 XCTAssertTrue(client.receivedConnectionClose)
             }
-            harness.wait(until: { client.state == .draining }, timeout: 5.0, "the client to finish draining")
+            harness.wait(until: { client.currentPathID == nil }, timeout: 5.0, "the draining period to end")
         }
+    }
+
+    // With a stream open, the client receives an APPLICATION_CLOSE with error code 0x2a and reason "bye".
+    // The stream must close with that application error, the connection metadata the application holds
+    // must carry the code and reason, and the client must enter the draining state without sending
+    // anything.
+    func testPeerApplicationCloseStoresErrorInMetadataAndDrains() {
+        QUICTestHarness().runQUICTest(
+            dataBlock: Array("Hello World!".utf8),
+            sendFIN: false,
+            afterData: { harness in
+                guard let stream = harness.state?.clientHarness.upperHarnesses.first,
+                    let client = harness.state?.clientInstance
+                else {
+                    XCTFail("No client stream")
+                    return
+                }
+                var streamError: NetworkError?
+                var metadata: QUICConnectionProtocol.QUICConnectionMetadata?
+                harness.onContext {
+                    stream.waitForError { streamError = $0 }
+                    metadata = client.connectionMetadata
+                }
+                // The APPLICATION_CLOSE frame has type 0x1d, code 0x2a, reason length 3 and reason "bye".
+                guard let close = self.sealServerPacket(payload: [0x1d, 0x2a, 0x03] + Array("bye".utf8), harness)
+                else {
+                    return
+                }
+                let sentBefore = client.txPacketCount
+                harness.injectToClient(close)
+                harness.wait(until: { streamError != nil }, timeout: 5.0, "the client stream to close")
+                harness.allow(.milliseconds(5))
+                XCTAssertEqual(streamError?.quicApplicationError, 0x2a)
+                harness.onContext {
+                    XCTAssertEqual(client.state, .draining)
+                    XCTAssertEqual(metadata?.applicationError, 0x2a)
+                    XCTAssertEqual(metadata?.applicationErrorReason, "bye")
+                }
+                XCTAssertEqual(client.txPacketCount - sentBefore, 0, "The client answered the APPLICATION_CLOSE")
+            }
+        )
     }
 }
 #endif

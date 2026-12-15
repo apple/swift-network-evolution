@@ -576,11 +576,21 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
     // The error code and reason sent/received in a CONNECTION_CLOSE frame.
     public var closeError: QUICTransportError?
+    // Set when the peer sends a CONNECTION_CLOSE frame of type 0x1c.
     var receivedConnectionClose = false
 
     // The error code and reason sent/received in an APPLICATION_CLOSE frame.
     public var applicationCloseError: QUICApplicationError?
+    // Set when the peer sends a CONNECTION_CLOSE frame of type 0x1d.
     var receivedApplicationClose = false
+    // Set when a packet ends with a stateless reset token the peer gave us for a connection ID in use.
+    var receivedStatelessReset = false
+
+    /// Whether the peer ended the connection, with a CONNECTION_CLOSE frame or a stateless reset.
+    /// `close` then enters the draining state and sends nothing.
+    var peerClosedConnection: Bool {
+        receivedConnectionClose || receivedApplicationClose || receivedStatelessReset
+    }
     #if NETWORK_PRIVATE
     var privateStorage = QUICConnectionPrivateStorage()
     #endif
@@ -1749,23 +1759,50 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         return true
     }
 
-    func configureTimeoutPostHandshake() {
-        // Only attempt to disable idle timeout if the connection is past the handshake stage
-        if state == .connected {
-            let idleTimeoutLocal = localTransportParameters.maxIdleTimeout
-            let idleTimeoutRemote = remoteTransportParameters?.maxIdleTimeout ?? .zero
-            // An idle timeout value of 0 implies the absence of idle
-            // timeout. Therefore when either of the idle timeouts is 0,
-            // consider the other one, else take the minimum of the two.
-            let minIdleTimeout =
-                (idleTimeoutLocal == .zero || idleTimeoutRemote == .zero)
-                ? (idleTimeoutLocal + idleTimeoutRemote) : min(idleTimeoutLocal, idleTimeoutRemote)
-            if minIdleTimeout == .zero {
-                log.info("Idle timeout is not configured by any endpoint, disabling timer")
-                if let idleTimerID {
-                    timer.remove(idleTimerID)
-                }
+    /// The idle timeout both endpoints agreed on, or zero when neither advertised one. RFC 9000,
+    /// Section 10.1: "Each endpoint advertises a max_idle_timeout, but the effective value at an
+    /// endpoint is computed as the minimum of the two advertised values (or the sole advertised
+    /// value, if only one endpoint advertises a non-zero value)."
+    var negotiatedIdleTimeout: NetworkDuration {
+        let idleTimeoutLocal = localTransportParameters.maxIdleTimeout
+        let idleTimeoutRemote = remoteTransportParameters?.maxIdleTimeout ?? .zero
+        if idleTimeoutLocal == .zero {
+            return idleTimeoutRemote
+        } else if idleTimeoutRemote == .zero {
+            return idleTimeoutLocal
+        }
+        return min(idleTimeoutLocal, idleTimeoutRemote)
+    }
+
+    // Until the handshake completes, the idle timer runs with our own max_idle_timeout (or the
+    // default). Once it completes and the peer's value is known, the timer switches to the value
+    // both endpoints agreed on, or is removed if neither advertised one.
+    func configureTimeoutPostHandshake(in eventContext: inout NetworkContext.EventContext) {
+        guard state == .connected else { return }
+        let minIdleTimeout = negotiatedIdleTimeout
+        if minIdleTimeout == .zero {
+            log.info("Idle timeout is not configured by any endpoint, disabling timer")
+            if let idleTimerID {
+                timer.remove(idleTimerID)
             }
+            return
+        }
+        guard minIdleTimeout != idleTimeout else { return }
+        log.debug("Negotiated idle timeout: \(minIdleTimeout) (was \(self.idleTimeout))")
+        idleTimeout = minIdleTimeout
+        // The timer was set for the old value. Move it to when the connection will have been idle
+        // for the new one, which may be sooner.
+        if let idleTimerID {
+            let now = self.now
+            let idleSoFar =
+                now >= lastPacketReceivedTimestamp ? lastPacketReceivedTimestamp.duration(to: now) : .zero
+            let remaining = idleSoFar < idleTimeout ? idleTimeout - idleSoFar : .zero
+            timer.reschedule(
+                identifier: idleTimerID,
+                fromNow: max(remaining, Timer.timerThreshold),
+                timerNow: now,
+                in: &eventContext
+            )
         }
     }
 
@@ -3522,11 +3559,19 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         flushPendingItems(in: &eventContext)
 
+        // A connection the peer ended goes straight to the draining state and sends nothing.
+        // RFC 9000, Section 10.2.2: "While otherwise identical to the closing state, an endpoint in
+        // the draining state MUST NOT send any packets." Section 10.3.1, for a stateless reset:
+        // "the endpoint MUST enter the draining period and not send any further packets on this
+        // connection." Section 10.2.2 also lets an endpoint that receives a CONNECTION_CLOSE send
+        // one CONNECTION_CLOSE first; Swift QUIC does not.
+        let peerClosed = peerClosedConnection
+
         var space: PacketNumberSpace = .fromKeyState(keyState: keyState)
         if isServer {
             if !isHandshakeConfirmed, keyState.isHandshakeConfirmed {
                 space = .handshake
-            } else if keyState == .initial || keyState == .handshake {
+            } else if keyState == .initial || keyState == .handshake, !peerClosed {
                 sendConnectionClose(packetNumberSpace: .initial)
             }
         } else if state == .handshake {
@@ -3541,7 +3586,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             "Closing connection in state \(self.state) (PN space \(space))"
         )
 
-        if sendCloseFrame {
+        if sendCloseFrame, !peerClosed {
             if hasApplicationCloseError {
                 sendApplicationClose()
             } else {
@@ -3549,28 +3594,42 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 sendConnectionClose(packetNumberSpace: space)
             }
         }
-        // Send errorToReport here if received either APPLICATION_CLOSE or CONNECTION_CLOSE or
-        // if there was a local error that took place before the handshake completed.
-        if errorToReport == nil && state != .connected
-            || errorToReport == nil && state == .connected
-                && (receivedConnectionClose || receivedApplicationClose)
-        {
-            if let applicationCloseError {
-                errorToReport = NetworkError(quicApplicationError: applicationCloseError)
-            } else if let closeError {
-                errorToReport = NetworkError(quicTransportError: closeError)
+        if errorToReport == nil {
+            if peerClosed {
+                // The peer's error code when it gave one, otherwise ENOTCONN, so the application
+                // always learns that the peer closed the connection. A stateless reset has
+                // already set ECONNRESET.
+                if receivedApplicationClose, let applicationCloseError {
+                    errorToReport = NetworkError(quicApplicationError: applicationCloseError)
+                } else if receivedConnectionClose, let closeError {
+                    errorToReport = NetworkError(quicTransportError: closeError)
+                } else {
+                    errorToReport = .posix(ENOTCONN)
+                }
+            } else if state != .connected {
+                // A local error before the handshake completed.
+                if let applicationCloseError {
+                    errorToReport = NetworkError(quicApplicationError: applicationCloseError)
+                } else if let closeError {
+                    errorToReport = NetworkError(quicTransportError: closeError)
+                }
             }
         }
         // We have received a bogus first packet and we didn't switch to a valid state, or the
         // connection was torn down before it was ever set up. Don't send a CONNECTION_CLOSE frame
         // in that case, and don't move the state machine, which has no transition out of either.
         if state != .idle, state != .invalid {
-            // When sending frames, we may receive an error immediately
-            // from the lower stack (due to defunct, for example)
-            // so switch to closing state before sending packets.
-            // Note: sendFrames(in: &eventContext) before closing TLS based on this external event
-            state = .closing
-            sendFrames(in: &eventContext)
+            if peerClosed {
+                QUICSignpost.draining(id: signpostID)
+                state = .draining
+            } else {
+                // When sending frames, we may receive an error immediately
+                // from the lower stack (due to defunct, for example)
+                // so switch to closing state before sending packets.
+                // Note: sendFrames(in: &eventContext) before closing TLS based on this external event
+                state = .closing
+                sendFrames(in: &eventContext)
+            }
         }
         closeTLSFlow(in: &eventContext)
 
@@ -3586,13 +3645,12 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         deliverDisconnectedEvent(flow: .allFlows, error: errorToReport, in: &eventContext)
 
-        // After sending a CONNECTION_CLOSE frame, an endpoint immediately enters the closing state
-        // After receiving a CONNECTION_CLOSE frame, endpoints enter the draining state;
-        // The closing and draining connection states exist to ensure that connections close
-        // cleanly and that delayed or reordered packets are properly discarded.
-        // These states SHOULD persist for at least three times the current PTO interval as defined in [QUIC-RECOVERY].
+        // The connection stays in the draining state for three PTOs before its state is released,
+        // so delayed packets from the peer are discarded rather than treated as a new connection.
+        // RFC 9000, Section 10.2: "These states SHOULD persist for at least three times the current
+        // PTO interval as defined in [QUIC-RECOVERY]." A local close releases its state at once.
         let idleTimeout = self.idleTimeout
-        if receivedConnectionClose,
+        if state == .draining,
             let drainTime = withCurrentPath({ (path: inout QUICPath) in
                 path.recoveryState.getMaxPTODrainTime(idleTimeout: idleTimeout)
             })
@@ -3604,7 +3662,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 timerNow: self.now,
                 in: &eventContext
             ) { _, timerState in
-                self.drain(in: &timerState)
+                self.finishDraining(in: &timerState)
             }
         } else {
             cleanupAndLogFinalData(in: &eventContext)
@@ -3615,19 +3673,16 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         self.unsetMetadataHandlers(on: retiredMetadata)
     }
 
-    func drain(in eventContext: inout NetworkContext.EventContext) {
+    /// Releases the connection's remaining state when the draining period ends.
+    func finishDraining(in eventContext: inout NetworkContext.EventContext) {
         if state == .idle {
             log.debug("Connection is idle, not draining")
             return
         }
-
-        if state == .draining {
-            log.debug("Already in draining state")
-            return
+        if state != .draining {
+            QUICSignpost.draining(id: signpostID)
+            state = .draining
         }
-        // End in draining
-        QUICSignpost.draining(id: signpostID)
-        state = .draining
         cleanupAndLogFinalData(in: &eventContext)
     }
 
@@ -3725,20 +3780,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             // We'll setup the timer once we are connected.
             return
         }
-        let idleTimeoutLocal = self.localTransportParameters.maxIdleTimeout
-        let idleTimeoutRemote = self.remoteTransportParameters?.maxIdleTimeout ?? .zero
-
-        // An idle timeout value of 0 implies the absence of idle timeout.
-        // Therefore when either of the idle timeouts is 0, consider the other
-        // one, else take the minimum of the two.
-        var minIdleTime: NetworkDuration = .zero
-        if idleTimeoutLocal == .zero {
-            minIdleTime = idleTimeoutRemote
-        } else if idleTimeoutRemote == .zero {
-            minIdleTime = idleTimeoutLocal
-        } else {
-            minIdleTime = min(idleTimeoutLocal, idleTimeoutRemote)
-        }
+        let minIdleTime = negotiatedIdleTimeout
         if keepaliveTimerID == nil {
             keepaliveTimerID = timer.insert(
                 description: "keepalive",
@@ -5761,6 +5803,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             log.info("Received valid stateless reset token")
             self.stats.increment(.statelessResetReceived)
             errorToReport = NetworkError.posix(ECONNRESET)
+            // `close` sees this and enters the draining state without sending a CONNECTION_CLOSE.
+            receivedStatelessReset = true
             close(in: &eventContext)
         }
     }
@@ -6006,7 +6050,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 }
             }
         }
-        configureTimeoutPostHandshake()
+        configureTimeoutPostHandshake(in: &eventContext)
     }
 
     // Prepares flow control variables in 0-RTT and after the handshake
@@ -6417,8 +6461,12 @@ extension QUICConnection {
                 return true
             }
             if !inboundStreamResult.created {
+                // The stream was not opened: it was already closed, so this frame is a stale
+                // retransmission; or there is no inbound flow handler and the stream was refused;
+                // or createInboundStreams closed the connection. Unless the connection is closing,
+                // the frame is dropped and the rest of the packet is still processed.
                 frame.frame.finalize(success: true)
-                return false
+                return closeError == nil
             }
         }
         guard let flowID = knownFlowID ?? knownFlows[streamID] else {
@@ -6456,18 +6504,21 @@ extension QUICConnection {
         packetNumberSpace: PacketNumberSpace,
         in eventContext: inout NetworkContext.EventContext
     ) -> Bool {
-        // 7.4.  Cryptographic Message Buffering
-        // Once the handshake completes, if an endpoint is unable to
-        // buffer all data in a CRYPTO frame, it MAY discard that CRYPTO
-        // frame and all CRYPTO frames received in the future, or it MAY
-        // close the connection with an CRYPTO_BUFFER_EXCEEDED error
-        // code.
+        // RFC 9000, Section 7.5: "Once the handshake completes, if an endpoint is unable to
+        // buffer all data in a CRYPTO frame, it MAY discard that CRYPTO frame and all CRYPTO
+        // frames received in the future, or it MAY close the connection with a
+        // CRYPTO_BUFFER_EXCEEDED error code. Packets containing discarded CRYPTO frames MUST be
+        // acknowledged because the packet has been received and processed by the transport even
+        // though the CRYPTO frame was discarded."
+        //
+        // A discarded CRYPTO frame therefore returns true, so the rest of the packet is still
+        // processed before the packet is acknowledged.
         if discardCryptoFrames {
             log.info(
                 "Discarded one crypto frame in the crypto PN space \(packetNumberSpace)"
             )
             frame.frame.finalize(success: false)
-            return false
+            return true
         }
         guard
             crypto.appendInput(frame, for: packetNumberSpace, in: &eventContext)
@@ -6490,8 +6541,10 @@ extension QUICConnection {
     ) -> Bool {
         let newRemoteMaxData = frame.max
         let oldRemoteMaxData = flowControlState.outboundMaxData
+        // A MAX_DATA that does not raise the limit is stale or reordered, which is not an error.
+        // It is ignored, and the rest of the packet is still processed.
         guard updateOutboundMaxData(to: frame.max) else {
-            return false
+            return true
         }
 
         log.datapath("MAX_DATA was \(oldRemoteMaxData), is now \(newRemoteMaxData)")
@@ -6529,28 +6582,26 @@ extension QUICConnection {
             return false
         }
 
-        let knownFlowID = knownFlows[streamID]
-
-        if knownFlowID == nil {
-            if streamID.isSendOnly(server: isServer) {
-                // client is sending an update for a stream we haven't (yet) opened
-                // close with STREAM_STATE_ERROR
-                close(with: .streamStateError, "MAX_STREAM_DATA for stream we haven't opened", in: &eventContext)
-                return false
-            }
-            // 4. create new stream
+        if knownFlows[streamID] == nil {
+            // RFC 9000, Section 3.2: "An endpoint opens a bidirectional stream when a
+            // MAX_STREAM_DATA or STOP_SENDING frame is received from the peer for that stream."
+            //
+            // For a stream we initiated, createInboundStreams ignores one we already closed, so a
+            // stale MAX_STREAM_DATA is dropped. It closes the connection with STREAM_STATE_ERROR
+            // for one we have not created yet. RFC 9000, Section 19.10: "Receiving a
+            // MAX_STREAM_DATA frame for a locally initiated stream that has not yet been created
+            // MUST be treated as a connection error of type STREAM_STATE_ERROR."
             let inboundStreamResult = createInboundStreams(streamID: streamID, in: &eventContext)
-            if inboundStreamResult.checkZombie {
-                return true
-            } else if !inboundStreamResult.created {
-                return false
+            if !inboundStreamResult.created {
+                // Unless createInboundStreams closed the connection, the frame is dropped and the
+                // rest of the packet is still processed.
+                return closeError == nil
             }
         }
-        guard let flowID = knownFlowID else {
-            log.error(
-                "MAX_STREAM_DATA for unknown stream [S\(streamID)] is not yet supported"
-            )
-            return false
+        // Looked up again because createInboundStreams may have just added the stream.
+        guard let flowID = knownFlows[streamID] else {
+            log.error("MAX_STREAM_DATA for [S\(streamID)], which has no flow")
+            return true
         }
         let remoteMaxStreamData = frame.max
         let processed: Void? = performOnStream(flowID, in: &eventContext) {
@@ -6580,28 +6631,42 @@ extension QUICConnection {
 
     // Handle incoming stream data blocked frame and notify application protocol if needed
     @inline(never)
-    func processStreamDataBlocked(frame: consuming FrameStreamDataBlocked) -> Bool {
-        guard let flowID = flowIdentifier(forStreamID: frame.id) else {
-            log.datapath("STREAM_DATA_BLOCKED for unknown stream \(frame.id)")
+    func processStreamDataBlocked(
+        frame: consuming FrameStreamDataBlocked,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        let streamID = frame.id
+        // RFC 9000, Section 19.13: "An endpoint that receives a STREAM_DATA_BLOCKED frame for a
+        // send-only stream MUST terminate the connection with error STREAM_STATE_ERROR."
+        if streamID.isSendOnly(server: isServer) {
+            log.error("[S\(streamID)] received STREAM_DATA_BLOCKED on a send-only stream")
+            close(with: .streamStateError, "STREAM_DATA_BLOCKED for send-only stream", in: &eventContext)
             return false
         }
-        let frameID = frame.id
-        let frameLimit = frame.limit
-        let processed = performOnStream(flowID) { (stream: inout Flow) -> Bool in
-            guard !stream.streamID!.isSendOnly(server: isServer) else {
-                log.error("[S\(frameID)] received STREAM_DATA_BLOCKED on a send-only stream")
-                return false
+        if knownFlows[streamID] == nil {
+            // RFC 9000, Section 3.2: "The receiving part of a stream initiated by a peer (types 1
+            // and 3 for a client, or 0 and 2 for a server) is created when the first STREAM,
+            // STREAM_DATA_BLOCKED, or RESET_STREAM frame is received for that stream."
+            let inboundStreamResult = createInboundStreams(streamID: streamID, in: &eventContext)
+            if !inboundStreamResult.created {
+                // Unless createInboundStreams closed the connection, the frame is dropped and the
+                // rest of the packet is still processed.
+                return closeError == nil
             }
-
+        }
+        guard let flowID = flowIdentifier(forStreamID: streamID) else {
+            log.datapath("STREAM_DATA_BLOCKED for [S\(streamID)], which has no flow")
+            return true
+        }
+        let frameLimit = frame.limit
+        _ = performOnStream(flowID) { (stream: inout Flow) in
             stream.log.info(
                 "Received STREAM_DATA_BLOCKED (max=\(frameLimit)), previous max stream data:  \(stream.flowControlState.inboundMaxData)"
             )
 
             stream.sendInboundFlowControlCreditForStreamDataBlocked(connection: self)
-
-            return true
         }
-        return processed ?? false
+        return true
     }
 
     func processMaxStreams(
@@ -6816,8 +6881,12 @@ extension QUICConnection {
     ) -> Bool {
         if frame.errorCode != 0 {
             self.applicationCloseError = QUICApplicationError(frame.errorCode, frame.reason)
-            receivedApplicationClose = true
         }
+        receivedApplicationClose = true
+        // The application reads the peer's error code and reason from the connection metadata.
+        // `close` hands this metadata object to the application and starts a new one.
+        connectionMetadata.applicationError = frame.errorCode
+        connectionMetadata.applicationErrorReason = frame.reason
         log.info("Received APPLICATION_CLOSE code: \(frame.errorCode), reason: '\(frame.reason)'")
         close(in: &eventContext)
         return true
@@ -6830,8 +6899,8 @@ extension QUICConnection {
     ) -> Bool {
         if frame.errorCode != 0 {
             self.closeError = QUICTransportError(frame.errorCode, frame.reason)
-            receivedConnectionClose = true
         }
+        receivedConnectionClose = true
         log.info("Received CONNECTION_CLOSE code: \(frame.errorCode), reason: '\(frame.reason)'")
         close(in: &eventContext)
         return true
@@ -7674,7 +7743,7 @@ extension QUICConnection {
         case .dataBlocked(let frame):
             return processDataBlocked(frame: frame)
         case .streamDataBlocked(let frame):
-            return processStreamDataBlocked(frame: frame)
+            return processStreamDataBlocked(frame: frame, in: &eventContext)
         case .streamsBlockedBidirectional(let frame):
             return processStreamsBlockedBidirectionalFrame(frame, in: &eventContext)
         case .streamsBlockedUnidirectional(let frame):

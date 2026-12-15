@@ -1817,6 +1817,117 @@ final class RecoveryTests: XCTestCase {
             "the application data probe must be recorded in the application data space"
         )
     }
+
+    private func installWriteKeys(_ levels: [TLSEncryptionLevel]) {
+        connection.context.onQueue {
+            for level in levels {
+                connection.protector.keyUpdate(
+                    for: level,
+                    cipherSuite: .aesGCM128SHA256,
+                    secret: SymmetricKey(size: .bits256),
+                    isWrite: true
+                )
+            }
+        }
+    }
+
+    /// Records an ack-eliciting packet in `space` that carried a PING, so a PTO can retransmit it.
+    private func recordRetransmittablePacket(space: PacketNumberSpace, number: Int64) {
+        connection.context.onQueue {
+            var packet = SentPacketRecord()
+            packet.identifier = .init(space: space, number: PacketNumber(number))
+            packet.isInFlightEligible = true
+            packet.isAckEliciting = true
+            packet.totalLength = 20 + 96
+            packet.sentPath = connection.currentPathID ?? .none
+            packet.transmittedItems.ping = true
+            sentPacket(packet, connection: connection)
+        }
+    }
+
+    /// Sends one Initial packet carrying a PING, a keep-alive one when `keepalive` is set. Unlike a recorded
+    /// packet it takes the connection's next Initial packet number, so the probes a PTO sends afterwards get
+    /// higher numbers and are recorded.
+    private func sendInitialPing(keepalive: Bool = false) {
+        connection.context.onQueue {
+            connection.withPendingItems(for: .initial) {
+                $0.ping = true
+                $0.isKeepalive = keepalive
+            }
+            _ = connection.fromExternal { eventContext in
+                connection.sendFrames(in: &eventContext)
+            }
+        }
+    }
+
+    /// The keep-alive flag of each Initial packet in flight, by packet number.
+    private func initialPacketsInFlight() -> [Int64: Bool] {
+        var packets: [Int64: Bool] = [:]
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .initial) { innerState in
+            for index in 0..<innerState.outstandingPackets.count {
+                let number = innerState.outstandingPackets[index].packet.number.value
+                packets[number] = innerState.outstandingPackets[index].packet.transmittedItems.isKeepalive
+            }
+        }
+        return packets
+    }
+
+    // A client has sent one Initial packet and two 0-RTT packets, each with a PING, and the handshake is not
+    // confirmed when the PTO fires. The PTO must not retransmit the 0-RTT packets: RFC 9002 Section 6.2.1 does
+    // not allow a PTO for the application data space before the handshake is confirmed, and a retransmission
+    // could go out under different keys than the original. The application data space must still hold only
+    // the two original packets.
+    func testPTOBeforeHandshakeConfirmedDoesNotRetransmitApplicationData() {
+        installWriteKeys([.earlyData])
+        recordBareAckElicitingPacket(space: .initial, number: 0, sentTime: connection.now)
+        recordRetransmittablePacket(space: .applicationData, number: 0)
+        recordRetransmittablePacket(space: .applicationData, number: 1)
+        XCTAssertFalse(connection.isHandshakeConfirmed)
+
+        firePTO()
+
+        XCTAssertEqual(
+            ackElicitingPacketsInFlight(in: .applicationData),
+            2,
+            "The PTO retransmitted application data before the handshake was confirmed"
+        )
+    }
+
+    // Two Initial packets, each with a PING, are in flight, and two Handshake packets with a PING are
+    // recorded as in flight too. A PTO retransmits at most two packets in all, starting with the Initial
+    // space, so it must send exactly the two Initial retransmissions and no Handshake packet. A client that
+    // sent a Handshake packet would also have dropped its Initial space.
+    func testPTORetransmitsAtMostTwoPacketsAcrossAllSpaces() {
+        installWriteKeys([.handshake])
+        sendInitialPing()
+        sendInitialPing()
+        recordRetransmittablePacket(space: .handshake, number: 0)
+        recordRetransmittablePacket(space: .handshake, number: 1)
+        XCTAssertEqual(initialPacketsInFlight().count, 2)
+        let sentBefore = connection.stats[.txPackets]
+
+        firePTO()
+
+        XCTAssertEqual(connection.stats[.txPackets] - sentBefore, 2, "The PTO must send exactly two packets")
+        XCTAssertEqual(initialPacketsInFlight().count, 4, "Both retransmissions must be Initial packets")
+        XCTAssertEqual(ackElicitingPacketsInFlight(in: .handshake), 2, "The PTO retransmitted a Handshake packet")
+    }
+
+    // Three Initial packets are in flight: packet 0 carried a keep-alive PING, packets 1 and 2 an ordinary
+    // PING. The PTO must retransmit the two most recent packets, 2 and 1, so neither probe is a keep-alive.
+    // Retransmitting the oldest two would make one probe a keep-alive.
+    func testPTORetransmitsTheMostRecentPackets() {
+        sendInitialPing(keepalive: true)
+        sendInitialPing()
+        sendInitialPing()
+        XCTAssertEqual(initialPacketsInFlight(), [0: true, 1: false, 2: false])
+
+        firePTO()
+
+        let probes = initialPacketsInFlight().filter { $0.key > 2 }
+        XCTAssertEqual(probes.count, 2, "The PTO must send two probes")
+        XCTAssertFalse(probes.values.contains(true), "The PTO retransmitted the oldest packet")
+    }
     #endif
 
     /// Makes the connection a server, which also gives it a recovery timer registered with the connection's

@@ -79,6 +79,24 @@ final class SwiftNetworkQUICECNTests: NetTestCase {
         )
     }
 
+    // The client sends 100 KB, so it sends far more than the 10 ECT-marked packets that ECN
+    // validation probes with, and the server echoes the ECN counts in its ACKs. The link does not
+    // change the marks, so validation must succeed and the client's path must reach `capable`.
+    func testQUICTestECNValidationReachesCapable() throws {
+        QUICTestHarness().runQUICTest(
+            blockSize: 1000,
+            blockCount: 100,
+            afterData: { harness in
+                harness.onContext {
+                    let state = harness.state?.clientInstance.withCurrentPath {
+                        (path: inout QUICPath) -> ECNState in path.ecnState.state
+                    }
+                    XCTAssertEqual(state, .capable)
+                }
+            }
+        )
+    }
+
     func testQUICTestECNMarkedPacketsDisabled() throws {
         let clientOptions = QUICProtocol.options()
         clientOptions.modifyConnectionOptions { $0.disableECN = true }
