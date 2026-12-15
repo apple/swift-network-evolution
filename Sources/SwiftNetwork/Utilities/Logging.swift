@@ -31,9 +31,11 @@ extension Logger {
     #if DisableDebugLogging
     // Specify the `DisableDebugLogging` trait to compile out info, debug, and datapath logging.
     static let swiftNetworkProtocolLoggingEnabled: Bool = false
-    static let swiftNetworkDatapathLoggingEnabled: Bool = false
     #else
     static let swiftNetworkProtocolLoggingEnabled: Bool = true
+    #endif
+
+    #if !NETWORK_PRIVATE
     #if DatapathLogging
     static let swiftNetworkDatapathLoggingEnabled: Bool = true
     #else
