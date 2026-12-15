@@ -415,6 +415,10 @@ final class StreamSendBufferTests: XCTestCase {
                     )
                     let firstUnacknowledged = acknowledged.firstIndex(of: false) ?? total
                     XCTAssertEqual(Int(buffer.storageStartOffset), firstUnacknowledged)
+                    // Ranges at or before the start offset have been merged into it and must be drained.
+                    XCTAssertTrue(
+                        buffer.acknowledgedDataRanges.ranges.allSatisfy { $0.lowerBound > buffer.storageStartOffset }
+                    )
                     XCTAssertEqual(finished, last && firstUnacknowledged == total)
                 }
             }
