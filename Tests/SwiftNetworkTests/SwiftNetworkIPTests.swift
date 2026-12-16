@@ -667,12 +667,11 @@ final class SwiftNetworkIPTests: NetTestCase {
             inputPacket = SwiftNetworkIPTests.inputIPv4Packet
         }
 
-        // (ECN bits, expected ECT(1), ECT(0), CE counts)
-        // IPProtocol.ECN maps raw value 1 to .ect0 and 2 to .ect1
+        // (ECN bits, expected ECT(1), ECT(0), CE counts), with the codepoints of RFC 3168
         let cases: [(ecn: UInt8, ect1: UInt64, ect0: UInt64, ce: UInt64)] = [
             (0x0, 0, 0, 0),  // Not-ECT
-            (0x1, 0, 1, 0),  // .ect0
-            (0x2, 1, 0, 0),  // .ect1
+            (0x1, 1, 0, 0),  // ECT(1)
+            (0x2, 0, 1, 0),  // ECT(0)
             (0x3, 0, 0, 1),  // CE
         ]
         for testCase in cases {
@@ -690,6 +689,15 @@ final class SwiftNetworkIPTests: NetTestCase {
                 expectedIPSnapshot: expected
             )
         }
+    }
+
+    /// The ECN values are the codepoints of the IP header, and a DSCP in the same byte doesn't hide them.
+    func testECNValuesAreTheWireCodepoints() {
+        XCTAssertEqual(IPProtocol.ECN.ect0.rawValue, 0b10, "ECT(0)")
+        XCTAssertEqual(IPProtocol.ECN.ect1.rawValue, 0b01, "ECT(1)")
+        XCTAssertEqual(IPProtocol.ECN.ce.rawValue, 0b11, "CE")
+        XCTAssertEqual(IPProtocol.ECN(46 << 2 | 0b10), .ect0, "A DSCP must not hide the codepoint")
+        XCTAssertEqual(IPProtocol.ECN(46 << 2 | 0b01), .ect1, "A DSCP must not hide the codepoint")
     }
 
     func testIPv4DataTransferSnapshot() {
