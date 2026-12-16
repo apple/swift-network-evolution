@@ -33,6 +33,7 @@ struct QUICPreferences {
     let migrationKeepaliveThreshold: Int = 2
     let migrationFallbackThreshold: NetworkDuration = .milliseconds(Migration.defaultFallbackThresholdMilliseconds)
     let migrationIgnoreLinkQuality: Bool = false
+    let pathRecoveryTimeout: NetworkDuration = .seconds(Migration.defaultPathRecoveryTimeoutSeconds)
     let maxSentPacketsCapacity: Int = 512
     let maxReceivedFramesCapacity: Int = 128
 
@@ -60,6 +61,8 @@ struct QUICPreferences: ~Copyable, Sendable {
     let migrationKeepaliveThreshold: Int
     let migrationFallbackThreshold: NetworkDuration
     let migrationIgnoreLinkQuality: Bool
+    // How long a connection that left it to the system runs without a path it can use
+    let pathRecoveryTimeout: NetworkDuration
     let quiclogDirectory: String
     let maxConnectivityProbes: Int
     let maxSentPacketsCapacity: Int
@@ -124,6 +127,15 @@ struct QUICPreferences: ~Copyable, Sendable {
             )
         )
         migrationIgnoreLinkQuality = QUICPreferences.findSetting("ignore_lqm", defaultValue: false)
+        // The setting is in seconds. A timeout that is not positive would fail a connection the moment it lost its
+        // path, so it is ignored.
+        let pathRecoverySeconds = QUICPreferences.findSetting(
+            "pulse_timeout",
+            defaultValue: Migration.defaultPathRecoveryTimeoutSeconds
+        )
+        pathRecoveryTimeout = .seconds(
+            pathRecoverySeconds > 0 ? pathRecoverySeconds : Migration.defaultPathRecoveryTimeoutSeconds
+        )
         maxConnectivityProbes = QUICPreferences.findSetting(
             "max_connectivity_probes",
             defaultValue: 3

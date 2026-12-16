@@ -38,6 +38,7 @@ final class QUICPathStateTests: XCTestCase {
             (from: .invalid, to: .routeEstablished),
 
             (from: .routeAvailable, to: .routeEstablished),
+            (from: .routeUnavailable, to: .routeAvailable),  // the route came back
 
             (from: .routeEstablished, to: .cidAssigned),
 

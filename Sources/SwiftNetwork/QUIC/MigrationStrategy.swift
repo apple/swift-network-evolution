@@ -28,6 +28,8 @@ struct MigrationContext: Equatable, Sendable {
         let priority: Int
         let isLossy: Bool
         let isFallback: Bool
+        // Leads to the address the server asked the client to move to (RFC 9000 9.6).
+        let isPreferredAddress: Bool
 
         init(
             identifier: MultiplexingPathIdentifier,
@@ -35,7 +37,8 @@ struct MigrationContext: Equatable, Sendable {
             isPrimary: Bool = false,
             priority: Int = 0,
             isLossy: Bool = false,
-            isFallback: Bool = false
+            isFallback: Bool = false,
+            isPreferredAddress: Bool = false
         ) {
             self.identifier = identifier
             self.state = state
@@ -43,6 +46,7 @@ struct MigrationContext: Equatable, Sendable {
             self.priority = priority
             self.isLossy = isLossy
             self.isFallback = isFallback
+            self.isPreferredAddress = isPreferredAddress
         }
     }
 
@@ -56,6 +60,10 @@ struct MigrationContext: Equatable, Sendable {
     // The path the peer sent its highest-numbered non-probing packet on, if a server has
     // received one.
     var peerPathID: MultiplexingPathIdentifier? = nil
+
+    // The client already moved to the server's preferred address. New paths lead there too, so it is not looked for
+    // again.
+    var hasMovedToPreferredAddress = false
 }
 
 // Something that happened to one of the connection's paths. Strategies decide from the context;
@@ -103,28 +111,113 @@ protocol MigrationStrategyProtocol: Equatable {
         now: NetworkClock.Instant,
         context: MigrationContext
     ) -> [MigrationDecision]
+
+    // Whether the strategy still has a path it would move to or bring up. A client whose path is gone and that has
+    // nothing left to try has lost its path.
+    func hasCandidate(context: MigrationContext) -> Bool
 }
 
 // The strategy a connection uses.
 @available(Network 0.1.0, *)
 enum MigrationStrategy: Equatable {
+    case disabled(DisabledStrategy)
     case followPrimary(FollowPrimaryStrategy)
     case followPeer(FollowPeerStrategy)
     case followPriority(FollowPriorityStrategy)
 
+    // A client moves to the address its server prefers whatever its strategy is, so that comes first. A validated
+    // preferred address is moved to before anything else is looked at.
     func pathEvent(
         _ event: MigrationEvent,
         now: NetworkClock.Instant,
         context: MigrationContext
     ) -> [MigrationDecision] {
-        switch self {
-        case .followPrimary(let strategy):
-            return strategy.pathEvent(event, now: now, context: context)
-        case .followPeer(let strategy):
-            return strategy.pathEvent(event, now: now, context: context)
-        case .followPriority(let strategy):
-            return strategy.pathEvent(event, now: now, context: context)
+        var decisions: [MigrationDecision] = []
+        if !isServer {
+            decisions = PreferredAddressStep.pathEvent(event, context: context)
+            if decisions.contains(where: { if case .migrateTo = $0 { true } else { false } }) {
+                return decisions
+            }
         }
+        switch self {
+        case .disabled(let strategy):
+            decisions += strategy.pathEvent(event, now: now, context: context)
+        case .followPrimary(let strategy):
+            decisions += strategy.pathEvent(event, now: now, context: context)
+        case .followPeer(let strategy):
+            decisions += strategy.pathEvent(event, now: now, context: context)
+        case .followPriority(let strategy):
+            decisions += strategy.pathEvent(event, now: now, context: context)
+        }
+        return decisions
+    }
+
+    func hasCandidate(context: MigrationContext) -> Bool {
+        if !isServer, PreferredAddressStep.hasCandidate(context: context) {
+            return true
+        }
+        switch self {
+        case .disabled(let strategy):
+            return strategy.hasCandidate(context: context)
+        case .followPrimary(let strategy):
+            return strategy.hasCandidate(context: context)
+        case .followPeer(let strategy):
+            return strategy.hasCandidate(context: context)
+        case .followPriority(let strategy):
+            return strategy.hasCandidate(context: context)
+        }
+    }
+
+    var isServer: Bool {
+        if case .followPeer = self { return true }
+        return false
+    }
+}
+
+// Moves a client to the address the server asked it to use (RFC 9000 9.6). The server can ask for this even when it
+// does not let the client migrate on its own, so the path to that address is followed whatever the client's strategy.
+@available(Network 0.1.0, *)
+enum PreferredAddressStep {
+    private static func target(_ context: MigrationContext) -> MigrationContext.PathSnapshot? {
+        guard !context.hasMovedToPreferredAddress, !context.currentPath.isPreferredAddress else { return nil }
+        return context.otherPaths.first { $0.isPreferredAddress && !$0.state.isUnusable }
+    }
+
+    static func pathEvent(_ event: MigrationEvent, context: MigrationContext) -> [MigrationDecision] {
+        guard let path = target(context) else { return [] }
+        switch path.state {
+        case .routeAvailable:
+            return event.pathIdentifier == path.identifier ? [.bringUp(path.identifier)] : []
+        case .routeEstablished:
+            return [.assignCID(path.identifier)]
+        case .cidAssigned:
+            return [.probe(path.identifier)]
+        case .validated:
+            return [.migrateTo(path.identifier)]
+        case .probing, .invalid, .unreachable, .closing, .routeUnavailable:
+            return []
+        }
+    }
+
+    static func hasCandidate(context: MigrationContext) -> Bool {
+        target(context) != nil
+    }
+}
+
+// Keeps a client on the path it has. A client whose multipath service is disabled, or that does not track paths at
+// all, never brings up another path or moves to one.
+@available(Network 0.1.0, *)
+struct DisabledStrategy: MigrationStrategyProtocol {
+    func pathEvent(
+        _ event: MigrationEvent,
+        now: NetworkClock.Instant,
+        context: MigrationContext
+    ) -> [MigrationDecision] {
+        []
+    }
+
+    func hasCandidate(context: MigrationContext) -> Bool {
+        false
     }
 }
 
@@ -137,6 +230,9 @@ enum MigrationStrategy: Equatable {
 // A path the system advises falling back to is always a candidate, ahead of the primary path, and the client stays on
 // it until the advice is withdrawn. A path nothing needs yet waits until the connection has data to send, or the
 // current path stops being usable.
+//
+// A client whose current path is gone moves to a validated path straight away, the primary one if it is validated,
+// rather than waiting for a path to become primary.
 @available(Network 0.1.0, *)
 struct FollowPrimaryStrategy: MigrationStrategyProtocol {
     func pathEvent(
@@ -155,10 +251,39 @@ struct FollowPrimaryStrategy: MigrationStrategyProtocol {
         if currentPath.isPrimary, !currentPath.state.isUnusable {
             return []
         }
+        if currentPath.state.isUnusable, let validated = Self.failover(from: usablePaths) {
+            return [.migrateTo(validated.identifier)]
+        }
         guard let primary = usablePaths.first(where: { $0.isPrimary }) else {
             return []
         }
         return step(primary, event: event, context: context)
+    }
+
+    func hasCandidate(context: MigrationContext) -> Bool {
+        let currentPath = context.currentPath
+        let usablePaths = context.otherPaths.filter { !$0.state.isUnusable }
+        if usablePaths.contains(where: { $0.isFallback || $0.isPrimary }) {
+            return true
+        }
+        return currentPath.state.isUnusable && Self.failover(from: usablePaths) != nil
+    }
+
+    // The validated path to move to when the current one is gone: the primary one, then the one with the highest
+    // priority, and among equals the lowest identifier.
+    private static func failover(from paths: [MigrationContext.PathSnapshot]) -> MigrationContext.PathSnapshot? {
+        var best: MigrationContext.PathSnapshot?
+        for path in paths where path.state.isValidated {
+            if let current = best {
+                if current.isPrimary != path.isPrimary {
+                    if current.isPrimary { continue }
+                } else if !FollowPriorityStrategy.ranks(path, above: current) {
+                    continue
+                }
+            }
+            best = path
+        }
+        return best
     }
 
     // The next step toward moving to `path`, if there is one to take now.
@@ -195,14 +320,24 @@ struct FollowPrimaryStrategy: MigrationStrategyProtocol {
 //   without; otherwise the higher priority wins, and among equals the lowest identifier.
 // - The client moves to the best validated candidate, even when a better one is still coming up:
 //   it can move again once that one validates.
+// - Losing packets on its own path with no candidate that is not, the client moves to a validated path that is losing
+//   packets too if it ranks above its own.
 // - Every candidate whose route is established gets a CID and is probed.
-// - While no candidate is coming up, the client brings up every available candidate of the best
-//   priority, and moves to whichever validates first. One of that priority being announced while
-//   others of it are coming up is brought up too; any other waits.
+// - While no candidate is coming up, the client brings up the best available candidate. When it probes paths of
+//   the same priority together, it brings up every available candidate of the best priority and moves to whichever
+//   validates first; one of that priority being announced while others of it are coming up is brought up too. Any
+//   other waits.
 // - A validated path the client leaves stays up, so it can go back to it without probing again.
 @available(Network 0.1.0, *)
 struct FollowPriorityStrategy: MigrationStrategyProtocol {
-    private static func ranks(
+    // Brings up every available candidate of the best priority together, rather than one at a time.
+    var probeSimultaneously = false
+
+    init(probeSimultaneously: Bool = false) {
+        self.probeSimultaneously = probeSimultaneously
+    }
+
+    static func ranks(
         _ path: MigrationContext.PathSnapshot,
         above other: MigrationContext.PathSnapshot
     ) -> Bool {
@@ -227,22 +362,31 @@ struct FollowPriorityStrategy: MigrationStrategyProtocol {
         return best
     }
 
-    func pathEvent(
-        _ event: MigrationEvent,
-        now: NetworkClock.Instant,
-        context: MigrationContext
-    ) -> [MigrationDecision] {
+    private static func candidates(_ context: MigrationContext) -> [MigrationContext.PathSnapshot] {
         let currentPath = context.currentPath
-        let candidates = context.otherPaths.filter {
+        return context.otherPaths.filter {
             guard !$0.state.isUnusable else { return false }
             if currentPath.state.isUnusable {
                 return true
             }
             if $0.isLossy {
-                return false
+                // Losing packets on both, the client still moves to a validated path that ranks above its own
+                return currentPath.isLossy && $0.state.isValidated && ranks($0, above: currentPath)
             }
             return currentPath.isLossy || $0.priority > currentPath.priority
         }
+    }
+
+    func hasCandidate(context: MigrationContext) -> Bool {
+        !Self.candidates(context).isEmpty
+    }
+
+    func pathEvent(
+        _ event: MigrationEvent,
+        now: NetworkClock.Instant,
+        context: MigrationContext
+    ) -> [MigrationDecision] {
+        let candidates = Self.candidates(context)
         guard !candidates.isEmpty else {
             return []
         }
@@ -272,17 +416,17 @@ struct FollowPriorityStrategy: MigrationStrategyProtocol {
         guard let target = Self.best(available) else {
             return decisions
         }
-        if let leading = Self.best(comingUp), leading.priority != target.priority {
+        if let leading = Self.best(comingUp), !probeSimultaneously || leading.priority != target.priority {
             return decisions
         }
-        let targets = available.filter { $0.priority == target.priority }
+        let targets = probeSimultaneously ? available.filter { $0.priority == target.priority } : [target]
 
-        // Another route being announced again cannot change which path to bring up, and asking
+        // A route of another priority being announced again cannot change which path to bring up, and asking
         // again cannot help a route that is still coming up.
         let identifier = event.pathIdentifier
-        if !targets.contains(where: { $0.identifier == identifier }),
-            context.otherPaths.contains(where: { $0.identifier == identifier && $0.state == .routeAvailable })
-        {
+        if context.otherPaths.contains(where: {
+            $0.identifier == identifier && $0.state == .routeAvailable && $0.priority != target.priority
+        }) {
             return decisions
         }
         return decisions + targets.map { .bringUp($0.identifier) }
@@ -291,7 +435,8 @@ struct FollowPriorityStrategy: MigrationStrategyProtocol {
 
 // Keeps a server on the path the peer last sent a non-probing packet on.
 //
-// - A path whose route becomes available is brought up.
+// - A path whose route becomes available is brought up. A server is only given paths for the addresses its peer
+//   sends from.
 // - A path the peer sends a probing packet on is given a CID, and validated once it has one.
 // - The path the peer sends its highest-numbered non-probing packet on is given a CID and
 //   validated, and the server moves to it as soon as validation starts. A server that permits the
@@ -361,6 +506,11 @@ struct FollowPeerStrategy: MigrationStrategyProtocol {
             decisions += context.otherPaths.map { .tearDown($0.identifier) }
         }
         return decisions
+    }
+
+    // A server goes where its peer goes, and does not search for a path of its own.
+    func hasCandidate(context: MigrationContext) -> Bool {
+        false
     }
 }
 #endif

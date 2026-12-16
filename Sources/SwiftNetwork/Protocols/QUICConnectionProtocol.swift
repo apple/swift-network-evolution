@@ -244,13 +244,17 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             set { self._maxPTODuration = newValue }
         }
 
-        internal var _pathRecoveryTimeout: NetworkDuration = .seconds(20)
-        /// How long a client may wait for a usable path while it has data to send
-        /// before it is closed with ETIMEDOUT.
-        /// The default is 20 seconds; `.zero` disables it.
-        public var pathRecoveryTimeout: NetworkDuration {
-            get { self._pathRecoveryTimeout }
-            set { self._pathRecoveryTimeout = newValue }
+        /// How long a connection keeps looking for a replacement path after it
+        /// loses the path it was using.
+        public enum PathRecoveryTimeout: Sendable, Equatable {
+            /// Let the system choose how long to keep searching.
+            case systemDefault
+            /// Never let the path recovery timer fail the connection. This
+            /// disables only this timer; other path errors can still fail the
+            /// connection, and the idle timeout still applies.
+            case disabled
+            /// Give up on the search after this long.
+            case timeout(NetworkDuration)
         }
 
         internal var _multipathService: Parameters.MultipathServiceType?
@@ -280,10 +284,25 @@ public struct QUICConnectionProtocol: NetworkProtocol {
         }
 
         internal var _ignoreLinkQuality = MigrationOptionDefaults.current.ignoreLinkQuality
-        /// Whether the link quality of the paths is left out of the decision to fall back.
+        /// Whether the link quality of the paths is left out of the decision to fall back, so that it never holds a
+        /// fallback back.
         public var ignoreLinkQuality: Bool {
             get { self._ignoreLinkQuality }
             set { self._ignoreLinkQuality = newValue }
+        }
+
+        internal var _pathRecoveryTimeout: PathRecoveryTimeout = .systemDefault
+        /// Maximum time the connection runs without a path it can use after
+        /// losing the one it was using.
+        ///
+        /// The clock covers the whole search for a replacement, including the
+        /// time each candidate spends being probed, and stops as soon as the
+        /// connection has a usable path again. Clients that know an alternate
+        /// path is unlikely to work set this so that an unreachable peer
+        /// surfaces promptly instead of after every candidate's full backoff.
+        public var pathRecoveryTimeout: PathRecoveryTimeout {
+            get { self._pathRecoveryTimeout }
+            set { self._pathRecoveryTimeout = newValue }
         }
 
         #if !NETWORK_EMBEDDED

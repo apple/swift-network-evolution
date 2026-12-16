@@ -99,6 +99,9 @@ final class SwiftNetworkQUICStackTests: NetTestCase {
 
         let quicOptions = QUICStreamProtocol.options()
         quicOptions.modifyTLSOptions { $0 = tlsOptions }
+        // These stacks put QUIC above UDP as an application protocol, which is where QUIC carried inside another
+        // protocol sits, so they ask it to migrate, as the first hop to a proxy does.
+        quicOptions.modifyConnectionOptions { $0.migrationForNonTransport = true }
 
         if sourceConnectionIDLength > 0 {
             quicOptions.modifyConnectionOptions { $0.sourceConnectionIDLength = sourceConnectionIDLength }

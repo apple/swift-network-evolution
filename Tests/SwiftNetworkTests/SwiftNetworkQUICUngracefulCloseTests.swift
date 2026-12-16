@@ -155,12 +155,14 @@ final class SwiftNetworkQUICUngracefulCloseTests: NetTestCase {
 
     #if canImport(SwiftNetwork)
     // The client loses its only path with stream data still to send. Nothing is in flight, so PTO never
-    // fires, and with no idle timeout only the path recovery timer closes the connection.
+    // fires, and with no idle timeout only the path recovery timer closes the connection. A path could still be
+    // injected, so the client waits out the timeout it set rather than failing as soon as it has nothing to try.
     func testQUICClientWithQueuedDataClosesWhenItsPathGoesAway() throws {
         let clientOptions = QUICProtocol.options()
         clientOptions.modifyConnectionOptions {
             $0.idleTimeout = .zero
-            $0.pathRecoveryTimeout = .seconds(2)
+            $0.pathRecoveryTimeout = .timeout(.seconds(2))
+            $0.ignorePathErrors = true
         }
         let serverOptions = QUICProtocol.options()
         serverOptions.modifyConnectionOptions { $0.idleTimeout = .zero }
