@@ -1365,6 +1365,110 @@ final class SwiftNetworkIPTests: NetTestCase {
         )
     }
 
+    /// Sends a datagram of `payloadLength` bytes on an IPv6 path with a 64-byte MTU, and checks that IP sends it in
+    /// `expectedPacketCount` packets, which are fragments when there is more than one.
+    private func sendIPv6Datagram(payloadLength: Int, expectedPacketCount: Int) {
+        let mtu = 64
+        let ipv6HeaderLength = 40
+        let fragmentHeaderLength = 8
+        let fragmentNextHeader: UInt8 = 44  // IPPROTO_FRAGMENT
+        let payload = [UInt8](repeating: 0xA5, count: payloadLength)
+        let localAddress = Self.ipv6Endpoints.local
+        let remoteAddress = Self.ipv6Endpoints.remote
+        let parameters = Parameters()
+        let expectation = XCTestExpectation()
+        let context = parameters.context
+        context.async {
+            defer { expectation.fulfill() }
+            var path = PathProperties(parameters: parameters)
+            path.directInterface = Interface(index: 1, name: "lo0", type: .loopback, subtype: .other, mtu: mtu)
+            path.effectiveMTU = UInt32(mtu)
+
+            let storage = TestNetworkProtocolStorage(context: context)
+            let (ipUpper, ipLower) = storage.createTestIPInstance()
+            let ipOptions = IPProtocol.options()
+            ipOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 2)
+            ipOptions.setProtocolInstance(ipUpper.identifier)
+            parameters.defaultStack.internet = .ip(ipOptions)
+            let udpOptions = UDPProtocol.options()
+            udpOptions.noMetadata = true
+            udpOptions.setLogID(prefix: "C", parent: "1", protocolLogIDNumber: 1)
+            parameters.defaultStack.transport = .udp(udpOptions)
+
+            let (upperHarness, upperHarnessLinkage) = storage.createDatagramUpperHarness(
+                identifier: "Client",
+                local: localAddress,
+                remote: remoteAddress,
+                parameters: parameters,
+                path: path,
+                context: parameters.context
+            )
+            let (lowerHarness, lowerHarnessLinkage) = storage.createDatagramLowerHarness(
+                identifier: "Client",
+                context: parameters.context
+            )
+            do {
+                try upperHarnessLinkage.invokeAttachLowerProtocol(
+                    ipLower,
+                    remote: remoteAddress,
+                    local: localAddress,
+                    parameters: parameters,
+                    path: path
+                )
+                try ipUpper.invokeAttachLowerProtocol(
+                    lowerHarnessLinkage,
+                    remote: remoteAddress,
+                    local: localAddress,
+                    parameters: parameters,
+                    path: path
+                )
+            } catch {
+                XCTFail("Failed to attach IP: \(error)")
+                return
+            }
+            upperHarness.start { connected in XCTAssertTrue(connected) }
+
+            _ = upperHarness.write(payload)
+            var packets: [[UInt8]] = []
+            while lowerHarness.hasOutboundPackets {
+                if let packet = lowerHarness.extractLastOutboundPacket() { packets.append(packet) }
+            }
+            XCTAssertEqual(packets.count, expectedPacketCount)
+            if expectedPacketCount == 1 {
+                if let packet = packets.first, packet.count == ipv6HeaderLength + payloadLength {
+                    XCTAssertNotEqual(packet[6], fragmentNextHeader, "A whole packet has no fragment header")
+                    XCTAssertEqual(Array(packet.suffix(payloadLength)), payload)
+                } else {
+                    XCTFail("The datagram is not sent in one packet of \(ipv6HeaderLength + payloadLength) bytes")
+                }
+            } else {
+                var fragmentedPayloadLength = 0
+                for packet in packets {
+                    guard packet.count > ipv6HeaderLength + fragmentHeaderLength else {
+                        XCTFail("A fragment of \(packet.count) bytes has no payload")
+                        continue
+                    }
+                    XCTAssertEqual(packet[6], fragmentNextHeader)
+                    fragmentedPayloadLength += packet.count - ipv6HeaderLength - fragmentHeaderLength
+                }
+                XCTAssertEqual(fragmentedPayloadLength, payloadLength)
+            }
+
+            upperHarness.stop()
+            upperHarness.teardown()
+        }
+        wait(for: [expectation], timeout: 10.0)
+    }
+
+    func testIPv6SendsADatagramThatFillsTheMTUWhole() {
+        // 64 bytes less the 40-byte IPv6 header, which is 8 bytes more than a fragment holds
+        sendIPv6Datagram(payloadLength: 24, expectedPacketCount: 1)
+    }
+
+    func testIPv6FragmentsADatagramOneByteBiggerThanAPacketHolds() {
+        sendIPv6Datagram(payloadLength: 25, expectedPacketCount: 2)
+    }
+
     func testIPv6OutboundFragmentation() {
         // Send a 29-byte payload on a path with MTU set to 64 and fragmentation enabled.
         // IPv6 base header is 40 bytes, Fragment Extension Header is 8 bytes (total overhead = 48).

@@ -90,6 +90,11 @@ public struct AddressEndpoint: EndpointProtocol, EndpointCommonProtocol, Sendabl
             self.interface = interface
         }
 
+        // If link local set the scope
+        if case .v6 = self.type, address.isScopeEmbedded, let interface = self.interface {
+            self.scope = UInt32(clamping: interface.index)
+        }
+
         self.ethernetAddress = ethernetAddress
     }
 

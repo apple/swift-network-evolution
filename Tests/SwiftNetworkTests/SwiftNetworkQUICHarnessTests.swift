@@ -75,9 +75,8 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
 
     #if canImport(Dispatch)
     func testQUICHandshakeConcurrent() throws {
-        // Threads need the system clock; a mock clock is driven from one thread.
-        try XCTSkipUnless(QUICTestHarness.usesRealTime, "Needs the system clock")
-
+        // Runs on the system clock whichever clock the other tests use: a mock clock is driven from
+        // one thread, and these handshakes run on many.
         let context = NetworkContext(identifier: "concurrent")
         let queue = DispatchQueue(label: "concurrent queue", attributes: .concurrent)
         let group = DispatchGroup()
@@ -1511,6 +1510,2098 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
         XCTAssertEqual(packetSizes.filter { $0 >= 1200 }.count, 6, "chaff should run twice: \(packetSizes)")
     }
 }
+
+#if canImport(SwiftNetwork)
+// Path MTU discovery on the harness's IPv4 loopback path. The probe sizes below are UDP payload
+// sizes: the probed MTU minus 28 bytes of IPv4 and UDP headers. The client starts at 1200 bytes on
+// an interface with an MTU of 1500, so every size in the MTU table between the two is probed. The
+// harness only runs over IPv4, so these tests do not cover IPv6, whose headers take 48 bytes.
+@available(Network 0.1.0, *)
+extension SwiftNetworkQUICHarnessTests {
+
+    /// The UDP payload sizes of the probes for the MTUs 1280, 1300, 1350, 1370, 1390, 1410, 1430,
+    /// 1450, 1492 and 1500, which follow the starting MTU of 1228 in the MTU table.
+    private static let pmtudProbeSizesTo1500 = [1252, 1272, 1322, 1342, 1362, 1382, 1402, 1422, 1464, 1472]
+
+    // After the handshake the idle client probes every MTU in the table from 1280 to the interface MTU
+    // of 1500, one probe at a time, each once the previous one is acknowledged. The search ends at
+    // 1500 with a maximum segment size of 1472.
+    func testProbesClimbTheMTUTableToTheInterfaceMTU() {
+        pmtudRunHandshake { harness, client, probes in
+            harness.wait(until: { !pmtudPathIsSearching(client) }, timeout: 10.0, "path MTU discovery to finish")
+            XCTAssertEqual(probes.pmtudProbeSizes, Self.pmtudProbeSizesTo1500)
+            XCTAssertEqual(pmtudMSS(client, harness), 1472)
+        }
+    }
+
+    // The server's max_udp_payload_size transport parameter is 1400. The client probes up to an MTU
+    // of 1410 (1382 bytes), then probes exactly 1400 bytes in place of the next MTU in the table,
+    // 1430, and stops there with a maximum segment size of 1400.
+    func testProbingStopsAtThePeerMaximumUDPPayloadSize() {
+        let serverOptions = QUICProtocol.options()
+        serverOptions.connectionOptions.maxUDPPayloadSize = 1400
+        pmtudRunHandshake(serverOptions: serverOptions) { harness, client, probes in
+            harness.wait(until: { !pmtudPathIsSearching(client) }, timeout: 10.0, "path MTU discovery to finish")
+            XCTAssertEqual(probes.pmtudProbeSizes, [1252, 1272, 1322, 1342, 1362, 1382, 1400])
+            XCTAssertEqual(pmtudMSS(client, harness), 1400)
+        }
+    }
+
+    // Once the client has discovered an MTU of 1500, every datagram it sends is lost. It sends 1300
+    // bytes of stream data, which fit in one 1472-byte packet, and the probe timer fires. The maximum
+    // segment size stays at 1472 for the first three probe timeouts and drops to 1252 (an MTU of 1280)
+    // on the fourth. Once datagrams get through again, the server receives every byte.
+    func testFourthProbeTimeoutFallsBackToTheMinimumMTU() {
+        pmtudRunBlackhole(streamBytes: 1300)
+    }
+
+    // As in the blackhole test above, but the client sends 1230 bytes, which fit in one packet at the
+    // discovered MTU but not at the minimum MTU, so the data must be split over two packets after the
+    // fallback. The server receives every byte.
+    func testDataCloseToTheMinimumMTUIsSplitAfterTheFallback() {
+        pmtudRunBlackhole(streamBytes: 1230)
+    }
+
+    // The client sends its Initial packets at 1322 bytes (an MTU of 1350), so it starts probing at the
+    // next MTU in the table, 1370, and climbs to 1500. When a blackhole follows, the fourth probe
+    // timeout drops the maximum segment size back to the initial size of 1322, not to 1252: the
+    // connection never sets a maximum segment size below the one it started with.
+    func testHighInitialPacketSizeProbesUpFromItAndFallsBackToIt() {
+        let clientOptions = QUICProtocol.options()
+        clientOptions.connectionOptions.initialPacketSize = 1322
+        pmtudRunBlackhole(
+            streamBytes: 1400,
+            clientOptions: clientOptions,
+            clientMTU: 1500,
+            expectedProbeSizes: [1342, 1362, 1382, 1402, 1422, 1464, 1472],
+            fallbackMSS: 1322
+        )
+    }
+
+    // After the client has discovered an MTU of 1500, a packet too big message reports an MTU of 1300,
+    // below the current MTU. The client drops its maximum segment size to 1252 (an MTU of 1280) at
+    // once, and its next probe is for the reported MTU of 1300 (1272 bytes). RFC 8899, Section 4.6.2,
+    // for BASE_PLPMTU <= PL_PTB_SIZE < PLPMTU: "The PLPMTU SHOULD be set to BASE_PLPMTU (the PLPMTU is
+    // reduced to the BASE_PLPMTU to avoid unnecessary packet loss when a black hole is encountered)."
+    func testPacketTooBigBelowTheCurrentMTUFallsBackAndProbesTheReportedMTU() {
+        pmtudRunHandshake { harness, client, probes in
+            harness.wait(until: { !pmtudPathIsSearching(client) }, timeout: 10.0, "path MTU discovery to finish")
+            XCTAssertEqual(pmtudMSS(client, harness), 1472)
+            let probesBefore = probes.pmtudProbeSizes.count
+
+            harness.onContext {
+                pmtudPacketTooBig(client, nextMTU: 1300)
+            }
+            XCTAssertEqual(pmtudMSS(client, harness), 1252)
+            harness.wait(
+                until: { probes.pmtudProbeSizes.count > probesBefore },
+                timeout: 5.0,
+                "a probe after the packet too big message"
+            )
+            XCTAssertEqual(probes.pmtudProbeSizes.dropFirst(probesBefore).first, 1272)
+        }
+    }
+
+    // After the client has discovered an MTU of 1500, a packet too big message reports an MTU of 1227,
+    // one byte less than the 1228-byte MTU that carries a 1200-byte UDP payload over IPv4. The client
+    // must ignore it: its maximum segment size stays 1472 and it sends no probe. RFC 9000, Section
+    // 14.2.1: "An endpoint MUST ignore an ICMP message that claims the PMTU has decreased below QUIC's
+    // smallest allowed maximum datagram size."
+    func testPacketTooBigBelowTheSmallestDatagramSizeIsIgnored() {
+        pmtudRunHandshake { harness, client, probes in
+            harness.wait(until: { !pmtudPathIsSearching(client) }, timeout: 10.0, "path MTU discovery to finish")
+            let probesBefore = probes.pmtudProbeSizes.count
+
+            harness.onContext {
+                pmtudPacketTooBig(client, nextMTU: 1227)
+            }
+            _ = harness.reached({ false }, within: 2.0)
+            XCTAssertEqual(pmtudMSS(client, harness), 1472)
+            XCTAssertEqual(probes.pmtudProbeSizes.count, probesBefore, "No probe may follow an ignored message")
+        }
+    }
+
+    // The client has confirmed an MTU of 1300 and its probe for 1350 is in flight when a packet too big
+    // message reports an MTU of 1300. The search ends there: the acknowledgment of the 1350 probe
+    // that follows does not raise the maximum segment size above 1272, and no further probe is sent.
+    // RFC 8899, Section 5.2: "The state is exited to enter SEARCH_COMPLETE when the PROBE_COUNT
+    // reaches MAX_PROBES, a validated PTB is received that corresponds to the last successfully probed
+    // size (PL_PTB_SIZE = PLPMTU), or a probe of size MAX_PLPMTU is acknowledged (PLPMTU = MAX_PLPMTU)."
+    //
+    // The packet too big message is delivered when the client sends the 1350 probe (1322 bytes), not
+    // when the test sees the MTU reach 1300. The MTU stays at 1300 only until the 1350 probe is
+    // acknowledged, which on the system clock can happen between two polls of the test thread.
+    func testPacketTooBigAtTheCurrentMTUEndsTheSearch() {
+        let packetTooBig = PMTUDPacketTooBigOnProbe(probeSize: 1322, nextMTU: 1300)
+        pmtudRunHandshake(packetTooBig: packetTooBig) { harness, client, probes in
+            harness.wait(
+                until: { packetTooBig.mtuWhenDelivered != nil },
+                timeout: 10.0,
+                "the packet too big message sent with the 1350 probe"
+            )
+            harness.onContext {
+                XCTAssertEqual(packetTooBig.mtuWhenDelivered, 1300, "The 1300 probe was not acknowledged first")
+                XCTAssertEqual(packetTooBig.searchingAfterDelivery, false, "The search did not end")
+            }
+
+            // Long enough for the 1350 probe to be acknowledged and for any further probe to go out.
+            _ = harness.reached({ false }, within: 2.0)
+            XCTAssertEqual(probes.pmtudProbeSizes, [1252, 1272, 1322])
+            XCTAssertEqual(pmtudMSS(client, harness), 1272)
+        }
+    }
+
+    /// Runs the handshake with the client starting at 1200 bytes on an interface with an MTU of 1500,
+    /// and records what the client sends, then runs `body` with the client connection. With
+    /// `packetTooBig`, the client also gets a packet too big message when it sends the probe that
+    /// `packetTooBig` names.
+    private func pmtudRunHandshake(
+        clientOptions: ProtocolOptions<QUICProtocol> = QUICProtocol.options(),
+        serverOptions: ProtocolOptions<QUICProtocol> = QUICProtocol.options(),
+        clientMTU: Int = 1200,
+        packetTooBig: PMTUDPacketTooBigOnProbe? = nil,
+        body: @escaping (QUICTestHarness, QUICConnection, QUICBridgeSentDatagrams) -> Void
+    ) {
+        // These tests check that an idle connection probes, so the cost of a probe is not weighed
+        // against the bytes it would save.
+        clientOptions.connectionOptions.pmtudIgnoreCost = true
+        let harness = QUICTestHarness()
+        let sent = QUICBridgeSentDatagrams(harness)
+        let record = sent.handler
+        packetTooBig?.attach(to: harness)
+        let observe: BridgeObserveFrameHandler = { firstByte, size in
+            record?(firstByte, size)
+            packetTooBig?.observe(firstByte: firstByte, size: size)
+        }
+        harness.runQUICTest(
+            clientOptions: clientOptions,
+            serverOptions: serverOptions,
+            // `afterData` rather than `afterHandshake`: the harness counts the streams it opened
+            // itself before `afterData` runs, and some tests open one of their own.
+            afterData: { harness in
+                guard let client = harness.state?.clientInstance else {
+                    XCTFail("Client instance missing after handshake")
+                    return
+                }
+                body(harness, client, sent)
+            },
+            bridgeObserveFrameHandler: observe,
+            clientMTU: clientMTU,
+            clientInterfaceMTU: 1500
+        )
+    }
+
+    private func pmtudRunBlackhole(
+        streamBytes: Int,
+        clientOptions: ProtocolOptions<QUICProtocol> = QUICProtocol.options(),
+        clientMTU: Int = 1200,
+        expectedProbeSizes: [Int] = pmtudProbeSizesTo1500,
+        fallbackMSS: Int = 1252
+    ) {
+        pmtudRunHandshake(clientOptions: clientOptions, clientMTU: clientMTU) { harness, client, probes in
+            harness.wait(until: { !pmtudPathIsSearching(client) }, timeout: 10.0, "path MTU discovery to finish")
+            XCTAssertEqual(probes.pmtudProbeSizes, expectedProbeSizes)
+            XCTAssertEqual(pmtudMSS(client, harness), 1472)
+
+            guard let clientStream = harness.createNewStream(identifier: "C1") else {
+                XCTFail("Failed to create client stream")
+                return
+            }
+            var serverStream: StreamUpperHarness<TestStreamLinkageFamily>?
+            harness.onContext {
+                harness.state?.serverHarness.waitForNewFlow {
+                    serverStream = harness.state?.serverHarness.upperHarnesses.last
+                }
+            }
+
+            // Every datagram the client sends from here on is lost, starting with the stream data.
+            harness.onContext {
+                harness.setClientDatagramDrops(DatagramDrops(0...Int.max - 1))
+                XCTAssertTrue(clientStream.write([UInt8](repeating: 0x5a, count: streamBytes), sendFIN: true))
+            }
+
+            harness.wait(until: { pmtudPTOCount(client) >= 3 }, timeout: 10.0, "the probe timer to fire three times")
+            XCTAssertEqual(pmtudMSS(client, harness), 1472, "The MSS fell back before the fourth PTO")
+            harness.wait(until: { pmtudPTOCount(client) >= 4 }, timeout: 10.0, "the probe timer to fire a fourth time")
+            XCTAssertEqual(pmtudMSS(client, harness), fallbackMSS, "The fourth PTO did not fall back")
+
+            harness.onContext {
+                harness.setClientDatagramDrops(nil)
+            }
+            var bytesReceived = 0
+            harness.wait(
+                until: {
+                    while let read = serverStream?.readAndDrop(), read > 0 { bytesReceived += read }
+                    return bytesReceived == streamBytes
+                },
+                timeout: 30.0,
+                "the server to receive every byte"
+            )
+        }
+    }
+}
+
+@available(Network 0.1.0, *)
+extension QUICBridgeSentDatagrams {
+    /// The sizes of the short header datagrams of at least 1200 bytes. After the handshake an idle client
+    /// sends nothing else that large, and the server, which starts at its path maximum, sends no probes.
+    fileprivate var pmtudProbeSizes: [Int] {
+        all.filter { $0.firstByte & 0x80 == 0 && $0.size >= 1200 }.map(\.size)
+    }
+}
+
+/// Delivers a packet too big message to the client when the client sends its first short header
+/// datagram of `probeSize` bytes, before the server can receive that datagram.
+///
+/// The bridge calls observe handlers on the context from inside the client's send, before it queues
+/// the datagram's delivery to the server. The message is queued on the same context queue from
+/// there, so it reaches the client while the probe is in flight, whichever clock the test runs on.
+@available(Network 0.1.0, *)
+private final class PMTUDPacketTooBigOnProbe: @unchecked Sendable {
+    private let probeSize: Int
+    private let nextMTU: Int
+    /// Set by `pmtudRunHandshake` before the handshake starts. Holds the harness that runs the client.
+    private var harness: QUICTestHarness?
+    /// Whether the probe has been seen. Read and written on the context only.
+    private var probeSeen = false
+    /// The client's path MTU just before the message, or `nil` until it is delivered. Read and
+    /// written on the context only.
+    private(set) var mtuWhenDelivered: Int?
+    /// Whether the client was still searching just after the message. Read and written on the
+    /// context only.
+    private(set) var searchingAfterDelivery: Bool?
+
+    init(probeSize: Int, nextMTU: Int) {
+        self.probeSize = probeSize
+        self.nextMTU = nextMTU
+    }
+
+    func attach(to harness: QUICTestHarness) {
+        self.harness = harness
+    }
+
+    func observe(firstByte: UInt8, size: Int) {
+        guard firstByte & 0x80 == 0, size == probeSize, !probeSeen, let harness else { return }
+        probeSeen = true
+        let nextMTU = self.nextMTU
+        harness.context.async { [self] in
+            guard let client = harness.state?.clientInstance else {
+                XCTFail("The client is missing when its probe is sent")
+                return
+            }
+            mtuWhenDelivered = pmtudCurrentPathMTU(client)
+            pmtudPacketTooBig(client, nextMTU: nextMTU)
+            searchingAfterDelivery = pmtudPathIsSearching(client)
+        }
+    }
+}
+
+@available(Network 0.1.0, *)
+private func pmtudPathIsSearching(_ connection: QUICConnection) -> Bool {
+    connection.withCurrentPath { (path: inout QUICPath) in path.pmtudIsSearching } ?? false
+}
+
+@available(Network 0.1.0, *)
+private func pmtudCurrentPathMTU(_ connection: QUICConnection) -> Int {
+    connection.withCurrentPath { (path: inout QUICPath) in path.pmtudState.currentPathMTU } ?? 0
+}
+
+/// Delivers a packet too big message reporting `nextMTU` for the connection's current path, the way
+/// whatever receives ICMP would. Runs on the context.
+@available(Network 0.1.0, *)
+private func pmtudPacketTooBig(_ connection: QUICConnection, nextMTU: Int) {
+    connection.fromExternal { eventContext in
+        guard let pathID = connection.currentPathID else {
+            XCTFail("Client path missing")
+            return
+        }
+        connection.packetTooBigReceived(nextMTU: nextMTU, on: pathID, in: &eventContext)
+    }
+}
+
+@available(Network 0.1.0, *)
+private func pmtudPTOCount(_ connection: QUICConnection) -> Int {
+    connection.withCurrentPath { (path: inout QUICPath) in path.recoveryState.PTOCount } ?? 0
+}
+
+@available(Network 0.1.0, *)
+private func pmtudMSS(_ connection: QUICConnection, _ harness: QUICTestHarness) -> Int {
+    var mss = 0
+    harness.onContext {
+        mss = connection.withCurrentPath { (path: inout QUICPath) in path.mss } ?? 0
+    }
+    return mss
+}
+
+// MARK: Flow control and stream limits
+
+@available(Network 0.1.0, *)
+extension SwiftNetworkQUICHarnessTests {
+
+    /// Processes `frames` on the client as if one packet from the server had carried them, then
+    /// finishes the packet the way the receive path does: inbound stream data goes to the
+    /// application, and the frames the packet made pending are sent.
+    private func flowControlClientReceives(
+        _ harness: QUICTestHarness,
+        _ frames: [FlowControlServerFrame],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        harness.onContext(
+            {
+                guard let client = harness.state?.clientInstance, let pathID = client.currentPathID else {
+                    XCTFail("The client has no current path", file: file, line: line)
+                    return
+                }
+                client.fromExternal { eventContext in
+                    for frame in frames where !client.state.isTerminal {
+                        _ = client.processFrame(
+                            frame.quicFrame,
+                            packetNumberSpace: .applicationData,
+                            pathID: pathID,
+                            in: &eventContext
+                        )
+                    }
+                    client.inboundStopping(path: pathID, in: &eventContext)
+                }
+            },
+            file: file,
+            line: line
+        )
+    }
+
+    // MARK: RESET_STREAM
+
+    // The server sends 2730 bytes on stream 0 and resets it with a final size of 8000, and then
+    // resets it again with a final size of 2331. A second final size that differs from the one
+    // already established must close the connection with FINAL_SIZE_ERROR.
+    func testResetStreamWithADifferentFinalSizeClosesWithFinalSizeError() {
+        QUICTestHarness().runQUICTest(afterData: { harness in
+            guard harness.createNewStream(identifier: "C1") != nil else { return }
+            self.flowControlClientReceives(
+                harness,
+                [
+                    .stream(id: 0, offset: 0, length: 1365),
+                    .stream(id: 0, offset: 1365, length: 1365),
+                ]
+            )
+            self.flowControlClientReceives(harness, [.resetStream(id: 0, code: 100, finalSize: 8000)])
+            harness.onContext {
+                XCTAssertNil(harness.state?.clientInstance.closeError, "The first final size is valid")
+            }
+
+            self.flowControlClientReceives(harness, [.resetStream(id: 0, code: 100, finalSize: 2331)])
+            harness.onContext {
+                let closeError = harness.state?.clientInstance.closeError
+                XCTAssertEqual(closeError?.code, QUICTransportError(.finalSizeError, "").code)
+                XCTAssertEqual(
+                    closeError?.reason,
+                    "received final size different to already established final size"
+                )
+            }
+        })
+    }
+
+    // The server sends 5460 bytes on stream 0 in four STREAM frames, and then resets the stream
+    // with a final size of 5460. The application reads afterwards and must get each of the 5460
+    // bytes exactly once, and the connection must count them once against its limit.
+    func testDataReceivedBeforeResetStreamIsReadOnce() {
+        QUICTestHarness().runQUICTest(afterData: { harness in
+            guard let stream = harness.createNewStream(identifier: "C1") else { return }
+            self.flowControlClientReceives(
+                harness,
+                [
+                    .stream(id: 0, offset: 0, length: 1365),
+                    .stream(id: 0, offset: 1365, length: 1365),
+                ]
+            )
+            self.flowControlClientReceives(
+                harness,
+                [
+                    .stream(id: 0, offset: 2730, length: 1365),
+                    .stream(id: 0, offset: 4095, length: 1365),
+                ]
+            )
+            self.flowControlClientReceives(harness, [.resetStream(id: 0, code: 100, finalSize: 5460)])
+
+            XCTAssertEqual(
+                harness.streamTestRead(stream, count: 5460, fin: false, "5460 bytes"),
+                testPatternBytes(0..<5460)
+            )
+            harness.onContext {
+                guard let client = harness.state?.clientInstance else { return }
+                XCTAssertNil(client.closeError)
+                XCTAssertEqual(client.flowControlState.totalInOrderInboundBytesRead, 5460)
+            }
+        })
+    }
+
+    // The server sends bytes 0..<1000 on stream 0, then a RESET_STREAM with a final size of 2000
+    // that overtook bytes 1000..<2000, which arrive last. The late bytes must be dropped without
+    // an error, so the application reads only the first 1000 bytes.
+    func testStreamDataArrivingAfterResetStreamIsDropped() {
+        QUICTestHarness().runQUICTest(afterData: { harness in
+            guard let stream = harness.createNewStream(identifier: "C1") else { return }
+            self.flowControlClientReceives(harness, [.stream(id: 0, offset: 0, length: 1000)])
+            self.flowControlClientReceives(harness, [.resetStream(id: 0, code: 100, finalSize: 2000)])
+            self.flowControlClientReceives(harness, [.stream(id: 0, offset: 1000, length: 1000)])
+
+            XCTAssertEqual(
+                harness.streamTestRead(stream, count: 1000, fin: false, "1000 bytes"),
+                testPatternBytes(0..<1000)
+            )
+            harness.onContext {
+                XCTAssertNil(harness.state?.clientInstance.closeError)
+            }
+        })
+    }
+
+    // The server sends 1000 bytes with FIN on stream 0 and, in the same packet, a RESET_STREAM
+    // with the same final size of 1000. A RESET_STREAM that agrees with the final size the FIN
+    // established is not an error, and the connection stays open.
+    func testResetStreamWithTheFinalSizeOfAnEarlierFinIsAccepted() {
+        QUICTestHarness().runQUICTest(afterData: { harness in
+            guard harness.createNewStream(identifier: "C1") != nil else { return }
+            self.flowControlClientReceives(
+                harness,
+                [
+                    .stream(id: 0, offset: 0, length: 1000, fin: true),
+                    .resetStream(id: 0, code: 100, finalSize: 1000),
+                ]
+            )
+            harness.onContext {
+                guard let client = harness.state?.clientInstance else { return }
+                XCTAssertNil(client.closeError)
+                XCTAssertFalse(client.state.isTerminal)
+            }
+        })
+    }
+
+    // The client opens unidirectional stream 2 and writes 100 bytes on it, and the server then
+    // sends a RESET_STREAM for stream 2. Stream 2 is send-only for the client, so the client must
+    // close the connection with STREAM_STATE_ERROR (RFC 9000, Section 19.4).
+    func testResetStreamForSendOnlyStreamClosesWithStreamStateError() {
+        QUICTestHarness().runQUICTest(afterData: { harness in
+            let options = QUICProtocol.options()
+            options.isUnidirectional = true
+            guard let stream = harness.createNewStream(identifier: "C1", quicOptions: options) else { return }
+            harness.onContext {
+                XCTAssertNotNil(harness.state?.clientInstance.knownFlows[QUICStreamID(2)])
+                XCTAssertTrue(stream.write(testPatternBytes(0..<100)))
+            }
+            self.flowControlClientReceives(harness, [.resetStream(id: 2, code: 0, finalSize: 100)])
+            harness.onContext {
+                XCTAssertEqual(
+                    harness.state?.clientInstance.closeError?.code,
+                    QUICTransportError(.streamStateError, "").code
+                )
+            }
+        })
+    }
+
+    // MARK: Sending against the peer's stream limit
+
+    /// The server allows `streamLimit` bytes on each stream the client opens. The client writes
+    /// `writes` while the link holds its packets back, so it sends exactly `streamLimit` bytes and a
+    /// STREAM_DATA_BLOCKED. With `partialCredit`, a MAX_STREAM_DATA for that many bytes arrives
+    /// next, and the client must send up to the new limit and a second STREAM_DATA_BLOCKED. Then
+    /// the server's own MAX_STREAM_DATA opens the stream, and every byte must reach the server in
+    /// order.
+    private func flowControlRunSendBlockedByStreamLimit(
+        streamLimit: UInt64,
+        writes: [Int],
+        partialCredit: UInt64? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let serverOptions = QUICProtocol.options()
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamDataBidirectionalRemote = streamLimit }
+        let total = writes.reduce(0, +)
+
+        QUICTestHarness(manual: ManualTimeContext(#function)).runQUICTest(
+            clientLinkDelay: .milliseconds(50),
+            serverOptions: serverOptions,
+            afterData: { harness in
+                guard let clientStream = harness.createNewStream(identifier: "C1") else { return }
+
+                var serverStream: StreamUpperHarness<TestStreamLinkageFamily>?
+                harness.onContext {
+                    harness.state?.serverHarness.waitForNewFlow {
+                        serverStream = harness.state?.serverHarness.upperHarnesses.last
+                    }
+                    var offset = 0
+                    for count in writes {
+                        XCTAssertTrue(
+                            clientStream.write(testPatternBytes(offset..<(offset + count))),
+                            file: file,
+                            line: line
+                        )
+                        offset += count
+                    }
+                }
+
+                // Checks the send offset of the client's stream 0 and, unless it is nil, how many
+                // STREAM_DATA_BLOCKED frames the client has sent.
+                func checkStream(sendOffset: UInt64, blockedFrames: Int?) {
+                    harness.onContext {
+                        guard let client = harness.state?.clientInstance else { return }
+                        let found: Void? = client.testStream(0) { stream in
+                            XCTAssertEqual(stream.sendOffset, sendOffset, file: file, line: line)
+                            guard let blockedFrames else { return }
+                            XCTAssertTrue(stream.hasSentDataBlocked, file: file, line: line)
+                            XCTAssertEqual(
+                                client.stats[.txStreamDataBlockedFrames],
+                                blockedFrames,
+                                file: file,
+                                line: line
+                            )
+                        }
+                        XCTAssertNotNil(found, "The client has no stream 0", file: file, line: line)
+                    }
+                }
+
+                // Only the peer's limit can be sent.
+                checkStream(sendOffset: streamLimit, blockedFrames: 1)
+                if let partialCredit {
+                    self.flowControlClientReceives(
+                        harness,
+                        [.maxStreamData(id: 0, max: partialCredit)],
+                        file: file,
+                        line: line
+                    )
+                    checkStream(sendOffset: partialCredit, blockedFrames: 2)
+                }
+
+                harness.wait(
+                    until: { serverStream != nil },
+                    timeout: 5,
+                    "the server to see the stream",
+                    file: file,
+                    line: line
+                )
+                guard let serverStream else { return }
+                XCTAssertEqual(
+                    harness.streamTestRead(
+                        serverStream,
+                        count: total,
+                        fin: false,
+                        "every byte",
+                        file: file,
+                        line: line
+                    ),
+                    testPatternBytes(0..<total),
+                    file: file,
+                    line: line
+                )
+                checkStream(sendOffset: UInt64(total), blockedFrames: nil)
+            }
+        )
+    }
+
+    // The server allows 5000 bytes on the stream and the client writes 10000. The client sends
+    // 5000 bytes and STREAM_DATA_BLOCKED with a limit of 5000; once the server grants more, the
+    // remaining 5000 bytes follow in order.
+    func testWriteLargerThanStreamLimitWaitsForMaxStreamData() {
+        flowControlRunSendBlockedByStreamLimit(streamLimit: 5000, writes: [10000])
+    }
+
+    // The server allows 100 bytes on the stream. The application writes 1400 bytes and then eight
+    // more times, 7600 bytes in all, while the client has sent only 100 bytes and
+    // STREAM_DATA_BLOCKED. Once the server grants more, all 7600 bytes reach it in the order written.
+    func testWritesQueuedWhileBlockedByStreamLimitAreSentInOrder() {
+        flowControlRunSendBlockedByStreamLimit(
+            streamLimit: 100,
+            writes: [1400, 1400, 200, 1200, 100, 400, 500, 400, 2000]
+        )
+    }
+
+    // The server allows 10 bytes on the stream. The application writes 100 bytes and then eleven
+    // more times, 6600 bytes in all, and the client sends 10 bytes and STREAM_DATA_BLOCKED with a
+    // limit of 10. A MAX_STREAM_DATA of 99 makes it send 89 more and a second STREAM_DATA_BLOCKED
+    // with a limit of 99. Once the server grants more, all 6600 bytes reach it in order.
+    func testPartialMaxStreamDataIsUsedExactlyAndReportsBlockedAgain() {
+        flowControlRunSendBlockedByStreamLimit(
+            streamLimit: 10,
+            writes: [100, 200, 100, 500, 200, 400, 100, 4000, 100, 200, 300, 400],
+            partialCredit: 99
+        )
+    }
+
+    // MARK: Stream limits
+
+    // The server allows the client no unidirectional streams. The client opens one, which must wait
+    // without a stream ID; once the server raises its limit with MAX_STREAMS_UNI, the stream opens as
+    // stream 2, the client's first unidirectional stream, and its 100 bytes reach the server.
+    func testUnidirectionalStreamOpensOnlyAfterMaxStreams() {
+        let serverOptions = QUICProtocol.options()
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamsUnidirectional = 0 }
+        let request = testPatternBytes(0..<100)
+
+        QUICTestHarness().runQUICTest(
+            serverOptions: serverOptions,
+            afterData: { harness in
+                guard let state = harness.state else { return }
+                let options = QUICProtocol.options()
+                options.isUnidirectional = true
+                guard
+                    let clientStream = harness.createNewStream(
+                        identifier: "C1",
+                        quicOptions: options,
+                        waitForConnected: false
+                    )
+                else { return }
+
+                harness.allow(.milliseconds(100))
+                harness.onContext {
+                    let client = state.clientInstance
+                    XCTAssertEqual(
+                        client.unidirectionalStreams.pendingStartStreams.count,
+                        1,
+                        "The stream must wait for the peer's limit"
+                    )
+                    XCTAssertFalse(clientStream.receivedConnected)
+                    XCTAssertNil(client.knownFlows[QUICStreamID(UInt32(2))])
+                }
+
+                var serverStream: StreamUpperHarness<TestStreamLinkageFamily>?
+                harness.onContext {
+                    state.serverHarness.waitForNewFlow {
+                        serverStream = state.serverHarness.upperHarnesses.last
+                    }
+                    let server = state.serverInstance
+                    server.fromExternal { eventContext in
+                        server.updateMaxUnidirectionalStreamsFromApplication(10, in: &eventContext)
+                    }
+                }
+                harness.wait(until: { clientStream.receivedConnected }, timeout: 5, "the stream to open")
+                harness.onContext {
+                    XCTAssertNotNil(state.clientInstance.knownFlows[QUICStreamID(UInt32(2))])
+                    XCTAssertTrue(clientStream.write(request))
+                }
+                harness.wait(until: { serverStream != nil }, timeout: 5, "the server to see the stream")
+                guard let serverStream else { return }
+                XCTAssertEqual(
+                    harness.streamTestRead(serverStream, count: request.count, fin: false, "the request"),
+                    request
+                )
+            }
+        )
+    }
+}
+
+/// A frame the flow control tests hand to the client as if the server had sent it.
+@available(Network 0.1.0, *)
+private enum FlowControlServerFrame {
+    /// `length` bytes starting at `offset`. Byte `n` of the stream has the value `n % 256`, so a
+    /// reader can check that every byte arrived at its offset.
+    case stream(id: UInt32, offset: UInt64, length: Int, fin: Bool = false)
+    case resetStream(id: UInt32, code: UInt64, finalSize: UInt64)
+    case stopSending(id: UInt32, code: UInt64)
+    case maxStreamData(id: UInt32, max: UInt64)
+
+    var quicFrame: QUICFrame {
+        switch self {
+        case .stream(let id, let offset, let length, let fin):
+            let data = testPatternBytes(Int(offset)..<(Int(offset) + length))
+            return .stream(frame: FrameStreamReceived(id: QUICStreamID(id), offset: offset, data: data, isFinal: fin))
+        case .resetStream(let id, let code, let finalSize):
+            return .resetStream(frame: FrameResetStream(id: QUICStreamID(id), code: code, finalSize: finalSize))
+        case .stopSending(let id, let code):
+            return .stopSending(frame: FrameStopSending(id: QUICStreamID(id), code: code))
+        case .maxStreamData(let id, let max):
+            return .maxStreamData(frame: FrameMaxStreamData(id: QUICStreamID(id), max: max))
+        }
+    }
+}
+
+@available(Network 0.1.0, *)
+extension SwiftNetworkQUICHarnessTests {
+    // MARK: Closing a stream
+
+    // The client opens a bidirectional stream and stops it with no error before sending anything. The
+    // peer must receive STOP_SENDING with code 0 and a zero-length FIN, not a RESET_STREAM, because
+    // Swift QUIC closes a send side cleanly unless the application gives an error.
+    func testStopOnFreshBidirectionalStreamSendsStopSendingAndFin() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        guard let clientStream = harness.createNewStream(identifier: "C1"),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else {
+            XCTFail("Failed to create client stream")
+            return
+        }
+        XCTAssertEqual(streamID, 0)
+        let client = harness.streamTestClient
+        let server = harness.streamTestServer
+
+        var resetsBefore = 0
+        harness.onContext {
+            resetsBefore = client.stats[.txStreamResetFrames]
+            clientStream.stop()
+        }
+        harness.wait(
+            until: {
+                let snapshot = harness.streamTestSnapshot(server, streamID)
+                return snapshot?.receivedStopSending == true && snapshot?.finalSize != nil
+            },
+            timeout: 4.0,
+            "server receives STOP_SENDING and FIN"
+        )
+        harness.onContext {
+            let snapshot = harness.streamTestSnapshot(server, streamID)
+            XCTAssertEqual(snapshot?.outboundApplicationError, 0, "STOP_SENDING must carry code 0")
+            XCTAssertEqual(snapshot?.finalSize, 0, "The FIN must end the stream at offset 0")
+            XCTAssertEqual(snapshot?.resetReceived, false, "A clean stop must not send RESET_STREAM")
+            XCTAssertEqual(client.stats[.txStreamResetFrames], resetsBefore)
+        }
+        // The server answers STOP_SENDING with its own RESET_STREAM, which ends the client's receive side.
+        harness.wait(until: { clientStream.receivedDisconnected }, timeout: 4.0, "client stream to close")
+        harness.stop()
+    }
+
+    // The client opens a unidirectional stream and stops it with no error before sending anything. The
+    // peer must receive only a zero-length FIN: no STOP_SENDING, because the client has no receive
+    // side, and no RESET_STREAM.
+    func testStopOnFreshUnidirectionalStreamSendsOnlyFin() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        let options = QUICProtocol.options()
+        options.isUnidirectional = true
+        guard let clientStream = harness.createNewStream(identifier: "C1", quicOptions: options),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else {
+            XCTFail("Failed to create client stream")
+            return
+        }
+        XCTAssertEqual(streamID, 2)
+        let client = harness.streamTestClient
+        let server = harness.streamTestServer
+
+        var resetsBefore = 0
+        var stopSendingsBefore = 0
+        harness.onContext {
+            resetsBefore = client.stats[.txStreamResetFrames]
+            stopSendingsBefore = client.stats[.txStreamStopSendingFrames]
+            clientStream.stop()
+        }
+        harness.wait(
+            until: { harness.streamTestSnapshot(server, streamID)?.finalSize != nil },
+            timeout: 4.0,
+            "server receives FIN"
+        )
+        harness.onContext {
+            let snapshot = harness.streamTestSnapshot(server, streamID)
+            XCTAssertEqual(snapshot?.finalSize, 0)
+            XCTAssertEqual(snapshot?.resetReceived, false)
+            XCTAssertEqual(client.stats[.txStreamResetFrames], resetsBefore)
+            XCTAssertEqual(client.stats[.txStreamStopSendingFrames], stopSendingsBefore)
+        }
+        harness.stop()
+    }
+
+    /// The client opens a bidirectional stream, sends `firstWrite` on it, which the peer reads, and then
+    /// stops it with application error 40. The peer must receive STOP_SENDING with code 40 and RESET_STREAM
+    /// with code 40 and a final size of the bytes sent.
+    private func runStopWithError(firstWrite: [UInt8], file: StaticString = #filePath, line: UInt = #line) throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        guard
+            let clientStream = firstWrite.isEmpty
+                ? harness.createNewStream(identifier: "C1")
+                : harness.streamTestOpenStreamWithServerSide(firstWrite: firstWrite)?.client,
+            let streamID = harness.streamTestStreamID(clientStream)
+        else {
+            XCTFail("Failed to create client stream", file: file, line: line)
+            return
+        }
+        let server = harness.streamTestServer
+
+        harness.onContext {
+            clientStream.stop(error: NetworkError(quicApplicationError: 40))
+        }
+        harness.streamTestWaitForReset(
+            server,
+            streamID,
+            code: 40,
+            finalSize: UInt64(firstWrite.count),
+            file: file,
+            line: line
+        )
+        harness.onContext {
+            let snapshot = harness.streamTestSnapshot(server, streamID)
+            XCTAssertEqual(snapshot?.receivedStopSending, true, file: file, line: line)
+            XCTAssertEqual(snapshot?.outboundApplicationError, 40, "STOP_SENDING code", file: file, line: line)
+        }
+        harness.wait(until: { clientStream.receivedDisconnected }, timeout: 4.0, "client stream to close")
+        harness.stop()
+    }
+
+    // The client opens a bidirectional stream and stops it with application error 40 before sending
+    // anything. The peer must receive STOP_SENDING with code 40 and RESET_STREAM with code 40 and final
+    // size 0.
+    func testStopWithErrorOnFreshStreamSendsStopSendingAndResetStream() throws {
+        try runStopWithError(firstWrite: [])
+    }
+
+    // The client sends 100 bytes on a bidirectional stream and then stops it with application error 40.
+    // The peer must receive STOP_SENDING with code 40 and RESET_STREAM with code 40 and final size 100.
+    func testStopWithErrorAfterSendingSendsResetStreamWithSentSize() throws {
+        try runStopWithError(firstWrite: Array(repeating: 0x61, count: 100))
+    }
+
+    // The client sends 100 bytes with FIN, the peer acknowledges them, and the client then stops the
+    // stream with application error 0. The send side is in Data Recvd, so only STOP_SENDING may go out.
+    func testStopWithErrorAfterFinAcknowledgedSendsOnlyStopSending() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        guard let clientStream = harness.createNewStream(identifier: "C1"),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else {
+            XCTFail("Failed to create client stream")
+            return
+        }
+        let client = harness.streamTestClient
+        let server = harness.streamTestServer
+
+        harness.onContext {
+            XCTAssertTrue(clientStream.write(Array(repeating: 0x61, count: 100), sendFIN: true))
+        }
+        harness.wait(
+            until: { harness.streamTestSnapshot(client, streamID)?.sendState == .dataReceived },
+            timeout: 4.0,
+            "the peer to acknowledge the FIN"
+        )
+
+        var resetsBefore = 0
+        harness.onContext {
+            resetsBefore = client.stats[.txStreamResetFrames]
+            clientStream.stop(error: NetworkError(quicApplicationError: 0))
+        }
+        harness.wait(
+            until: { harness.streamTestSnapshot(server, streamID)?.receivedStopSending == true },
+            timeout: 4.0,
+            "server receives STOP_SENDING"
+        )
+        harness.onContext {
+            let snapshot = harness.streamTestSnapshot(server, streamID)
+            XCTAssertEqual(snapshot?.outboundApplicationError, 0)
+            XCTAssertEqual(snapshot?.resetReceived, false, "The client must not reset a finished send side")
+            XCTAssertEqual(snapshot?.finalSize, 100)
+            XCTAssertEqual(client.stats[.txStreamResetFrames], resetsBefore)
+        }
+        harness.stop()
+    }
+
+    // The server opens a bidirectional stream and sends 100 bytes with FIN; the client reads them all
+    // and then stops the stream with application error 0. The receive side is in Data Read, so only
+    // RESET_STREAM with final size 0 may go out.
+    func testStopWithErrorAfterReadingFinSendsOnlyResetStream() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        guard
+            let (clientStream, _) = harness.streamTestOpenStreamWithServerSide(
+                firstWrite: Array(repeating: 0x61, count: 100),
+                fin: true,
+                serverInitiated: true
+            ),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else { return }
+        XCTAssertEqual(streamID, 1)
+        let client = harness.streamTestClient
+        let server = harness.streamTestServer
+        harness.onContext {
+            XCTAssertEqual(harness.streamTestSnapshot(client, streamID)?.receiveState, .dataRead)
+        }
+
+        var stopSendingsBefore = 0
+        harness.onContext {
+            stopSendingsBefore = client.stats[.txStreamStopSendingFrames]
+            clientStream.stop(error: NetworkError(quicApplicationError: 0))
+        }
+        harness.streamTestWaitForReset(server, streamID, code: 0, finalSize: 0)
+        harness.onContext {
+            let snapshot = harness.streamTestSnapshot(server, streamID)
+            XCTAssertEqual(snapshot?.receivedStopSending, false, "The client must not stop a finished receive side")
+            XCTAssertEqual(client.stats[.txStreamStopSendingFrames], stopSendingsBefore)
+        }
+        harness.wait(until: { clientStream.receivedDisconnected }, timeout: 4.0, "client stream to close")
+        harness.stop()
+    }
+
+    // MARK: Receiving STOP_SENDING
+
+    // The client sends 1000 bytes and the peer stops the client's sending with code 100. The client
+    // must answer with RESET_STREAM (code 100, final size 1000), send no more STREAM frames on the
+    // stream, and still receive the 1000 bytes the peer sends afterwards. Swift QUIC copies the code
+    // from STOP_SENDING, as RFC 9000 Section 3.5 recommends: "An endpoint SHOULD copy the error code
+    // from the STOP_SENDING frame to the RESET_STREAM frame it sends, but it can use any application
+    // error code."
+    func testStopSendingResetsSendSideAndKeepsReceiveSideOpen() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        guard
+            let (clientStream, serverStream) = harness.streamTestOpenStreamWithServerSide(
+                firstWrite: Array(repeating: 0x61, count: 1000)
+            ),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else { return }
+
+        let abortError = harness.streamTestServerStopsSending(clientStream, serverStream, code: 100)
+        XCTAssertEqual(abortError?.quicApplicationError, 100)
+        harness.streamTestWaitForReset(harness.streamTestServer, streamID, code: 100, finalSize: 1000)
+        harness.streamTestAssertWriteNotSent(clientStream, "No STREAM frame may follow RESET_STREAM")
+
+        harness.onContext {
+            XCTAssertTrue(serverStream.write(Array(repeating: 0x63, count: 1000)))
+        }
+        let received = harness.streamTestRead(clientStream, count: 1000, fin: false, "client reads after STOP_SENDING")
+        XCTAssertEqual(received, Array(repeating: 0x63, count: 1000))
+        harness.onContext {
+            XCTAssertFalse(clientStream.receivedDisconnected, "The receive side is still open")
+        }
+        harness.stop()
+    }
+
+    // The client sends 1000 bytes, the peer stops the client's sending with code 100 and then sends
+    // 1000 bytes with FIN. The client must still read all of it, and the stream closes once it has.
+    func testStopSendingThenFinClosesStreamAfterRead() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        guard
+            let (clientStream, serverStream) = harness.streamTestOpenStreamWithServerSide(
+                firstWrite: Array(repeating: 0x61, count: 1000)
+            ),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else { return }
+
+        _ = harness.streamTestServerStopsSending(clientStream, serverStream, code: 100)
+        harness.streamTestWaitForReset(harness.streamTestServer, streamID, code: 100, finalSize: 1000)
+        harness.onContext {
+            XCTAssertFalse(clientStream.receivedDisconnected, "The receive side is still open")
+            XCTAssertTrue(serverStream.write(Array(repeating: 0x63, count: 1000), sendFIN: true))
+        }
+        let received = harness.streamTestRead(clientStream, count: 1000, fin: true, "client reads 1000 bytes and FIN")
+        XCTAssertEqual(received, Array(repeating: 0x63, count: 1000))
+        harness.wait(until: { clientStream.receivedDisconnected }, timeout: 4.0, "client stream to close")
+        harness.stop()
+    }
+
+    // The client sends 1000 bytes, reads the peer's 1000 bytes and FIN, and only then receives
+    // STOP_SENDING with code 100. The client must answer with RESET_STREAM (final size 1000), and the
+    // stream closes at once because both directions are done.
+    func testStopSendingAfterReadingFinResetsAndClosesStream() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        guard
+            let (clientStream, serverStream) = harness.streamTestOpenStreamWithServerSide(
+                firstWrite: Array(repeating: 0x61, count: 1000)
+            ),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else { return }
+        let client = harness.streamTestClient
+
+        harness.onContext {
+            XCTAssertTrue(serverStream.write(Array(repeating: 0x63, count: 1000), sendFIN: true))
+        }
+        XCTAssertEqual(
+            harness.streamTestRead(clientStream, count: 1000, fin: true, "client reads 1000 bytes and FIN").count,
+            1000
+        )
+        harness.onContext {
+            XCTAssertEqual(harness.streamTestSnapshot(client, streamID)?.receiveState, .dataRead)
+            XCTAssertFalse(clientStream.receivedDisconnected, "The send side is still open")
+            serverStream.abortInbound(error: NetworkError(quicApplicationError: 100))
+        }
+        harness.streamTestWaitForReset(harness.streamTestServer, streamID, code: 100, finalSize: 1000)
+        harness.wait(until: { clientStream.receivedDisconnected }, timeout: 4.0, "client stream to close")
+        harness.streamTestAssertWriteNotSent(clientStream, "A closed stream must not send")
+        harness.stop()
+    }
+
+    // The client sends 1000 bytes on a unidirectional stream and the peer stops it with code 0. The
+    // client must answer with RESET_STREAM (code 0, final size 1000), and the stream closes at once
+    // because it has no receive side.
+    func testStopSendingOnUnidirectionalStreamResetsAndClosesStream() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        let options = QUICProtocol.options()
+        options.isUnidirectional = true
+        guard
+            let (clientStream, serverStream) = harness.streamTestOpenStreamWithServerSide(
+                firstWrite: Array(repeating: 0x61, count: 1000),
+                quicOptions: options
+            ),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else { return }
+        XCTAssertEqual(streamID, 2)
+
+        let abortError = harness.streamTestServerStopsSending(clientStream, serverStream, code: 0)
+        XCTAssertEqual(abortError?.quicApplicationError, 0)
+        harness.streamTestWaitForReset(harness.streamTestServer, streamID, code: 0, finalSize: 1000)
+        harness.wait(until: { clientStream.receivedDisconnected }, timeout: 4.0, "client stream to close")
+        harness.streamTestAssertWriteNotSent(clientStream, "A closed stream must not send")
+        harness.stop()
+    }
+
+    // The server opens a bidirectional stream, sends 1000 bytes and resets its send side with code 100.
+    // The client can still send 1000 bytes on the stream. When the server then sends STOP_SENDING with
+    // code 100, the client must answer with RESET_STREAM (final size 1000) and close the stream with
+    // ECONNRESET, since both directions are now reset.
+    func testStopSendingAfterResetStreamClosesStream() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        guard
+            let (clientStream, serverStream) = harness.streamTestOpenStreamWithServerSide(
+                firstWrite: Array(repeating: 0x61, count: 1000),
+                serverInitiated: true
+            ),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else { return }
+        let client = harness.streamTestClient
+
+        var inboundAbortError: NetworkError?
+        var closeError: NetworkError?
+        harness.onContext {
+            clientStream.waitForInboundAborted { error in inboundAbortError = error }
+            clientStream.waitForError { error in closeError = error }
+            serverStream.abortOutbound(error: NetworkError(quicApplicationError: 100))
+        }
+        harness.wait(until: { inboundAbortError != nil }, timeout: 4.0, "client sees RESET_STREAM")
+        XCTAssertEqual(inboundAbortError?.quicApplicationError, 100)
+        harness.onContext {
+            XCTAssertEqual(harness.streamTestSnapshot(client, streamID)?.receiveState, .resetReceived)
+            XCTAssertFalse(clientStream.receivedDisconnected, "The send side is still open")
+            XCTAssertTrue(clientStream.write(Array(repeating: 0x62, count: 1000)))
+        }
+        XCTAssertEqual(
+            harness.streamTestRead(serverStream, count: 1000, fin: false, "server reads the client's 1000 bytes"),
+            Array(repeating: 0x62, count: 1000)
+        )
+
+        let outboundAbortError = harness.streamTestServerStopsSending(clientStream, serverStream, code: 100)
+        XCTAssertEqual(outboundAbortError?.quicApplicationError, 100)
+        harness.wait(until: { clientStream.receivedDisconnected }, timeout: 4.0, "client stream to close")
+        XCTAssertEqual(closeError, NetworkError.posix(ECONNRESET))
+        harness.streamTestWaitForReset(harness.streamTestServer, streamID, code: 100, finalSize: 1000)
+        harness.stop()
+    }
+
+    // The client stops a stream with error 0 and the stream closes. The server then sends STOP_SENDING
+    // for that closed stream. The client must ignore it: no new stream, no RESET_STREAM, no connection
+    // error, and a new stream still carries data.
+    func testStopSendingForClosedStreamIsIgnored() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        guard let clientStream = harness.createNewStream(identifier: "C1"),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else {
+            XCTFail("Failed to create client stream")
+            return
+        }
+        let client = harness.streamTestClient
+        let server = harness.streamTestServer
+
+        harness.onContext {
+            clientStream.stop(error: NetworkError(quicApplicationError: 0))
+        }
+        harness.wait(until: { clientStream.receivedDisconnected }, timeout: 4.0, "client stream to close")
+        harness.wait(
+            until: { client.flowIdentifier(forStreamID: QUICStreamID(UInt32(streamID))) == nil },
+            timeout: 4.0,
+            "client to forget the stream"
+        )
+
+        var stopSendingsReceivedBefore = 0
+        var resetsBefore = 0
+        var flowsBefore = 0
+        harness.onContext {
+            stopSendingsReceivedBefore = client.stats[.rxStreamStopSendingFrames]
+            resetsBefore = client.stats[.txStreamResetFrames]
+            flowsBefore = client.flowCount
+            server.fromExternal { eventContext in
+                server.applicationPendingItems.addStreamStopSending(streamID: QUICStreamID(UInt32(streamID)), code: 100)
+                server.sendFrames(in: &eventContext)
+            }
+        }
+        harness.wait(
+            until: { client.stats[.rxStreamStopSendingFrames] > stopSendingsReceivedBefore },
+            timeout: 4.0,
+            "client receives the second STOP_SENDING"
+        )
+        harness.allow(.milliseconds(100))
+        harness.onContext {
+            XCTAssertNil(client.closeError, "STOP_SENDING for a closed stream is not an error")
+            XCTAssertEqual(client.state, .connected)
+            XCTAssertEqual(client.flowCount, flowsBefore, "The client must not reopen the stream")
+            XCTAssertEqual(client.stats[.txStreamResetFrames], resetsBefore)
+        }
+
+        guard let (_, _) = harness.streamTestOpenStreamWithServerSide(firstWrite: Array("after".utf8)) else {
+            XCTFail("A new stream must still work")
+            return
+        }
+        harness.stop()
+    }
+
+    // The server opens a bidirectional stream and sends 1000 bytes, which the client reads. One packet
+    // then carries STOP_SENDING (code 100), 1000 more bytes and RESET_STREAM (code 100, final size 2000).
+    // The client has never sent on the stream, so it must answer with RESET_STREAM (code 100, final
+    // size 0), report both aborts, and close the stream with ECONNRESET. The test hands the three frames
+    // to the client in one turn, followed by the end of the receive batch, which is what one packet
+    // carrying them does. Swift QUIC discards unread data when the reset closes the stream, so the test
+    // does not check the second 1000 bytes. RFC 9000 Section 3.2 allows this: "An implementation MAY
+    // interrupt delivery of stream data, discard any data that was not consumed, and signal the receipt
+    // of the RESET_STREAM."
+    func testStopSendingStreamAndResetStreamInOnePacketClosesStream() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        guard
+            let (clientStream, _) = harness.streamTestOpenStreamWithServerSide(
+                firstWrite: Array(repeating: 0x61, count: 1000),
+                serverInitiated: true
+            ),
+            let streamID = harness.streamTestStreamID(clientStream)
+        else { return }
+        let client = harness.streamTestClient
+
+        var inboundAbortError: NetworkError?
+        var outboundAbortError: NetworkError?
+        var closeError: NetworkError?
+        harness.onContext {
+            clientStream.waitForInboundAborted { error in inboundAbortError = error }
+            clientStream.waitForOutboundAborted { error in outboundAbortError = error }
+            clientStream.waitForError { error in closeError = error }
+        }
+        let id = UInt32(streamID)
+        flowControlClientReceives(
+            harness,
+            [
+                .stopSending(id: id, code: 100),
+                .stream(id: id, offset: 1000, length: 1000),
+                .resetStream(id: id, code: 100, finalSize: 2000),
+            ]
+        )
+        harness.wait(until: { clientStream.receivedDisconnected }, timeout: 4.0, "client stream to close")
+        XCTAssertEqual(inboundAbortError?.quicApplicationError, 100)
+        XCTAssertEqual(outboundAbortError?.quicApplicationError, 100)
+        XCTAssertEqual(closeError, NetworkError.posix(ECONNRESET))
+        // The client never sent on the stream, so its RESET_STREAM has a final size of 0.
+        harness.streamTestWaitForReset(harness.streamTestServer, streamID, code: 100, finalSize: 0)
+        harness.onContext {
+            XCTAssertNil(client.closeError)
+        }
+        harness.stop()
+    }
+
+    // MARK: Opening streams
+
+    // The server opens unidirectional streams 3, 7 and 11 and sends on 7 first, then 3, then 11. Data
+    // on 7 opens 3 as well, and the data that arrives for 3 afterwards must still reach the flow the
+    // client opened for 3.
+    func testOutOfOrderInboundStreamsAreOpenedImplicitly() throws {
+        let harness = QUICTestHarness()
+        try harness.quicHandshake()
+        let options = QUICProtocol.options()
+        options.isUnidirectional = true
+        var serverStreams: [StreamUpperHarness<TestStreamLinkageFamily>] = []
+        for index in 0..<3 {
+            guard
+                let stream = harness.createNewStream(
+                    identifier: "S\(index)",
+                    quicOptions: options,
+                    serverInitiated: true
+                )
+            else {
+                XCTFail("Failed to create server stream \(index)")
+                return
+            }
+            serverStreams.append(stream)
+        }
+        XCTAssertEqual(serverStreams.map { harness.streamTestStreamID($0) }, [3, 7, 11])
+        guard let clientHarness = harness.state?.clientHarness else { return }
+
+        func clientStreamIDs() -> [UInt64] {
+            clientHarness.upperHarnesses.compactMap { stream in
+                let metadata: ProtocolMetadata<QUICProtocol>? = stream.getMetadata()
+                return metadata?.streamID
+            }
+        }
+        let payloads: [UInt64: [UInt8]] = [3: Array("three".utf8), 7: Array("seven".utf8), 11: Array("eleven".utf8)]
+
+        harness.onContext {
+            XCTAssertTrue(serverStreams[1].write(payloads[7]!))
+        }
+        harness.wait(until: { clientHarness.upperHarnesses.count == 2 }, timeout: 4.0, "client opens streams 3 and 7")
+        harness.onContext {
+            XCTAssertEqual(clientStreamIDs(), [3, 7], "Stream 3 opens first, implicitly")
+            XCTAssertTrue(serverStreams[0].write(payloads[3]!))
+            XCTAssertTrue(serverStreams[2].write(payloads[11]!))
+        }
+        harness.wait(until: { clientHarness.upperHarnesses.count == 3 }, timeout: 4.0, "client opens stream 11")
+
+        var received: [UInt64: [UInt8]] = [:]
+        harness.wait(
+            until: {
+                for stream in clientHarness.upperHarnesses {
+                    let metadata: ProtocolMetadata<QUICProtocol>? = stream.getMetadata()
+                    guard let streamID = metadata?.streamID else { continue }
+                    while let bytes = stream.read() { received[streamID, default: []] += bytes }
+                }
+                return received == payloads
+            },
+            timeout: 4.0,
+            "client reads every stream"
+        )
+        XCTAssertEqual(received, payloads)
+        harness.stop()
+    }
+
+    // The peer allows 8 bidirectional streams. The client opens 8 and a ninth, which waits and sends
+    // STREAMS_BLOCKED; MAX_STREAMS 9 lets it start as stream 32. A tenth waits and sends STREAMS_BLOCKED
+    // once more, and is stopped. An eleventh waits without sending STREAMS_BLOCKED again, because the
+    // limit has not changed, and is stopped. After MAX_STREAMS 10 neither stopped stream starts, and the
+    // next stream gets ID 36, so the stopped streams used no stream ID.
+    func testStoppedPendingStreamsDoNotUseStreamIDsOrRepeatStreamsBlocked() throws {
+        let harness = QUICTestHarness()
+        let serverOptions = QUICProtocol.options()
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamsBidirectional = 8 }
+        try harness.quicHandshake(serverOptions: serverOptions)
+        let client = harness.streamTestClient
+        let server = harness.streamTestServer
+
+        // Counts the STREAMS_BLOCKED frames the server received, retransmissions included.
+        func streamsBlockedReceived() -> Int {
+            server.stats[.rxStreamBlockedFrames]
+        }
+        var blockedBefore = 0
+        harness.onContext { blockedBefore = streamsBlockedReceived() }
+
+        for index in 0..<8 {
+            guard harness.createNewStream(identifier: "C\(index)") != nil else {
+                XCTFail("Failed to create stream \(index)")
+                return
+            }
+        }
+
+        guard let ninth = harness.createNewStream(identifier: "C8", waitForConnected: false) else { return }
+        harness.wait(until: { streamsBlockedReceived() > blockedBefore }, timeout: 4.0, "first STREAMS_BLOCKED")
+        harness.onContext {
+            XCTAssertFalse(ninth.receivedConnected)
+            XCTAssertEqual(client.bidirectionalStreams.previousRemoteMaxStreams, 8, "STREAMS_BLOCKED carries 8")
+            server.fromExternal { eventContext in
+                server.updateMaxBidirectionalStreamsFromApplication(9, in: &eventContext)
+            }
+        }
+        harness.wait(until: { ninth.receivedConnected }, timeout: 4.0, "ninth stream to start")
+        XCTAssertEqual(harness.streamTestStreamID(ninth), 32)
+
+        var blockedAfterNinth = 0
+        harness.onContext { blockedAfterNinth = streamsBlockedReceived() }
+        guard let tenth = harness.createNewStream(identifier: "C9", waitForConnected: false) else { return }
+        harness.wait(until: { streamsBlockedReceived() > blockedAfterNinth }, timeout: 4.0, "second STREAMS_BLOCKED")
+        harness.onContext {
+            XCTAssertEqual(client.bidirectionalStreams.previousRemoteMaxStreams, 9, "STREAMS_BLOCKED carries 9")
+            tenth.stop()
+        }
+        // On the system clock the client's PTO can fire before the server's delayed ACK arrives and
+        // send STREAMS_BLOCKED again. Waiting past that lets the count settle before the eleventh stream.
+        harness.allow(.milliseconds(200))
+        var blockedAfterTenth = 0
+        harness.onContext { blockedAfterTenth = streamsBlockedReceived() }
+
+        guard let eleventh = harness.createNewStream(identifier: "C10", waitForConnected: false) else { return }
+        harness.allow(.milliseconds(200))
+        harness.onContext {
+            XCTAssertEqual(
+                streamsBlockedReceived(),
+                blockedAfterTenth,
+                "The limit is unchanged, so no new STREAMS_BLOCKED"
+            )
+            eleventh.stop()
+            server.fromExternal { eventContext in
+                server.updateMaxBidirectionalStreamsFromApplication(10, in: &eventContext)
+            }
+        }
+        harness.allow(.milliseconds(200))
+        harness.onContext {
+            XCTAssertFalse(tenth.receivedConnected, "A stopped pending stream must not start")
+            XCTAssertFalse(eleventh.receivedConnected, "A stopped pending stream must not start")
+        }
+
+        guard let twelfth = harness.createNewStream(identifier: "C11") else {
+            XCTFail("Failed to create the stream after MAX_STREAMS 10")
+            return
+        }
+        XCTAssertEqual(harness.streamTestStreamID(twelfth), 36)
+        harness.stop()
+    }
+}
+
+/// What one side of a connection knows about one of its streams, read on the context.
+@available(Network 0.1.0, *)
+private struct StreamTestSnapshot {
+    let sendState: QUICSendStreamState
+    let receiveState: QUICReceiveStreamState
+    /// Set by a STREAM frame with FIN or by a RESET_STREAM frame.
+    let finalSize: UInt64?
+    let resetReceived: Bool
+    let receivedStopSending: Bool
+    /// The code of the RESET_STREAM this side received.
+    let inboundApplicationError: UInt64?
+    /// The code of the STOP_SENDING this side received.
+    let outboundApplicationError: UInt64?
+}
+
+@available(Network 0.1.0, *)
+extension QUICTestHarness {
+    fileprivate var streamTestClient: QUICConnection { state!.clientInstance }
+    fileprivate var streamTestServer: QUICConnection { state!.serverInstance }
+
+    /// Reads the stream with `streamID` on `connection`. Must run on the context.
+    fileprivate func streamTestSnapshot(_ connection: QUICConnection, _ streamID: UInt64) -> StreamTestSnapshot? {
+        connection.testStream(streamID) { stream in
+            StreamTestSnapshot(
+                sendState: stream.sendState,
+                receiveState: stream.receiveState,
+                finalSize: stream.finalSize,
+                resetReceived: stream.resetReceived,
+                receivedStopSending: stream.receivedStopSending,
+                inboundApplicationError: stream.inboundApplicationError,
+                outboundApplicationError: stream.outboundApplicationError
+            )
+        }
+    }
+
+    fileprivate func streamTestStreamID(_ stream: StreamUpperHarness<TestStreamLinkageFamily>) -> UInt64? {
+        var streamID: UInt64?
+        onContext {
+            let metadata: ProtocolMetadata<QUICProtocol>? = stream.getMetadata()
+            streamID = metadata?.streamID
+        }
+        return streamID
+    }
+
+    /// Opens a stream from the client, or from the server with `serverInitiated`, writes `firstWrite` on
+    /// it, with FIN when `fin` is set, and returns it with the stream the peer opens for it once the peer
+    /// has read `firstWrite`.
+    fileprivate func streamTestOpenStreamWithServerSide(
+        firstWrite: [UInt8],
+        fin: Bool = false,
+        serverInitiated: Bool = false,
+        quicOptions: ProtocolOptions<QUICProtocol> = QUICProtocol.options(),
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> (client: StreamUpperHarness<TestStreamLinkageFamily>, server: StreamUpperHarness<TestStreamLinkageFamily>)? {
+        guard
+            let opened = createNewStream(
+                identifier: serverInitiated ? "S1" : "C1",
+                quicOptions: quicOptions,
+                serverInitiated: serverInitiated
+            )
+        else {
+            XCTFail("Failed to create the stream", file: file, line: line)
+            return nil
+        }
+        let peerHarness = serverInitiated ? state?.clientHarness : state?.serverHarness
+        var accepted: StreamUpperHarness<TestStreamLinkageFamily>?
+        onContext {
+            peerHarness?.waitForNewFlow {
+                accepted = peerHarness?.upperHarnesses.last
+            }
+            XCTAssertTrue(opened.write(firstWrite, sendFIN: fin), "Failed to write", file: file, line: line)
+        }
+        wait(until: { accepted != nil }, timeout: 4.0, "the peer to see the new stream", file: file, line: line)
+        guard let accepted else { return nil }
+        let received = streamTestRead(
+            accepted,
+            count: firstWrite.count,
+            fin: fin,
+            "the first write",
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(received, firstWrite, file: file, line: line)
+        return serverInitiated ? (accepted, opened) : (opened, accepted)
+    }
+
+    /// Reads from `stream` until `count` bytes have arrived, and FIN as well when `fin` is set.
+    fileprivate func streamTestRead(
+        _ stream: StreamUpperHarness<TestStreamLinkageFamily>,
+        count: Int,
+        fin: Bool,
+        _ what: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> [UInt8] {
+        var received: [UInt8] = []
+        wait(
+            until: {
+                while let bytes = stream.read() { received += bytes }
+                return received.count >= count && (!fin || stream.receivedFIN)
+            },
+            timeout: 4.0,
+            what,
+            file: file,
+            line: line
+        )
+        return received
+    }
+
+    /// Waits for `connection` to receive a RESET_STREAM on `streamID`, and checks its code and final size.
+    fileprivate func streamTestWaitForReset(
+        _ connection: QUICConnection,
+        _ streamID: UInt64,
+        code: UInt64,
+        finalSize: UInt64,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        wait(
+            until: { self.streamTestSnapshot(connection, streamID)?.resetReceived == true },
+            timeout: 4.0,
+            "RESET_STREAM",
+            file: file,
+            line: line
+        )
+        onContext {
+            let snapshot = self.streamTestSnapshot(connection, streamID)
+            XCTAssertEqual(snapshot?.inboundApplicationError, code, "RESET_STREAM code", file: file, line: line)
+            XCTAssertEqual(snapshot?.finalSize, finalSize, "RESET_STREAM final size", file: file, line: line)
+        }
+    }
+
+    /// Has `serverStream` send STOP_SENDING with `code`, and returns the error the client reports once
+    /// its send side on `clientStream` is aborted.
+    fileprivate func streamTestServerStopsSending(
+        _ clientStream: StreamUpperHarness<TestStreamLinkageFamily>,
+        _ serverStream: StreamUpperHarness<TestStreamLinkageFamily>,
+        code: Int64,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> NetworkError? {
+        var abortError: NetworkError?
+        onContext {
+            clientStream.waitForOutboundAborted { error in abortError = error }
+            serverStream.abortInbound(error: NetworkError(quicApplicationError: code))
+        }
+        wait(until: { abortError != nil }, timeout: 4.0, "the client to see STOP_SENDING", file: file, line: line)
+        return abortError
+    }
+
+    /// Writes on `stream`, whose send side is closed, and checks that the client sends no STREAM frame.
+    fileprivate func streamTestAssertWriteNotSent(
+        _ stream: StreamUpperHarness<TestStreamLinkageFamily>,
+        _ message: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let client = streamTestClient
+        var streamFramesBefore = 0
+        onContext {
+            streamFramesBefore = client.stats[.txStreamFrames]
+            _ = stream.write(Array(repeating: 0x62, count: 1000))
+        }
+        allow(.milliseconds(100))
+        onContext {
+            XCTAssertEqual(client.stats[.txStreamFrames], streamFramesBefore, message, file: file, line: line)
+        }
+    }
+}
+
+@available(Network 0.1.0, *)
+extension QUICConnection {
+    /// Runs `body` with the stream with `streamID` and returns what it returns, or nil if there is no such
+    /// stream. Must run on the context. A closed stream stays in the flow table until its upper protocol
+    /// detaches, so it can still be read here.
+    fileprivate func testStream<R>(_ streamID: UInt64, _ body: (inout QUICStreamInstance) -> R) -> R? {
+        var result: R?
+        applyToAllFlows { (stream: inout QUICStreamInstance) in
+            guard stream.streamID?.value == streamID else { return }
+            result = body(&stream)
+        }
+        return result
+    }
+}
+
+@available(Network 0.1.0, *)
+extension SwiftNetworkQUICHarnessTests {
+    // MARK: Handshake timeouts and anti-deadlock
+
+    // The server never answers. The client must retransmit its Initial in a full-size datagram at each PTO,
+    // doubling the PTO each time, and give up with ETIMEDOUT, sending a CONNECTION_CLOSE, once its PTOs have
+    // lasted `maxPTODuration` (20 seconds by default). The first PTO comes 999 ms after the Initial: the
+    // 333 ms initial RTT plus four times its 166.5 ms variance.
+    func testClientRetransmitsInitialWithDoublingPTOAndTimesOutWhenServerIsSilent() throws {
+        // Runs on a mock clock whichever clock the other tests use: it waits out 20 seconds of PTOs.
+        let harness = QUICTestHarness(manual: ManualTimeContext(#function))
+        let sent = QUICBridgeSentDatagrams(harness)
+        let client = try startLoneQUICClient(harness, sent: sent)
+        defer { stopLoneQUICClient(client, harness) }
+
+        harness.wait(until: { client.reportedError != nil }, timeout: 60, "the client to give up")
+        XCTAssertEqual(client.reportedError, .posix(ETIMEDOUT))
+
+        for datagram in sent.all {
+            XCTAssertTrue(datagram.isInitial, "The client sent a non-Initial datagram: \(datagram.firstByte)")
+            XCTAssertGreaterThanOrEqual(datagram.size, Constants.minimumInitialDatagramSize)
+        }
+        // The first burst is the client's Initial and the last its CONNECTION_CLOSE; the others are PTOs.
+        let burstTimes = sent.burstTimes
+        guard burstTimes.count >= 6, let closeTime = burstTimes.last else {
+            XCTFail("Expected an Initial, at least four PTOs and a CONNECTION_CLOSE, got \(burstTimes.count) bursts")
+            return
+        }
+        let gaps = handshakeAssertGapsDouble(Array(burstTimes.dropLast()))
+        XCTAssertEqual(gaps[0].milliseconds, 999, accuracy: 5, "The first PTO came \(gaps[0]) after the Initial")
+        XCTAssertEqual(
+            burstTimes[1].duration(to: closeTime).milliseconds,
+            Constants.defaultMaxPTODuration.milliseconds,
+            accuracy: 5,
+            "The client must give up when its PTOs have lasted the maximum PTO duration"
+        )
+        XCTAssertLessThan(burstTimes[0].duration(to: closeTime), Constants.defaultIdleTimeout)
+    }
+
+    // 100 ms after the client's Initial, the server's Initial acknowledges it and carries nothing else, so
+    // the client has nothing in flight and no Handshake keys. RFC 9002 Section 6.2.2.1 still requires the
+    // client to arm the PTO and send an Initial in a datagram of at least 1200 bytes when it fires. It must
+    // keep probing with a doubling PTO, the first one 300 ms after its Initial (the 100 ms RTT plus four
+    // times its 50 ms variance), and give up with ETIMEDOUT once its PTOs have lasted `maxPTODuration`. It
+    // still has no Handshake keys then, so its CONNECTION_CLOSE goes out in an Initial packet.
+    func testClientWithAcknowledgedInitialKeepsSendingInitialProbes() throws {
+        // Runs on a mock clock whichever clock the other tests use: it waits out 20 seconds of PTOs.
+        let harness = QUICTestHarness(manual: ManualTimeContext(#function))
+        let sent = QUICBridgeSentDatagrams(harness)
+        let client = try startLoneQUICClient(harness, sent: sent)
+        defer { stopLoneQUICClient(client, harness) }
+
+        harness.allow(.milliseconds(100))
+        injectLoneClientServerInitial(to: client, harness)
+        harness.onContext {
+            XCTAssertEqual(client.instance.state, .handshake, "The client did not accept the server's Initial")
+            XCTAssertEqual(
+                client.instance.recovery.totalAckElicitingPacketsInFlight,
+                0,
+                "The server's ACK should leave nothing in flight"
+            )
+        }
+        let initialTime = try XCTUnwrap(sent.all.first?.time)
+        let sentBeforeProbes = sent.count
+
+        harness.wait(until: { client.reportedError != nil }, timeout: 60, "the client to give up")
+        let giveUpTime = harness.now
+        XCTAssertEqual(client.reportedError, .posix(ETIMEDOUT))
+
+        for probe in sent.all.dropFirst(sentBeforeProbes) {
+            XCTAssertTrue(probe.isInitial, "The client sent a non-Initial probe: \(probe.firstByte)")
+            XCTAssertGreaterThanOrEqual(probe.size, Constants.minimumInitialDatagramSize)
+        }
+        // The last burst is the client's CONNECTION_CLOSE, sent when it gives up; the others are PTOs.
+        let burstTimes = sent.burstTimes.filter { $0 > initialTime }
+        XCTAssertGreaterThanOrEqual(burstTimes.count, 6, "The client stopped probing")
+        guard let firstProbeTime = burstTimes.first, let closeTime = burstTimes.last else { return }
+        XCTAssertEqual(initialTime.duration(to: firstProbeTime).milliseconds, 300, accuracy: 5)
+        handshakeAssertGapsDouble(Array(burstTimes.dropLast()))
+        XCTAssertEqual(
+            firstProbeTime.duration(to: closeTime).milliseconds,
+            Constants.defaultMaxPTODuration.milliseconds,
+            accuracy: 5,
+            "The client must give up when its PTOs have lasted the maximum PTO duration"
+        )
+        XCTAssertLessThanOrEqual(closeTime, giveUpTime)
+    }
+
+    // The server's Initial arrives, so the client has Handshake keys, but every later server datagram is
+    // lost. RFC 9002 Section 6.2.2.1 requires the client to keep sending Handshake probes, with a doubling
+    // PTO, even though it has nothing in flight. Once its PTOs have lasted `maxPTODuration` it gives up with
+    // ETIMEDOUT and sends a CONNECTION_CLOSE in a Handshake packet. The server's own PTO limit and idle
+    // timeout are pushed out so that the error comes from the client.
+    func testClientMissingServerHandshakeKeepsSendingHandshakeProbes() throws {
+        // Runs on a mock clock whichever clock the other tests use: it waits out 20 seconds of PTOs.
+        let serverOptions = QUICProtocol.options()
+        serverOptions.modifyConnectionOptions {
+            $0.maxPTODuration = .zero
+            $0.idleTimeout = .seconds(120)
+        }
+        let harness = QUICTestHarness(manual: ManualTimeContext(#function))
+        let sent = QUICBridgeSentDatagrams(harness)
+        XCTAssertThrowsError(
+            try harness.quicHandshake(
+                expectHandshakeError: .posix(ETIMEDOUT),
+                clientLinkDelay: .milliseconds(50),
+                serverLinkDelay: .milliseconds(50),
+                serverDrops: .init(1...Int.max),
+                timeout: 60,
+                serverOptions: serverOptions,
+                clientBridgeObserveFirstByteHandler: sent.firstByteHandler
+            )
+        )
+
+        let datagrams = sent.all
+        guard let firstHandshake = datagrams.firstIndex(where: { $0.isHandshake }) else {
+            XCTFail("The client never sent a Handshake packet")
+            return
+        }
+        XCTAssertFalse(
+            datagrams[firstHandshake...].contains { $0.isInitial },
+            "The client probed with an Initial although it had Handshake keys"
+        )
+        // The last burst is the client's CONNECTION_CLOSE; the others are PTOs.
+        let burstTimes = QUICBridgeSentDatagrams.burstTimes(datagrams[firstHandshake...])
+        guard burstTimes.count >= 6, let closeTime = burstTimes.last else {
+            XCTFail("Expected at least five PTOs and a CONNECTION_CLOSE, got \(burstTimes.count) bursts")
+            return
+        }
+        let probeTimes = Array(burstTimes.dropLast())
+        handshakeAssertGapsDouble(probeTimes)
+        // The first probe is the client's first Handshake packet. Sending it discards the Initial keys and
+        // resets the PTO state, so the PTO duration limit is counted from the second probe.
+        XCTAssertEqual(
+            probeTimes[1].duration(to: closeTime).milliseconds,
+            Constants.defaultMaxPTODuration.milliseconds,
+            accuracy: 5,
+            "The client must give up when its PTOs have lasted the maximum PTO duration"
+        )
+    }
+
+    // The server's Initial carries a PATH_CHALLENGE, which RFC 9000 Section 12.4 does not permit in Initial
+    // packets. The client must close the connection with PROTOCOL_VIOLATION, naming PATH_CHALLENGE (0x1a) as
+    // the frame that caused it, and report the failure to the application. The client has no Handshake keys
+    // yet, so its CONNECTION_CLOSE must go out in an Initial packet, padded to at least 1200 bytes, rather
+    // than wait in the Handshake space where it could never be sent.
+    func testServerInitialWithPathChallengeClosesWithProtocolViolation() throws {
+        let harness = QUICTestHarness()
+        let sent = QUICBridgeSentDatagrams(harness)
+        let client = try startLoneQUICClient(harness, sent: sent)
+        defer { stopLoneQUICClient(client, harness) }
+        let sentBefore = sent.count
+
+        let pathChallenge: [UInt8] = [0x1a, 0x01, 0x2f, 0xaa, 0xdd, 0x33, 0x9d, 0x1a, 0x1c]
+        injectLoneClientServerInitial(payload: loneClientAckOfPacketZero + pathChallenge, to: client, harness)
+        harness.wait(until: { client.instance.closeError != nil }, timeout: 5.0, "the client to close")
+        XCTAssertEqual(
+            client.instance.closeError?.code,
+            QUICTransportError.QUICTransportErrorCode.protocolViolation.rawValue
+        )
+        XCTAssertEqual(client.instance.closeFrameType, .pathChallenge)
+        XCTAssertTrue(client.instance.state.isTerminal, "The client did not close: \(client.instance.state)")
+        harness.wait(until: { client.reportedError != nil }, timeout: 5.0, "the client to report the failure")
+
+        let closeDatagrams = sent.all.dropFirst(sentBefore)
+        XCTAssertEqual(closeDatagrams.count, 1, "The client must send one datagram with its CONNECTION_CLOSE")
+        XCTAssertTrue(closeDatagrams.first?.isInitial ?? false, "The CONNECTION_CLOSE must be in an Initial packet")
+        XCTAssertGreaterThanOrEqual(closeDatagrams.first?.size ?? 0, Constants.minimumInitialDatagramSize)
+        harness.onContext {
+            XCTAssertFalse(client.instance.withPendingItems(for: .initial) { $0.connectionClose })
+            XCTAssertFalse(
+                client.instance.withPendingItems(for: .handshake) { $0.connectionClose },
+                "No CONNECTION_CLOSE may be left waiting for Handshake keys"
+            )
+        }
+    }
+
+    // MARK: ICMP during the handshake
+
+    // A client that has sent its first Initial and has heard nothing back receives a packet too big message
+    // reporting an MTU of 1280. PMTUD only starts once the handshake is confirmed, so the client must ignore
+    // the message: its maximum segment size does not change and it sends nothing in response.
+    func testPacketTooBigDuringTheHandshakeIsIgnored() throws {
+        let harness = QUICTestHarness()
+        let sent = QUICBridgeSentDatagrams(harness)
+        let client = try startLoneQUICClient(harness, sent: sent)
+        defer { stopLoneQUICClient(client, harness) }
+        let sentBefore = sent.count
+
+        let mssBefore = pmtudMSS(client.instance, harness)
+        harness.onContext {
+            pmtudPacketTooBig(client.instance, nextMTU: 1280)
+        }
+        XCTAssertGreaterThan(mssBefore, 0)
+        XCTAssertEqual(pmtudMSS(client.instance, harness), mssBefore)
+        XCTAssertEqual(sent.count, sentBefore, "The client must not send anything because of the message")
+    }
+
+    // MARK: Connection ID lengths
+
+    // A client configured for 8, 12 or 20 byte connection IDs must complete the handshake with an SCID of
+    // that length, and every connection ID it issues afterwards in NEW_CONNECTION_ID frames must have the
+    // same length.
+    func testClientConnectionIDsHaveTheConfiguredLength() {
+        for length in [8, 12, 20] {
+            let clientOptions = QUICProtocol.options()
+            clientOptions.modifyConnectionOptions { $0.sourceConnectionIDLength = length }
+            QUICTestHarness().runQUICTest(
+                clientOptions: clientOptions,
+                afterHandshake: { harness in
+                    guard let client = harness.state?.clientInstance, let server = harness.state?.serverInstance
+                    else {
+                        XCTFail("No client or server")
+                        return
+                    }
+                    harness.wait(
+                        until: { server.remoteCIDs.count > 1 },
+                        timeout: 5.0,
+                        "the server to receive the client's NEW_CONNECTION_ID frames"
+                    )
+                    harness.onContext {
+                        let serverDCID = server.withCurrentPath { (path: inout QUICPath) in path.dcid } ?? nil
+                        XCTAssertEqual(serverDCID?.length, length, "Server DCID for a \(length) byte client CID")
+                        for remoteCID in server.remoteCIDs.managedConnectionIDs {
+                            XCTAssertEqual(
+                                remoteCID.connectionID.length,
+                                length,
+                                "CID sequence \(remoteCID.sequenceNumber) for a \(length) byte client CID"
+                            )
+                        }
+                        for localCID in client.localCIDs.managedConnectionIDs {
+                            XCTAssertEqual(localCID.connectionID.length, length)
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    // MARK: Key update
+
+    // After the handshake, the server starts a key update by sending a packet in key phase 1. The client
+    // must decrypt it with the next keys and, as RFC 9001 Section 6.2 requires, switch its own send keys to
+    // key phase 1, so the server sees the client's acknowledgment in key phase 1 and switches too. The server
+    // then starts a second update, back to key phase 0 with the third generation of keys, which both must
+    // follow in the same way. The echo that runs afterwards must complete in the final key phase.
+    func testClientFollowsServerInitiatedKeyUpdates() {
+        QUICTestHarness().runQUICTest(
+            dataBlock: [UInt8](repeating: UInt8(ascii: "a"), count: 100),
+            afterHandshake: { harness in
+                guard let client = harness.state?.clientInstance, let server = harness.state?.serverInstance else {
+                    XCTFail("No client or server")
+                    return
+                }
+                harness.onContext {
+                    XCTAssertEqual(client.keyState, .phase0)
+                    XCTAssertEqual(server.keyState, .phase0)
+                }
+                for nextKeyState in [PacketKeyState.phase1, .phase0] {
+                    handshakeServerSendsPingWithNextKeys(nextKeyState, harness)
+                    harness.wait(
+                        until: { client.keyState == nextKeyState },
+                        timeout: 5.0,
+                        "the client to switch to \(nextKeyState)"
+                    )
+                    harness.wait(
+                        until: { server.keyState == nextKeyState },
+                        timeout: 5.0,
+                        "the server to see the client's packets in \(nextKeyState)"
+                    )
+                    harness.onContext {
+                        XCTAssertNil(client.closeError)
+                        XCTAssertNil(server.closeError)
+                    }
+                }
+            },
+            afterData: { harness in
+                harness.onContext {
+                    XCTAssertEqual(harness.state?.clientInstance.keyState, .phase0)
+                    XCTAssertEqual(harness.state?.serverInstance.keyState, .phase0)
+                    XCTAssertNil(harness.state?.clientInstance.closeError)
+                }
+            }
+        )
+    }
+}
+
+/// Checks that each gap between bursts is twice the one before it, within 10%, and returns the gaps.
+@available(Network 0.1.0, *)
+@discardableResult
+private func handshakeAssertGapsDouble(
+    _ burstTimes: [NetworkClock.Instant],
+    file: StaticString = #filePath,
+    line: UInt = #line
+) -> [NetworkDuration] {
+    var gaps: [NetworkDuration] = []
+    for index in burstTimes.indices.dropFirst() {
+        gaps.append(burstTimes[index - 1].duration(to: burstTimes[index]))
+    }
+    for index in gaps.indices.dropFirst() {
+        let ratio = Double(gaps[index].microseconds) / Double(gaps[index - 1].microseconds)
+        XCTAssertEqual(
+            ratio,
+            2.0,
+            accuracy: 0.2,
+            "Gap \(index + 1) is \(gaps[index]), the gap before it \(gaps[index - 1])",
+            file: file,
+            line: line
+        )
+    }
+    return gaps
+}
+
+/// Starts a key update on the server, the way a peer that initiates one does: it derives the next
+/// packet protection keys and sends a PING protected with them, with the Key Phase bit set to
+/// `nextKeyState`. The server connection itself keeps sending with its current keys until it sees the
+/// client answer in the new key phase.
+@available(Network 0.1.0, *)
+private func handshakeServerSendsPingWithNextKeys(_ nextKeyState: PacketKeyState, _ harness: QUICTestHarness) {
+    harness.onContext {
+        guard let server = harness.state?.serverInstance else {
+            XCTFail("The server is missing after the handshake")
+            return
+        }
+        XCTAssertNotEqual(server.keyState, nextKeyState)
+        server.protector.trafficUpdate(previousKeyState: server.keyState)
+        guard let frame = server.sealTestOneRTTPacket(payload: [0x01], keyState: nextKeyState) else { return }
+        BridgeDatagramProtocol.BridgeInstance.injectDatagram(frame, to: harness.clientPort)
+    }
+}
+@available(Network 0.1.0, *)
+extension SwiftNetworkQUICHarnessTests {
+    // MARK: PTO probes when nothing reaches the server
+
+    /// Runs a QUIC test with a 50 ms link delay each way, which gives a 100 ms RTT. After the data
+    /// exchange it opens a client stream once nothing is in flight, then runs `body` while every
+    /// datagram the client sends is dropped.
+    private func recoveryRunWithBlackholedClient(
+        _ clientOptions: ProtocolOptions<QUICProtocol> = QUICProtocol.options(),
+        body: @escaping (QUICTestHarness, QUICConnection, StreamUpperHarness<TestStreamLinkageFamily>) -> Void
+    ) {
+        clientOptions.modifyConnectionOptions { $0.pmtud = false }
+        QUICTestHarness().runQUICTest(
+            dataBlock: Array("hello".utf8),
+            clientLinkDelay: .milliseconds(50),
+            serverLinkDelay: .milliseconds(50),
+            timeout: 30,
+            clientOptions: clientOptions,
+            afterData: { harness in
+                guard let opened = harness.quietClientStream() else { return }
+                let (client, stream) = opened
+                harness.onContext { harness.setClientDatagramDrops(DatagramDrops(0...Int.max)) }
+                body(harness, client, stream)
+                harness.onContext { harness.setClientDatagramDrops(nil) }
+            }
+        )
+    }
+
+    // After the handshake the client sends 1000 bytes and nothing it sends reaches the server. Each
+    // PTO probe must carry those same 1000 bytes, and the time between PTOs must double each time,
+    // starting at one PTO (RFC 9002 Section 6.2.1). A PTO retransmits up to two outstanding packets,
+    // so the first PTO sends one probe and each later PTO sends two.
+    func testPTORetransmitsTheUnacknowledgedDataWithExponentialBackoff() {
+        recoveryRunWithBlackholedClient { harness, client, stream in
+            let largestBefore = client.recoveryLargestSentApplicationPacket
+            var probeTimeout = NetworkDuration.zero
+            harness.onContext {
+                probeTimeout = client.withCurrentPath { Recovery.computedPTO(rtt: $0.rtt) } ?? .zero
+                XCTAssertTrue(stream.write([UInt8](repeating: 0x61, count: 1000)))
+            }
+            harness.allow(.seconds(9))
+
+            var packets: [RecoverySentPacket] = []
+            harness.onContext {
+                packets = client.recoveryAckElicitingPackets(after: largestBefore)
+            }
+            XCTAssertGreaterThanOrEqual(packets.count, 6, "Expected the original packet and several probes")
+            for packet in packets {
+                XCTAssertEqual(
+                    packet.streams,
+                    [RecoveryStreamRange(offset: 0, length: 1000)],
+                    "Packet \(packet.number) should carry the 1000 unacknowledged bytes"
+                )
+            }
+
+            // Packets sent at the same instant were sent by the same PTO.
+            var rounds: [(time: NetworkClock.Instant, count: Int)] = []
+            for packet in packets {
+                if let last = rounds.last, last.time == packet.sentTime {
+                    rounds[rounds.count - 1].count += 1
+                } else {
+                    rounds.append((packet.sentTime, 1))
+                }
+            }
+            XCTAssertGreaterThanOrEqual(rounds.count, 5)
+            XCTAssertEqual(rounds.first?.count, 1, "The data is sent once")
+            XCTAssertEqual(rounds.dropFirst().first?.count, 1, "The first PTO has only one packet to retransmit")
+            for round in rounds.dropFirst(2) {
+                XCTAssertEqual(round.count, 2, "Later PTOs retransmit two packets")
+            }
+
+            guard !QUICTestHarness.usesRealTime, rounds.count >= 2 else { return }
+            let gaps = zip(rounds, rounds.dropFirst()).map { $0.time.duration(to: $1.time) }
+            XCTAssertLessThanOrEqual(
+                abs((gaps[0] - probeTimeout).microseconds),
+                1000,
+                "The first PTO fires one PTO after the data"
+            )
+            for (gap, nextGap) in zip(gaps, gaps.dropFirst()) {
+                XCTAssertLessThanOrEqual(
+                    abs((nextGap - gap * 2).microseconds),
+                    1000,
+                    "Each PTO must wait twice as long as the one before: \(gaps)"
+                )
+            }
+        }
+    }
+
+    // The client sends data that almost fills its congestion window, and nothing reaches the server.
+    // With nothing new to send, the PTO must send two probes that carry data already sent (RFC 9002
+    // Section 6.2.4), even though they do not fit in the congestion window, and data written after
+    // that must wait for the window.
+    func testPTOWithNothingNewRetransmitsTwoPacketsBeyondTheCongestionWindow() {
+        recoveryRunWithBlackholedClient { harness, client, stream in
+            let largestBefore = client.recoveryLargestSentApplicationPacket
+            var written = 0
+            harness.onContext {
+                let available = client.withCurrentPath { $0.congestionControlAvailableCongestionWindow } ?? 0
+                written = Int(available) - 1500
+                XCTAssertTrue(stream.write([UInt8](repeating: 0x62, count: written)))
+            }
+            var original: [RecoverySentPacket] = []
+            harness.onContext {
+                original = client.recoveryApplicationPackets.filter { $0.number > largestBefore }
+            }
+            let originalRanges = original.flatMap(\.streams)
+            XCTAssertEqual(originalRanges.reduce(0) { $0 + $1.length }, UInt64(written), "All the data should be sent")
+            XCTAssertEqual(originalRanges.map { $0.offset + $0.length }.max(), UInt64(written))
+            let largestOriginal = original.last?.number ?? largestBefore
+
+            harness.wait(
+                until: { !client.recoveryAckElicitingPackets(after: largestOriginal).isEmpty },
+                timeout: 5,
+                "the PTO"
+            )
+            harness.onContext {
+                let probes = client.recoveryAckElicitingPackets(after: largestOriginal)
+                XCTAssertEqual(probes.count, 2, "The PTO should send two probes")
+                for probe in probes {
+                    XCTAssertFalse(probe.streams.isEmpty, "Probe \(probe.number) should retransmit data")
+                    for range in probe.streams {
+                        XCTAssertTrue(
+                            originalRanges.contains(range),
+                            "Probe \(probe.number) sent \(range), which was not sent before"
+                        )
+                    }
+                }
+                client.withCurrentPath { path in
+                    XCTAssertGreaterThan(
+                        path.congestionControlBytesInFlight,
+                        path.congestionControlWindow,
+                        "The probes must be sent regardless of the congestion window"
+                    )
+                }
+            }
+
+            var packetsAfterProbes = 0
+            harness.onContext { packetsAfterProbes = client.recoveryAckElicitingPackets(after: largestOriginal).count }
+            harness.onContext {
+                XCTAssertTrue(stream.write([UInt8](repeating: 0x63, count: 1000)))
+            }
+            harness.onContext {
+                XCTAssertEqual(
+                    client.recoveryAckElicitingPackets(after: largestOriginal).count,
+                    packetsAfterProbes,
+                    "New data must wait for the congestion window"
+                )
+                XCTAssertTrue(client.applicationPendingItems.stream, "The new data should stay queued")
+            }
+        }
+    }
+
+    // The client writes more than its congestion window holds, so some data stays queued, and
+    // nothing reaches the server. The PTO must send that queued data rather than retransmit
+    // (RFC 9002 Section 6.2.4), starting at the first byte not yet sent, in at most two packets.
+    func testPTOSendsQueuedNewDataBeforeRetransmitting() {
+        recoveryRunWithBlackholedClient { harness, client, stream in
+            let largestBefore = client.recoveryLargestSentApplicationPacket
+            var written = 0
+            harness.onContext {
+                let available = client.withCurrentPath { $0.congestionControlAvailableCongestionWindow } ?? 0
+                written = Int(available) + 6000
+                XCTAssertTrue(stream.write([UInt8](repeating: 0x64, count: written)))
+            }
+            var sentEnd: UInt64 = 0
+            var largestOriginal = largestBefore
+            harness.onContext {
+                let original = client.recoveryApplicationPackets.filter { $0.number > largestBefore }
+                sentEnd = original.flatMap(\.streams).map { $0.offset + $0.length }.max() ?? 0
+                largestOriginal = original.last?.number ?? largestBefore
+                XCTAssertTrue(
+                    client.applicationPendingItems.stream,
+                    "Some data should be held by the congestion window"
+                )
+            }
+            XCTAssertLessThan(sentEnd, UInt64(written))
+
+            harness.wait(
+                until: { !client.recoveryAckElicitingPackets(after: largestOriginal).isEmpty },
+                timeout: 5,
+                "the PTO"
+            )
+            harness.onContext {
+                let probes = client.recoveryAckElicitingPackets(after: largestOriginal)
+                XCTAssertTrue((1...2).contains(probes.count), "The PTO sent \(probes.count) probes")
+                let ranges = probes.flatMap(\.streams)
+                XCTAssertEqual(ranges.first?.offset, sentEnd, "The probe should start at the first unsent byte")
+                for range in ranges {
+                    XCTAssertGreaterThanOrEqual(range.offset, sentEnd, "The probe retransmitted \(range)")
+                }
+            }
+        }
+    }
+}
+
+/// What Recovery holds about one application data packet the client sent.
+@available(Network 0.1.0, *)
+private struct RecoverySentPacket {
+    let number: Int64
+    let sentTime: NetworkClock.Instant
+    let isAckEliciting: Bool
+    let streams: [RecoveryStreamRange]
+}
+
+/// One STREAM range a sent packet carries.
+private struct RecoveryStreamRange: Equatable {
+    let offset: UInt64
+    let length: UInt64
+}
+
+@available(Network 0.1.0, *)
+extension QUICConnection {
+    /// The application data packets Recovery holds, oldest first.
+    fileprivate var recoveryApplicationPackets: [RecoverySentPacket] {
+        recovery.withImmutableInnerState(packetNumberSpace: .applicationData) { innerState in
+            var packets: [RecoverySentPacket] = []
+            for index in 0..<innerState.outstandingPackets.count {
+                innerState.findSentPacketEntry(index: index) { entry in
+                    var streams: [RecoveryStreamRange] = []
+                    for streamIndex in 0..<entry.packet.transmittedItems.sentStreams.count {
+                        let sentStream = entry.packet.transmittedItems.sentStreams[streamIndex]
+                        streams.append(RecoveryStreamRange(offset: sentStream.offset, length: sentStream.length))
+                    }
+                    packets.append(
+                        RecoverySentPacket(
+                            number: entry.packet.number.value,
+                            sentTime: entry.sentTime,
+                            isAckEliciting: entry.packet.isAckEliciting,
+                            streams: streams
+                        )
+                    )
+                }
+            }
+            return packets
+        }
+    }
+
+    /// The largest application data packet number sent. ACK-only packets take packet numbers too,
+    /// although Recovery does not hold them.
+    fileprivate var recoveryLargestSentApplicationPacket: Int64 {
+        recovery.withImmutableInnerState(packetNumberSpace: .applicationData) { $0.largestSentPacketNumber.value }
+    }
+
+    /// The ack-eliciting application data packets Recovery holds numbered above `number`.
+    fileprivate func recoveryAckElicitingPackets(after number: Int64) -> [RecoverySentPacket] {
+        recoveryApplicationPackets.filter { $0.number > number && $0.isAckEliciting }
+    }
+}
+#endif
 #endif
 #endif
 #endif

@@ -2448,7 +2448,7 @@ struct FrameStreamsBlockedBidirectional: ~Copyable, QUICFrameProtocol {
         try validateDeserializationResult(result)
         try validateType(rawType)
 
-        stats.increment(.rxStreamDataBlockedFrames)
+        stats.increment(.rxStreamBlockedFrames)
     }
 
     static func write(frame: inout Frame, limit: UInt64, stats: inout Statistics) throws(QUICError) {
@@ -2459,7 +2459,7 @@ struct FrameStreamsBlockedBidirectional: ~Copyable, QUICFrameProtocol {
 
         try validateSerializationResult(result)
 
-        stats.increment(.txStreamDataBlockedFrames)
+        stats.increment(.txStreamBlockedFrames)
     }
 }
 
@@ -2499,7 +2499,7 @@ struct FrameStreamsBlockedUnidirectional: ~Copyable, QUICFrameProtocol {
         try validateDeserializationResult(result)
         try validateType(rawType)
 
-        stats.increment(.rxStreamDataBlockedFrames)
+        stats.increment(.rxStreamBlockedFrames)
     }
 
     static func write(frame: inout Frame, limit: UInt64, stats: inout Statistics) throws(QUICError) {
@@ -2510,7 +2510,7 @@ struct FrameStreamsBlockedUnidirectional: ~Copyable, QUICFrameProtocol {
 
         try validateSerializationResult(result)
 
-        stats.increment(.txStreamDataBlockedFrames)
+        stats.increment(.txStreamBlockedFrames)
     }
 }
 
@@ -2579,6 +2579,16 @@ struct FrameNewConnectionID: QUICFrameProtocol {
             throw QUICError.frameParse(
                 FrameParseError.invalidValue(
                     "Invalid stateless reset token"
+                )
+            )
+        }
+        // RFC 9000, Section 19.15: "Receiving a value in the Retire Prior To field that is greater
+        // than that in the Sequence Number field MUST be treated as a connection error of type
+        // FRAME_ENCODING_ERROR."
+        guard retirePriorToSequence <= sequence else {
+            throw QUICError.frameParse(
+                FrameParseError.invalidValue(
+                    "Retire Prior To \(retirePriorToSequence) greater than Sequence Number \(sequence)"
                 )
             )
         }

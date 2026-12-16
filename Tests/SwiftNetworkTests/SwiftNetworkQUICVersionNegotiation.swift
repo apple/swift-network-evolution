@@ -132,6 +132,8 @@ final class SwiftNetworkQUICVersionNegotiation: NetTestCase {
                     // currentVersion can contain the default or the negotiatedVersion
                     XCTAssertEqual(harness.state?.clientInstance.currentVersion, .v1)
                     XCTAssertEqual(harness.state?.serverInstance.currentVersion, .v1)
+                    // The server records the version from the client's first Initial.
+                    XCTAssertEqual(harness.state?.serverInstance.negotiatedVersion, .v1)
                 }
             }
         )

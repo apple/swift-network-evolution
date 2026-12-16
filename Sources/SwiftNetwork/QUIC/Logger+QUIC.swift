@@ -68,6 +68,9 @@ final class LogPrefixer: @unchecked Sendable {
         _ message: @autoclosure () -> String,
         callingFunction: StaticString = #function
     ) {
+        if !Logger.swiftNetworkDatapathLoggingEnabled {
+            return
+        }
         log.datapath(message(), callingFunction: callingFunction)
     }
     #else

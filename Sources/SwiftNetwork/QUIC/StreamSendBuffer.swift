@@ -244,18 +244,17 @@ struct StreamSendBuffer: ~Copyable {
         // ACK is contiguous with storageStartOffset and in-order
         if acknowledgedOffset == storageStartOffset {
             var newStartOffset = totalAcknowledgedOffset
-            var consumed = 0
             if hasAcknowledgedRanges {
-                let rangeCount = acknowledgedDataRangesStorage!.ranges.count
-                while consumed < rangeCount
-                    && acknowledgedDataRangesStorage!.ranges[consumed].lowerBound <= newStartOffset
-                {
-                    newStartOffset = max(newStartOffset, acknowledgedDataRangesStorage!.ranges[consumed].upperBound)
-                    consumed += 1
+                var mergedStoredRange = false
+                if let ranges = acknowledgedDataRangesStorage?.ranges {
+                    for range in ranges {
+                        guard range.lowerBound <= newStartOffset else { break }
+                        newStartOffset = max(newStartOffset, range.upperBound)
+                        mergedStoredRange = true
+                    }
                 }
-                // Remove the consumed in one shot
-                if consumed > 0 {
-                    acknowledgedDataRangesStorage!.remove(contentsOf: 0..<UInt64(consumed))
+                if mergedStoredRange {
+                    acknowledgedDataRangesStorage!.remove(contentsOf: 0..<newStartOffset)
                     hasAcknowledgedRanges = !acknowledgedDataRangesStorage!.ranges.isEmpty
                 }
             }
