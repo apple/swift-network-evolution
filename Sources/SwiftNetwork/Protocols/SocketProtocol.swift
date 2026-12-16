@@ -101,6 +101,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
     // configured one, so a protocol that marks only ECN, such as QUIC, doesn't clear it.
     private var configuredDSCP: UInt8 = 0
     private var lastTypeOfService: UInt8 = 0
+    private var usesIPv6Options: Bool?
 
     // This is the kernel's default maximum datagram size. It sizes both input and output frames,
     // whatever the path MTU, and IP fragments a datagram larger than the MTU. A smaller read buffer
@@ -159,6 +160,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
         isNonIPSocket = family == .unix
         configuredDSCP = 0
         lastTypeOfService = 0
+        usesIPv6Options = nil
         attachesUDPMetadata = false
         isFlowControlled = false
         hasSendSoftError = false
@@ -394,7 +396,12 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
             case .quic, .quicConnection: true
             default: false
             }
-        if let isIPv6 = remoteEndpoint?.isIPv6Address, ipOptions != nil || isQUIC {
+        #if canImport(Darwin)
+        usesIPv6Options = socket.isIPv6Socket ?? remoteEndpoint?.isIPv6Address
+        #else
+        usesIPv6Options = remoteEndpoint?.isIPv6Address
+        #endif
+        if let isIPv6 = usesIPv6Options, ipOptions != nil || isQUIC {
             var options = ipOptions ?? IPProtocol.Options()
             if isQUIC {
                 // QUIC discovers the path MTU itself, so its datagrams must not be fragmented.
@@ -427,7 +434,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
         }
 
         #if canImport(Darwin)
-        if let isIPv6 = remoteEndpoint?.isIPv6Address {
+        if let isIPv6 = usesIPv6Options {
             // Always receive the ECN bits, and receive the hop limit when the IP options ask for
             // it.
             let wantsHopLimit = ipOptions?.receiveHopLimit == true
@@ -846,7 +853,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
     // bits it last set. It logs a failure, and the next frame tries again.
     private func updateTypeOfService(on socket: SystemSocket, for frame: borrowing Frame) {
         let typeOfService = frame.ecnFlag.rawValue | ((frame.dscpValue ?? configuredDSCP) << 2)
-        guard typeOfService != lastTypeOfService, let isIPv6 = remoteEndpoint?.isIPv6Address else { return }
+        guard typeOfService != lastTypeOfService, let isIPv6 = usesIPv6Options else { return }
         do {
             try socket.setIPOption(isIPv6: isIPv6, v4: IP_TOS, v6: IPV6_TCLASS, value: CInt(typeOfService))
             lastTypeOfService = typeOfService
@@ -1155,8 +1162,13 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
         #endif
 
         if let stack = parameters?.defaultStack {
+            #if canImport(Darwin)
+            let usesIPv6Options = socket.isIPv6Socket ?? remote.isIPv6Address
+            #else
+            let usesIPv6Options = remote.isIPv6Address
+            #endif
             if let ipOptions = stack.internetOptionsAsIPOptions(mutable: false)?.perProtocolOptions,
-                let isIPv6 = remote.isIPv6Address
+                let isIPv6 = usesIPv6Options
             {
                 socket.applyIPOptions(ipOptions, isIPv6: isIPv6, log)
             }
