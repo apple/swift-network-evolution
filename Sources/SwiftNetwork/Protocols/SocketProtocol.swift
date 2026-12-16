@@ -2620,12 +2620,13 @@ extension Endpoint {
     }
 
     /// This is the IPv6 scope ID for the endpoint's address. It's the index of the endpoint's
-    /// interface when the address is link-local or interface-local, and 0 otherwise. Without it, a
-    /// link-local destination is unreachable.
+    /// interface, or the scope ID the address carries, when the address is link-local or
+    /// interface-local, and 0 otherwise. Without it, a link-local destination is unreachable.
     fileprivate var socketScopeID: UInt32 {
         guard case .address(let address) = self.type, case .v6(let v6Address, _) = address.type,
-            v6Address.isScopeEmbedded, let interface = self.interface
+            v6Address.isScopeEmbedded
         else { return 0 }
+        guard let interface = self.interface else { return address.scope }
         return UInt32(clamping: interface.index)
     }
 
