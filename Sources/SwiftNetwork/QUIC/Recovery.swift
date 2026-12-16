@@ -78,7 +78,9 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         // Non-ack Eliciting Packets
         var oldestNonAckElicitingSentTime = NetworkClock.Instant.zero
 
-        // Number of packets acked that were sent with ECT after validation
+        // Number of packets acknowledged in this packet number space that were sent with ECT(0) or
+        // ECT(1), counted from the start of the connection or the last reset. Prague needs this
+        // running total to compute the fraction of packets marked with CE.
         var totalEctAcked = 0
 
         // Reordering Thresholds.
@@ -293,7 +295,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             // Non-ack Eliciting Packets.
             oldestNonAckElicitingSentTime = .zero
 
-            // Number of packets acked that were sent with ECT after validation.
+            // Number of packets acknowledged that were sent with ECT.
             totalEctAcked = 0
 
             // Reorder Threshold.
@@ -684,9 +686,14 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             )
         }
 
+        // `previousLargestAcked` is the largest acknowledged packet number in this space before
+        // this ACK, or `.none` if none was acknowledged yet. ECN validation needs it to ignore
+        // ACKs that do not acknowledge a newer packet, so the caller must read it before updating
+        // the largest acknowledged packet number.
         @inline(always)
         mutating func findNewlyAckedPackets(
             ackFrame: borrowing FrameAck,
+            previousLargestAcked: PacketNumber,
             pathID: MultiplexingPathIdentifier,
             now: NetworkClock.Instant,
             connection: QUICConnection,
@@ -757,44 +764,28 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             ackedBytes.flush(connection: connection)
 
             // Process ECN after packet_acked.
-            // Update the total acked packets that were sent with ECT
-            // for application pns
-            var previousLargestAcked = PacketNumber.none
-            totalEctAcked = Int(newlyECTAcked)
+            totalEctAcked += Int(newlyECTAcked)
 
             let largestAckedPacketNumber = connection.largestAckedPacketNumber(
                 space: packetNumberSpace
             )
-            if largestAckedPacketNumber.value >= 0 {
-                previousLargestAcked = largestAckedPacketNumber
-            }
 
-            let ceCount =
+            // `ceCount` is the peer's running CE count for this space, so the statistic grows by
+            // `newCEMarks`, how much it increased, not by the whole count on every ACK.
+            let totalEctAcked = self.totalEctAcked
+            let largestSentPacketNumber = self.largestSentPacketNumber
+            let largestAckedPNSentTime = self.largestAckedPNSentTime
+            let newCEMarks =
                 connection.withPath(pathID) { (path: inout QUICPath) -> Int in
-                    path.ecnState.validateAck(
+                    let (ceCount, newCEMarks) = path.ecnState.validateAckCountingNewCEMarks(
                         ecn: connection.ecn,
                         frame: ackFrame,
                         previousLargestAcked: previousLargestAcked,
                         newlyAckedECNPackets: newlyECTAcked
                     )
-                } ?? 0
-            connection.stats.increment(
-                .ecnCapablePacketsAcknowledged,
-                by: Int(newlyECTAcked)
-            )
-            connection.stats.increment(.ecnCapablePacketsMarked, by: ceCount)
-            // Process ECN only after we reach capable
-            let totalEctAcked = self.totalEctAcked
-            let largestSentPacketNumber = self.largestSentPacketNumber
-            let largestAckedPNSentTime = self.largestAckedPNSentTime
-            let log = self.log
-            _ = connection.withPath(pathID) { (path: inout QUICPath) in
-                if path.ecnState.state == .capable {
-                    if packetNumberSpace == .applicationData {
-                        log.fault("We got validated before applicationData")
-                    }
-                    // Process ECN only if there are any newly ACKed ECT packets
-                    if newlyECTAcked > 0 {
+                    // Process ECN only after we reach capable, and only if there are any newly
+                    // ACKed ECT packets
+                    if path.ecnState.state == .capable, newlyECTAcked > 0 {
                         let sRTT = path.rtt.smoothedRTT
                         path.congestionControlProcessECN(
                             ceCount: ceCount,
@@ -806,7 +797,14 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                             smoothedRTT: sRTT
                         )
                     }
-                }
+                    return newCEMarks
+                } ?? 0
+            connection.stats.increment(
+                .ecnCapablePacketsAcknowledged,
+                by: Int(newlyECTAcked)
+            )
+            if newCEMarks > 0 {
+                connection.stats.increment(.ecnCapablePacketsMarked, by: newCEMarks)
             }
             swap(&prevAckBitstring, &currentAckBitstring)
             return true
@@ -1421,17 +1419,18 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
     /// The space with ack-eliciting packets in flight whose last ack-eliciting packet was sent earliest.
     /// RFC 9002 Section 6.2.4 requires the probe in a space that is waiting for an acknowledgment, and
     /// a space whose packets were all acknowledged has no probe to send. The application data space
-    /// is skipped until the handshake is complete. Returns `nil` when no space is eligible, for example
-    /// when only application data is in flight before the handshake completes.
+    /// is skipped until the handshake is confirmed (RFC 9002 Section 6.2.1). Returns `nil` when no space
+    /// is eligible, for example when only application data is in flight before the handshake is
+    /// confirmed.
     func spaceToProbeWithPacketsInFlight(connection: QUICConnection) -> PacketNumberSpace? {
-        let handshakeCompleted = connection.state == .connected
+        let handshakeConfirmed = connection.isHandshakeConfirmed
         var earliestTime: NetworkClock.Instant = .zero
         var earliestSpace: PacketNumberSpace?
         applyToAllInnerStatesImmutable { innerState, packetNumberSpace in
             guard innerState.ackElicitingPacketsInFlight > 0 else {
                 return
             }
-            if packetNumberSpace == .applicationData && !handshakeCompleted {
+            if packetNumberSpace == .applicationData && !handshakeConfirmed {
                 return
             }
             let sentTime = innerState.timeOfLastSentAckElicitingPacket
@@ -1479,9 +1478,23 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         // Recording needs the whole `Recovery`, which the loop below holds exclusively, so the packets
         // every space's probe built are collected here and recorded once it ends.
         var probePackets = NetworkUniqueDeque<SentPacketRecord>(minimumCapacity: 2)
+        // A PTO retransmits at most two packets in all, not two per space. Each space is searched from
+        // its most recently sent packet backwards, in the order Initial, Handshake, Application Data.
+        var retransmissionsLeft = 2
+        let handshakeConfirmed = connection.isHandshakeConfirmed
         applyToAllInnerStatesMutable { innerState, packetNumberSpace in
             let ackElicitingPacketsInFlight = innerState.ackElicitingPacketsInFlight
             guard ackElicitingPacketsInFlight > 0 else {
+                return
+            }
+            // RFC 9002, Section 6.2.1: "An endpoint MUST NOT set its PTO timer for the Application Data
+            // packet number space until the handshake is confirmed." A PTO in another space must not
+            // probe with it either. A client's 0-RTT packets are in this space, and a retransmission picks
+            // its keys when it is built, so before the server accepts or rejects early data the 0-RTT data
+            // could go out under 1-RTT keys. The packets stay outstanding and become eligible once the
+            // handshake is confirmed.
+            if packetNumberSpace == .applicationData && !handshakeConfirmed {
+                connection.log.datapath("Handshake not confirmed, not probing with application data")
                 return
             }
 
@@ -1511,19 +1524,19 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                 }
 
             } else {
-                connection.log.datapath("Retransmitting two tail-packets as PTO")
+                guard retransmissionsLeft > 0 else { return }
+                connection.log.datapath("Retransmitting up to \(retransmissionsLeft) tail packets as PTO")
 
-                var addedPackets = 0
-                let packetCount = innerState.outstandingPackets.count
-                for i in 0..<packetCount {
-                    if addedPackets >= 2 {
-                        break
-                    }
+                // Newest first: the tail packets are the ones most likely to have been lost without a
+                // later packet being acknowledged to reveal it.
+                var index = innerState.outstandingPackets.count - 1
+                while index >= 0, retransmissionsLeft > 0 {
+                    defer { index -= 1 }
 
                     var packets: NetworkUniqueDeque<SentPacketRecord>?
                     var packetIsAckEliciting: Bool?
                     var packetIsLost = false
-                    innerState.findSentPacketEntry(index: i) { entry in
+                    innerState.findSentPacketEntry(index: index) { entry in
                         // Its contents were already queued for retransmission when it was
                         // declared lost.
                         guard entry.lostTime == .zero else {
@@ -1552,7 +1565,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
 
                     if let packets, Recovery.collect(packets, into: &probePackets) {
                         sentPTO = true
-                        addedPackets += 1
+                        retransmissionsLeft -= 1
                     } else {
                         if let packetIsAckEliciting, !packetIsAckEliciting {
                             connection.log.datapath("Could not send PTO packet, not ack eliciting, trying next")
@@ -1942,9 +1955,12 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         withMutableInnerState(packetNumberSpace: packetNumberSpace) {
             innerState in
             let ackLargest = ack.largest
-            var largestAckedPacketNumber = connection.largestAckedPacketNumber(
+            // ECN validation needs the value from before this ACK, so it is saved before the
+            // update below.
+            let previousLargestAcked = connection.largestAckedPacketNumber(
                 space: packetNumberSpace
             )
+            var largestAckedPacketNumber = previousLargestAcked
             if largestAckedPacketNumber == .none {
                 largestAckedPacketNumber = ackLargest
             } else {
@@ -2010,6 +2026,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
 
             foundNewlyAckedPackets = innerState.findNewlyAckedPackets(
                 ackFrame: ack,
+                previousLargestAcked: previousLargestAcked,
                 pathID: ackedPathID,
                 now: timeNow,
                 connection: connection,

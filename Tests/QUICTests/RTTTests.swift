@@ -129,7 +129,7 @@ final class RTTTests: XCTestCase {
             expectedLatestRTT: .microseconds(100),
             expectedAdjustedRTT: .microseconds(100),
             expectedSmoothedRTT: .microseconds(144),
-            expectedVariance: .microseconds(67),
+            expectedVariance: .microseconds(69),
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )
@@ -157,7 +157,7 @@ final class RTTTests: XCTestCase {
             expectedLatestRTT: .microseconds(210),
             expectedAdjustedRTT: .microseconds(200),
             expectedSmoothedRTT: .microseconds(151),
-            expectedVariance: .microseconds(63),
+            expectedVariance: .microseconds(66),
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )
@@ -172,7 +172,7 @@ final class RTTTests: XCTestCase {
             expectedLatestRTT: .microseconds(110),
             expectedAdjustedRTT: .microseconds(100),
             expectedSmoothedRTT: .microseconds(145),
-            expectedVariance: .microseconds(59),
+            expectedVariance: .microseconds(62),
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )
@@ -196,7 +196,7 @@ final class RTTTests: XCTestCase {
             expectedLatestRTT: .microseconds(200),
             expectedAdjustedRTT: .microseconds(199),
             expectedSmoothedRTT: .microseconds(156),
-            expectedVariance: .microseconds(67),
+            expectedVariance: .microseconds(69),
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )
@@ -212,7 +212,7 @@ final class RTTTests: XCTestCase {
             expectedLatestRTT: .microseconds(5),
             expectedAdjustedRTT: .microseconds(5),
             expectedSmoothedRTT: .microseconds(137),
-            expectedVariance: .microseconds(83),
+            expectedVariance: .microseconds(90),
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )
@@ -237,6 +237,33 @@ final class RTTTests: XCTestCase {
             expectedAdjustedRTT: .microseconds(150),
             expectedSmoothedRTT: .microseconds(150),
             expectedVariance: .microseconds(56),
+            expectedHasInitialMeasurement: true,
+            rtt: rtt
+        )
+    }
+
+    // The first sample is 800us, so the smoothed RTT is 800us and the variance 400us. The second
+    // sample is 100us with no ACK delay. The variance must use the smoothed RTT from before this
+    // sample: 3/4 * 400 + 1/4 * |800 - 100| = 475us. Using the updated smoothed RTT of 713us would
+    // give 453us (RFC 9002, Section 5.3, as corrected by Erratum 7539).
+    func testRTTVarianceUsesSmoothedRTTBeforeTheSample() {
+        rtt.processNewSample(
+            ackDuration: .microseconds(800),
+            packetAckedTime: NetworkClock.Instant(.microseconds(800)),
+            ackDelay: .microseconds(0)
+        )
+        rtt.processNewSample(
+            ackDuration: .microseconds(100),
+            packetAckedTime: NetworkClock.Instant(.microseconds(1000)),
+            ackDelay: .microseconds(0)
+        )
+        verifyRTTMeasurements(
+            expectedMinRTT: .microseconds(100),
+            expectedBaseRTT: .microseconds(100),
+            expectedLatestRTT: .microseconds(100),
+            expectedAdjustedRTT: .microseconds(100),
+            expectedSmoothedRTT: .microseconds(713),
+            expectedVariance: .microseconds(475),
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )
@@ -272,7 +299,7 @@ final class RTTTests: XCTestCase {
             expectedLatestRTT: .microseconds(100),
             expectedAdjustedRTT: .microseconds(100),
             expectedSmoothedRTT: .microseconds(144),
-            expectedVariance: .microseconds(67),
+            expectedVariance: .microseconds(69),
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )
@@ -289,7 +316,7 @@ final class RTTTests: XCTestCase {
             expectedLatestRTT: .microseconds(40),
             expectedAdjustedRTT: .microseconds(40),
             expectedSmoothedRTT: .microseconds(131),
-            expectedVariance: .microseconds(73),
+            expectedVariance: .microseconds(78),
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )
@@ -307,7 +334,7 @@ final class RTTTests: XCTestCase {
             expectedLatestRTT: .microseconds(100),
             expectedAdjustedRTT: .microseconds(90),
             expectedSmoothedRTT: .microseconds(126),
-            expectedVariance: .microseconds(64),
+            expectedVariance: .microseconds(69),
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )
@@ -324,7 +351,7 @@ final class RTTTests: XCTestCase {
             expectedLatestRTT: .microseconds(70),
             expectedAdjustedRTT: .microseconds(60),
             expectedSmoothedRTT: .microseconds(118),
-            expectedVariance: .microseconds(63),
+            expectedVariance: .microseconds(68),
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )
@@ -342,7 +369,7 @@ final class RTTTests: XCTestCase {
             expectedLatestRTT: .microseconds(50),
             expectedAdjustedRTT: .microseconds(40),
             expectedSmoothedRTT: .microseconds(108),
-            expectedVariance: .microseconds(64),
+            expectedVariance: .microseconds(71),
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )
@@ -361,7 +388,7 @@ final class RTTTests: XCTestCase {
             expectedLatestRTT: .microseconds(100),
             expectedAdjustedRTT: .microseconds(90),
             expectedSmoothedRTT: .microseconds(106),
-            expectedVariance: .microseconds(52),
+            expectedVariance: .microseconds(58),
             expectedHasInitialMeasurement: true,
             rtt: rtt
         )

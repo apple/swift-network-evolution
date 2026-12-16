@@ -380,6 +380,46 @@ final class SwiftNetworkQUICIdleTests: NetTestCase {
             }
         )
     }
+
+    // The client advertises a max_idle_timeout of 300 s and the server one of 10 s, so the idle timeout
+    // both use is 10 s (RFC 9000, Section 10.1). After the handshake nothing is sent. The client must
+    // still be connected after 9 s, and must close with ETIMEDOUT once 10 s have passed, not after 300 s.
+    func testIdleTimeoutIsTheSmallerOfBothAdvertisedValues() throws {
+        let clientOptions = QUICProtocol.options()
+        clientOptions.modifyConnectionOptions {
+            $0.idleTimeout = .seconds(300)
+            $0.pmtud = false
+        }
+        let serverOptions = QUICProtocol.options()
+        serverOptions.modifyConnectionOptions {
+            $0.idleTimeout = .seconds(10)
+            $0.pmtud = false
+        }
+        QUICTestHarness(manual: ManualTimeContext(#function)).runQUICTest(
+            clientOptions: clientOptions,
+            serverOptions: serverOptions,
+            afterHandshake: { harness in
+                guard let client = harness.state?.clientInstance else {
+                    XCTFail("No client connection")
+                    return
+                }
+                var reportedError: NetworkError?
+                harness.onContext {
+                    XCTAssertEqual(client.idleTimeout, .seconds(10))
+                    harness.state?.clientHarness.waitForError { reportedError = $0 }
+                }
+                harness.allow(.seconds(9))
+                harness.onContext {
+                    XCTAssertEqual(client.state, .connected, "The client timed out before 10 s")
+                }
+                harness.allow(.seconds(2))
+                harness.onContext {
+                    XCTAssertTrue(client.state.isTerminal, "The client did not time out after 10 s")
+                    XCTAssertEqual(reportedError, NetworkError.posix(ETIMEDOUT))
+                }
+            }
+        )
+    }
 }
 #endif
 #endif

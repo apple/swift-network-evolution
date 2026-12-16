@@ -309,6 +309,26 @@ struct ECNPathState: ~Copyable, PrefixedLoggable {
         return ackImmediately
     }
 
+    /// Validates the ECN counts in an ACK frame, as `validateAck` does, and also returns how much the
+    /// peer's running CE count for the ACK's packet number space rose with this ACK, which the CE
+    /// statistic adds up. Fetches the space's counters once for both.
+    mutating func validateAckCountingNewCEMarks(
+        ecn: borrowing ECN,
+        frame: borrowing FrameAck,
+        previousLargestAcked: PacketNumber,
+        newlyAckedECNPackets: UInt64
+    ) -> (ceCount: Int, newCEMarks: Int) {
+        let counters = ecnCounters(ecn: ecn, packetNumberSpace: frame.packetNumberSpace)
+        let previousCECount = counters.largestCECount
+        let ceCount = validateAck(
+            counters: counters,
+            frame: frame,
+            previousLargestAcked: previousLargestAcked,
+            newlyAckedECNPackets: newlyAckedECNPackets
+        )
+        return (ceCount, max(0, ceCount - previousCECount))
+    }
+
     // Returns count of CE feedback received in the QUIC header
     mutating func validateAck(
         ecn: borrowing ECN,
@@ -316,9 +336,22 @@ struct ECNPathState: ~Copyable, PrefixedLoggable {
         previousLargestAcked: PacketNumber,
         newlyAckedECNPackets: UInt64
     ) -> Int {
+        validateAck(
+            counters: ecnCounters(ecn: ecn, packetNumberSpace: frame.packetNumberSpace),
+            frame: frame,
+            previousLargestAcked: previousLargestAcked,
+            newlyAckedECNPackets: newlyAckedECNPackets
+        )
+    }
+
+    private mutating func validateAck(
+        counters: ECNCounters,
+        frame: borrowing FrameAck,
+        previousLargestAcked: PacketNumber,
+        newlyAckedECNPackets: UInt64
+    ) -> Int {
         let largestAcked = frame.largest
         let packetNumberSpace = frame.packetNumberSpace
-        let counters = ecnCounters(ecn: ecn, packetNumberSpace: packetNumberSpace)
 
         // An endpoint MUST NOT fail ECN validation as a result of processing an ACK frame that
         // does not increase the largest acknowledged packet number - which may happen due to

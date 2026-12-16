@@ -176,12 +176,17 @@ struct RTT: ~Copyable, PrefixedLoggable {
             "New RTT sample (\(includingAckDelay) ACK delay \(ackDelay)): \(latestRTT)"
         )
 
-        smoothedRTT = (smoothedRTT * 7 / 8) + adjustedRTT / 8
-        smoothedRTT = smoothedRTT.roundedMicroseconds
+        // The variance is computed from the smoothed RTT before this sample updates it. RFC 9002,
+        // Section 5.3, as corrected by [Erratum 7539 (Verified)]:
+        //   rttvar_sample = abs(smoothed_rtt - adjusted_rtt)
+        //   rttvar = 3/4 * rttvar + 1/4 * rttvar_sample
+        //   smoothed_rtt = 7/8 * smoothed_rtt + 1/8 * adjusted_rtt
         let difference =
             smoothedRTT > adjustedRTT ? smoothedRTT - adjustedRTT : adjustedRTT - smoothedRTT
         RTTVariance = RTTVariance * 3 / 4 + difference / 4
         RTTVariance = RTTVariance.roundedMicroseconds
+        smoothedRTT = (smoothedRTT * 7 / 8) + adjustedRTT / 8
+        smoothedRTT = smoothedRTT.roundedMicroseconds
         log.datapath(
             "Calculated new smoothed RTT: \(smoothedRTT), variance: \(RTTVariance)"
         )

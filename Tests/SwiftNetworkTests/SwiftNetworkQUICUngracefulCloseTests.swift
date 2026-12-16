@@ -334,6 +334,52 @@ final class SwiftNetworkQUICUngracefulCloseTests: NetTestCase {
         )
     }
 
+    // The server gives the client a stateless reset token, and after the handshake the client receives a
+    // stateless reset with that token. The client must report ECONNRESET, enter the draining state and
+    // send nothing, in particular no CONNECTION_CLOSE. RFC 9000, Section 10.3.1: "the endpoint MUST enter
+    // the draining period and not send any further packets on this connection."
+    func testQUICStatelessResetDrainsWithoutSendingConnectionClose() throws {
+        let serverOptions = QUICProtocol.options()
+        let token: [UInt8] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        ]
+        serverOptions.modifyConnectionOptions { $0.initialStatelessResetToken = QUICStatelessResetToken(token) }
+        QUICTestHarness().runQUICTest(
+            serverOptions: serverOptions,
+            afterHandshake: { harness in
+                guard let client = harness.state?.clientInstance else {
+                    XCTFail("No client connection")
+                    return
+                }
+                var reportedError: NetworkError?
+                var sentBefore = 0
+                harness.onContext {
+                    harness.state?.clientHarness.waitForError { error in
+                        reportedError = error
+                    }
+                    sentBefore = client.txPacketCount
+
+                    let statelessResetPacket = try! QUICConnectionUtilities.createStatelessResetPacket(
+                        token: QUICStatelessResetToken(token)!,
+                        triggeringPacketLength: 35
+                    )
+                    BridgeDatagramProtocol.BridgeInstance.injectDatagram(
+                        .init(copyBuffer: statelessResetPacket),
+                        to: harness.clientPort
+                    )
+                }
+                harness.wait(until: { reportedError != nil }, timeout: 5.0, "client to report the reset")
+                harness.allow(.milliseconds(5))
+                XCTAssertEqual(reportedError, NetworkError.posix(ECONNRESET))
+                harness.onContext {
+                    XCTAssertEqual(client.state, .draining)
+                    XCTAssertEqual(client.txPacketCount, sentBefore, "The client sent a packet after the reset")
+                }
+            }
+        )
+    }
+
     func testQUICStatelessResetTokenWithoutSCID() throws {
         // This test seeds the stateless reset token on the server.
         // Then sends a stateless reset packet to the client with the seeded token and verifies the connection closes.
