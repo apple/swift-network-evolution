@@ -1891,7 +1891,8 @@ public struct IPProtocol: NetworkProtocol {
 
                     // The temporary frame IP made for a datagram too big for the lower protocol is always fragmented, even
                     // when what was put in it fits, since the lower protocol cannot send a frame it did not allocate.
-                    let exceedsMTU = payloadLength > maxPayloadPerFragment && frame.tsoSegmentSize == 0
+                    // A whole packet has no Fragment Extension Header, so it holds 8 more bytes than a fragment
+                    let exceedsMTU = payloadLength > mtu - IPv6Instance.headerLength && frame.tsoSegmentSize == 0
                     // (With no MTU known there is nothing to fragment to, and the frame is sent as it is.)
                     if maxPayloadPerFragment > 0 && (frame.isPendingIPFragmentation || exceedsMTU) {
                         var randomNumber = SystemRandomNumberGenerator()
