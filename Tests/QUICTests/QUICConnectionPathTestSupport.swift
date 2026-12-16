@@ -104,6 +104,53 @@ extension QUICConnection {
         testCurrentPath { (_: inout QUICPath) in }
         return pathID
     }
+
+    /// Sets up a connection built outside a protocol stack so that it can send: gives it a fresh
+    /// Recovery, and makes a new path the current path with a datagram harness from `storage` as its
+    /// lower protocol. `configure` sets up the path before it is installed. Returns the harness, which
+    /// holds what the connection sends, and the path's identifier.
+    func attachTestDatagramPath(
+        storage: TestNetworkProtocolStorage,
+        dcid: QUICConnectionID,
+        scid: QUICConnectionID,
+        logPrefixer: LogPrefixer,
+        configure: (inout QUICPath) -> Void = { _ in }
+    ) -> (lower: DatagramLowerHarness<TestDatagramLinkageFamily>, pathID: MultiplexingPathIdentifier) {
+        try? setup(remote: nil, local: nil, parameters: nil, path: nil)
+        recovery = Recovery(logPrefixer: logPrefixer)
+        recovery.connection = self
+        let (lower, lowerLinkage) = storage.createDatagramLowerHarness(identifier: "Client", context: context)
+        lower.fromExternal { eventContext in
+            lower.connect(in: &eventContext)
+        }
+        var path = QUICPath.makeFromExternalTest(parent: self)
+        path.set(interface: nil, priority: 1, isInitial: true)
+        fromExternal { eventContext in
+            path.assignDCID(dcid, in: &eventContext)
+        }
+        path.setSCID(scid)
+        configure(&path)
+        // Bind both directions: `attachLowerProtocol` only points the path at the harness,
+        // so the harness also needs the path as its upper protocol or its `validate(upper:)`
+        // rejects every call and `getDatagramsToSend` fails with EINVAL.
+        // The path is a framework protocol, so it is bound through the base form of the
+        // harness's linkage -- which carries the box that reaches back to the harness.
+        _ = try? path.attachLowerProtocol(lowerLinkage.base)
+        let pathID = installCurrentPath(path)
+        // The linkage names the path by the identifier it got when it was inserted
+        let upperLinkage = storage.completingQUICTestPathLinkage(
+            testPath(pathID) { (path: inout QUICPath) in path.asUpperLinkage() },
+            connection: self
+        )
+        try? lowerLinkage.base.invokeAttachUpperProtocol(
+            upperLinkage,
+            remote: nil,
+            local: nil,
+            parameters: nil,
+            path: nil
+        )
+        return (lower, pathID)
+    }
 }
 
 #endif

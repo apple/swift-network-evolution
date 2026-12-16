@@ -1548,6 +1548,44 @@ public struct BaseDatagramMultipathLinkage: DatagramMultipathLinkage {
         parameters: Parameters?,
         path: PathProperties?
     ) throws(NetworkError) {
+        try invokeAttachLowerProtocolForNewPath(
+            lowerProtocol,
+            remote: remote,
+            local: local,
+            parameters: parameters,
+            path: path,
+            attributes: MultiplexingPathAttributes()
+        )
+    }
+
+    #if !NETWORK_NO_SWIFT_QUIC
+    public func invokeFallbackChanged(_ advice: FallbackAdvice) {
+        #if !NETWORK_EMBEDDED
+        if case .external = protocolType {
+            return
+        }
+        #endif
+        guard let storage else { return }
+        #if !NETWORK_NO_SWIFT_QUIC
+        // The advice can arrive after the connection went away, when its identifier no longer resolves either
+        guard case .quic(let index) = protocolType, storage.quicInstances.isPresent(index) else { return }
+        identifier.fromExternal(in: &storage.context.eventContext) { eventContext in
+            let connection = storage.quicInstances[index]
+            guard connection.identifier == identifier else { return }
+            connection.handleFallbackChanged(advice, in: &eventContext)
+        }
+        #endif
+    }
+    #endif
+
+    public func invokeAttachLowerProtocolForNewPath(
+        _ lowerProtocol: MultipathLowerProtocol,
+        remote: Endpoint?,
+        local: Endpoint?,
+        parameters: Parameters?,
+        path: PathProperties?,
+        attributes: MultiplexingPathAttributes
+    ) throws(NetworkError) {
         #if !NETWORK_EMBEDDED
         // A foreign protocol enters its own stack, so hand the whole call over before acquiring
         // anything here.
@@ -1581,6 +1619,7 @@ public struct BaseDatagramMultipathLinkage: DatagramMultipathLinkage {
                     local: local,
                     parameters: parameters,
                     path: path,
+                    attributes: attributes,
                     completingUpperLinkage: { $0.setupInboundLinkage(storage: storage, index: index) },
                     in: &eventContext
                 )
@@ -2310,6 +2349,40 @@ public struct BaseOutboundStreamLinkage: OutboundStreamLinkage {
         case .external(let external): external.disconnect(error: error, for: instance, in: &eventContext)
         #endif
         case .unknown: fatalError("Protocol cannot accept disconnect call")
+        }
+    }
+
+    /// Hands the protocol this linkage reaches to `upperProtocol`, in place of the protocol `instance`, without setting
+    /// it up again or tearing anything down. A protocol that can't have its upper protocol replaced throws `ENOTSUP`.
+    public func invokeReplaceUpperProtocol(
+        _ upperProtocol: BaseInboundStreamLinkage,
+        replacing instance: InstanceIdentifier
+    ) throws(NetworkError) {
+        switch protocolType {
+        case .tcp(let index):
+            try storage!.tcpInstances[index].replaceUpperProtocol(upperProtocol, replacing: instance)
+        case .bridgeStream(let index):
+            try storage!.bridgeStreamInstances[index].replaceUpperProtocol(upperProtocol, replacing: instance)
+        case .customLink(let index):
+            try storage!.customLinkInstances[index].replaceUpperProtocol(upperProtocol, replacing: instance)
+        #if !NETWORK_PRIVATE && !NETWORK_STANDALONE  // SocketProtocol.swift is not built for libnetcore
+        case .socketStream(let index):
+            try storage!.socketStreamInstances[index].replaceUpperProtocol(upperProtocol, replacing: instance)
+        #endif
+        case .endpointFlowPassthrough(let box):
+            var protocolInstance = box.instance
+            try protocolInstance.replaceUpperProtocol(upperProtocol, replacing: instance)
+        #if HAS_SWIFTTLS_RECORD && IMPORT_SWIFTTLS && canImport(SwiftTLS)
+        case .swiftTLSRecord(let box):
+            var protocolInstance = box.instance
+            try protocolInstance.replaceUpperProtocol(upperProtocol, replacing: instance)
+        #endif
+        #if !NETWORK_EMBEDDED
+        case .external(let external):
+            try external.replaceUpperProtocol(upperProtocol, replacing: instance)
+        #endif
+        default:
+            throw NetworkError.posix(ENOTSUP)
         }
     }
 
@@ -3607,3 +3680,13 @@ extension BaseInboundDatagramLinkage {
     }
 }
 #endif
+
+@available(Network 0.1.0, *)
+extension LowerProtocolHandler where Self: ~Copyable {
+    public mutating func replaceUpperProtocol(
+        _ upperProtocol: UpperProtocol,
+        replacing instance: InstanceIdentifier
+    ) throws(NetworkError) {
+        throw NetworkError.posix(ENOTSUP)
+    }
+}

@@ -978,4 +978,116 @@ final class ECNValidateTests: XCTestCase {
     }
 }
 #endif
+
+// MARK: ECN on a connection
+
+// Tests of how a connected client marks the packets it sends and reports the ECN marks it
+// receives. The client is already connected, so all its ECN probes are 1-RTT PING packets. It
+// marks its first 10 ack-eliciting packets as probes and then moves to `ECNState.validate`.
+@available(Network 0.1.0, *)
+final class ConnectionECNTests: XCTestCase {
+    private var client: ConnectedQUICTestClient!
+
+    override func tearDown() {
+        client?.tearDown()
+        client = nil
+        super.tearDown()
+    }
+
+    /// Makes a client that marks its packets and reports the marks it receives.
+    private func makeMarkingClient(l4s: Bool = false) {
+        client = ConnectedQUICTestClient(ecnEcho: true, ecnMarking: true, l4s: l4s)
+        // The client sends with 1-RTT keys once it has received a 1-RTT packet. This one is
+        // PADDING only, so the client does not ACK it.
+        client.receive(0, ConnectedQUICTestClient.padding)
+    }
+
+    private var ecnState: ECNState {
+        client.connection.testPath(client.pathID) { $0.ecnState.state }
+    }
+
+    /// Has the client send a PING for each of `numbers` and checks that each goes out as that
+    /// packet number with `codepoint` in its IP header.
+    private func sendPings(
+        _ numbers: ClosedRange<Int64>,
+        expecting codepoint: IPProtocol.ECN,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        for number in numbers {
+            client.sendPing()
+            let sent = client.takeSentPackets(file: file, line: line)
+            XCTAssertEqual(sent.map(\.number), [number], "Sent packet numbers", file: file, line: line)
+            XCTAssertEqual(sent.first?.ecn, codepoint, "Codepoint of packet \(number)", file: file, line: line)
+        }
+    }
+
+    /// The client sends five probes, then ACKs a PING from the server, then sends six more
+    /// probes. The probes carry `codepoint`. The ACK-only packet is not ack-eliciting, so it is
+    /// not a probe and is sent without an ECN mark, and it does not count towards the 10 probes:
+    /// the client moves to the validate state after packet 10, its 10th ack-eliciting packet.
+    private func runProbesAroundAckOnlyPacket(
+        codepoint: IPProtocol.ECN,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(ecnState, .probing, file: file, line: line)
+        sendPings(0...4, expecting: codepoint, file: file, line: line)
+
+        client.receive(1)
+        client.advance(by: .milliseconds(25))
+        let ackOnly = client.takeSentPackets(file: file, line: line)
+        XCTAssertEqual(ackOnly.map(\.number), [5], file: file, line: line)
+        XCTAssertEqual(ackOnly.first?.acks.map(\.blocks), [[0...1]], file: file, line: line)
+        XCTAssertEqual(ackOnly.first?.isAckEliciting, false, file: file, line: line)
+        XCTAssertEqual(ackOnly.first?.ecn, .nonECT, "An ACK-only packet is not a probe", file: file, line: line)
+
+        sendPings(6...9, expecting: codepoint, file: file, line: line)
+        XCTAssertEqual(ecnState, .probing, "Packet 9 is only the 9th probe", file: file, line: line)
+        sendPings(10...10, expecting: codepoint, file: file, line: line)
+        XCTAssertEqual(ecnState, .validate, file: file, line: line)
+    }
+
+    // The client sends PING probes 0 to 4 and 6 to 10 marked ECT(0), and an unmarked ACK-only
+    // packet 5 between them. It moves to the validate state only after packet 10, its 10th
+    // ack-eliciting packet; see `runProbesAroundAckOnlyPacket`.
+    func testECT0ProbesAndUnmarkedAckOnlyPacket() {
+        makeMarkingClient()
+        runProbesAroundAckOnlyPacket(codepoint: .ect0)
+    }
+
+    // With L4S on, the client sends PING probes 0 to 4 and 6 to 10 marked ECT(1), and an unmarked
+    // ACK-only packet 5 between them. It moves to the validate state only after packet 10, its
+    // 10th ack-eliciting packet; see `runProbesAroundAckOnlyPacket`.
+    func testECT1ProbesAndUnmarkedAckOnlyPacket() {
+        makeMarkingClient(l4s: true)
+        runProbesAroundAckOnlyPacket(codepoint: .ect1)
+    }
+
+    // The server's packets arrive marked ECT(1), one of them PADDING only. The ECN counts in the
+    // client's ACKs count every packet received, including the PADDING-only one, which is not
+    // ack-eliciting and so is not itself ACKed at once.
+    func testAckECNCountsIncludeNonAckElicitingPackets() {
+        client = ConnectedQUICTestClient(ecnEcho: true, l4s: true)
+        client.receive(0, ecn: .ect1)
+        client.receive(1, ecn: .ect1)
+        var acks = client.takeSentAcks()
+        XCTAssertEqual(acks.map(\.blocks), [[0...1]])
+        XCTAssertEqual(acks.first?.ecnCounter?.ect1, 2)
+
+        client.receive(2, ecn: .ect1)
+        client.receive(3, ConnectedQUICTestClient.padding, ecn: .ect1)
+        XCTAssertEqual(
+            client.takeSentAcks().map(\.blocks),
+            [],
+            "Neither packet 2 alone nor PADDING-only packet 3 is ACKed at once"
+        )
+        client.receive(4, ecn: .ect1)
+        acks = client.takeSentAcks()
+        XCTAssertEqual(acks.map(\.blocks), [[0...4]])
+        XCTAssertEqual(acks.first?.ecnCounter?.ect0, 0)
+        XCTAssertEqual(acks.first?.ecnCounter?.ect1, 5)
+        XCTAssertEqual(acks.first?.ecnCounter?.ce, 0)
+    }
+}
 #endif

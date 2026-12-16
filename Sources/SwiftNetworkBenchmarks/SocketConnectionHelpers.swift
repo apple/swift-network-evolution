@@ -87,9 +87,9 @@ public func configureTCP(_ tcp: TCP, from settings: TCPSettings) -> TCP {
     if settings.enableKeepalive {
         // Values of 0 tell the kernel to use its defaults, so passing them through is safe.
         mutableTCP = mutableTCP.keepalive(
-            idleTime: settings.keepaliveIdle,
+            idleTime: .seconds(settings.keepaliveIdle),
             count: settings.keepaliveCount,
-            interval: settings.keepaliveInterval
+            interval: .seconds(settings.keepaliveInterval)
         )
     }
     return mutableTCP

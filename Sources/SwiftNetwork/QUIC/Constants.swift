@@ -19,7 +19,6 @@ enum Constants {
     static let initialMSS = 1200
     // RFC 9000, Section 14.1: the smallest UDP payload that may carry a client's Initial packet.
     static let minimumInitialDatagramSize = 1200
-    static let streamIDDatagramMask: UInt64 = 0x8000_0000_0000_0000
     static let pathIdentifierTypeThisPath: UInt64 = 2
     static let highMemorySystem: UInt64 = 3 * 1024 * 1024 * 1024
     static let maxQueuedPackets: Int = 5
@@ -33,21 +32,21 @@ enum Constants {
     static let quicIPv6HeaderSize = (UDPProtocol.headerLength + IPProtocol.ipv6HeaderLength)
 
     #if NETWORK_EMBEDDED
-    // Check burst every 40 packets
-    static let packetBurstCount = 40
+    // Check burst every 50 packets
+    static let packetBurstCount = 50
     #else
     // Check burst every 10 packets
     static let packetBurstCount = 10
     #endif
 
-    // Don't burst more than 40 packets at a time
-    static let maxPacketBurstCount = 40
+    // Don't burst more than 50 packets at a time
+    static let maxPacketBurstCount = 50
 
     // A PTO sends one or two probe datagrams (RFC 9002 Section 6.2.4); each packet here is its own datagram.
     static let maxProbeBurstCount = 2
 
     #if NETWORK_EMBEDDED
-    static let maxPacketBurstDuration = NetworkDuration.milliseconds(5)
+    static let maxPacketBurstDuration = NetworkDuration.milliseconds(6)
     #else
     // Don't burst for more than 1 millisecond at a time
     static let maxPacketBurstDuration = NetworkDuration.milliseconds(1)
@@ -59,7 +58,6 @@ enum Constants {
     static let maxPacketReorderThreshold = 20
     static let adaptiveTimeThreshold = true
     static let adaptivePacketThreshold = true
-    static let defaultKeepaliveValue = UInt16.max
     static let defaultKeepaliveDuration: NetworkDuration = .seconds(20)
     static let defaultVersion: QUICVersion = .v1
     static let retryTokenMaxLength: UInt8 = 128

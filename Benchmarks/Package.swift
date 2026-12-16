@@ -26,7 +26,7 @@ let settings: [SwiftSetting] = [
 let package = Package(
     name: "benchmarks",
     platforms: [
-        .macOS(.v13)
+        .macOS(.v26)
     ],
     dependencies: [
         .package(

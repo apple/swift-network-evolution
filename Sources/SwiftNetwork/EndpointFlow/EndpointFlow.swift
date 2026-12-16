@@ -68,7 +68,8 @@ protocol EndpointFlowParent: AnyObject {
     func receiveStackSignals(
         _ signals: EndpointFlowStackSignals,
         handshakeReports: [ProtocolEstablishmentReport],
-        delayStartChildFlow: Bool?
+        delayStartChildFlow: Bool?,
+        otherEvents: [NetworkProtocolEvent]
     )
 }
 
@@ -80,12 +81,38 @@ extension EndpointFlowParent {
     func receiveStackSignals(
         _ signals: EndpointFlowStackSignals,
         handshakeReports: [ProtocolEstablishmentReport],
-        delayStartChildFlow: Bool?
+        delayStartChildFlow: Bool?,
+        otherEvents: [NetworkProtocolEvent]
     ) {}
 }
 
 @available(Network 0.1.0, *)
 struct EndpointFlow: ~Copyable {
+
+    /// The flow's on/off state, kept together in one byte.
+    struct Flags: OptionSet {
+        let rawValue: UInt8
+        /// A task is already queued to hand the queued requests to the stack.
+        static let writeFlushScheduled = Flags(rawValue: 1 << 0)
+        /// The stack's connected event is held while a Fast Open attempt is in flight.
+        static let holdsConnect = Flags(rawValue: 1 << 1)
+        /// The stack connected while the flow held its connect, so the flow completes once the hold ends.
+        static let connectIsHeld = Flags(rawValue: 1 << 2)
+        /// A disconnect while the connect is held is held too, for another attempt to take over.
+        static let holdsDisconnect = Flags(rawValue: 1 << 3)
+        static let cancelRequested = Flags(rawValue: 1 << 4)
+        static let teardownComplete = Flags(rawValue: 1 << 5)
+        /// The flow is made for a joining flow, which uses the connection's hooks.
+        static let reuse = Flags(rawValue: 1 << 6)
+
+        /// Everything a Fast Open hold keeps, which is cleared in one step.
+        static let fastOpenHold: Flags = [.holdsConnect, .connectIsHeld, .holdsDisconnect]
+
+        mutating func set(_ member: Flags, to isOn: Bool) {
+            if isOn { insert(member) } else { remove(member) }
+        }
+    }
+    var flags: Flags = []
 
     /// State used to emit logs on the data path.
     public var log = NetworkLoggerState()
@@ -140,13 +167,41 @@ struct EndpointFlow: ~Copyable {
     let identifier: UInt64
     var writeRequests = NetworkUniqueDeque<WriteRequest>()
     /// Whether a task is already queued to hand the queued requests to the stack.
-    var isWriteFlushScheduled = false
+    var isWriteFlushScheduled: Bool {
+        get { flags.contains(.writeFlushScheduled) }
+        set { flags.set(.writeFlushScheduled, to: newValue) }
+    }
     var readRequests = NetworkUniqueDeque<ReadRequest>()
     var stateUpdateHandler: ((State) -> Void)? = nil
-    var cancelRequested = false
-    var teardownComplete = false
+    /// Whether the stack's connected event is held while a Fast Open attempt is in flight: the stack is connected
+    /// enough to take the data that goes with the first packet, but the connection is not ready until the attempt is.
+    var holdsConnect: Bool {
+        get { flags.contains(.holdsConnect) }
+        set { flags.set(.holdsConnect, to: newValue) }
+    }
+    /// Whether the stack connected while the flow held its connect, so it completes once the hold ends.
+    var connectIsHeld: Bool {
+        get { flags.contains(.connectIsHeld) }
+        set { flags.set(.connectIsHeld, to: newValue) }
+    }
+    /// Whether a disconnect while the connect is held is only the end of the attempt the flow was attached to, which the
+    /// flow goes on from with another, rather than a failure of the flow.
+    var holdsDisconnect: Bool {
+        get { flags.contains(.holdsDisconnect) }
+        set { flags.set(.holdsDisconnect, to: newValue) }
+    }
+    /// A disconnect that came while the connect was held, which ended that attempt.
+    var heldDisconnect: NetworkError? = nil
+    var cancelRequested: Bool {
+        get { flags.contains(.cancelRequested) }
+        set { flags.set(.cancelRequested, to: newValue) }
+    }
+    var teardownComplete: Bool {
+        get { flags.contains(.teardownComplete) }
+        set { flags.set(.teardownComplete, to: newValue) }
+    }
     var handshakeReports: [ProtocolEstablishmentReport] = []
-    let reuse: Bool
+    var reuse: Bool { flags.contains(.reuse) }
     var _state: State
     var state: State {
         get {
@@ -225,6 +280,17 @@ struct EndpointFlow: ~Copyable {
         case inboundDatagram(InboundDatagramEndpointFlowProtocol)
         case passthroughStream(PassthroughStreamEndpointFlowProtocol)
         case passthroughDatagram(PassthroughDatagramEndpointFlowProtocol)
+
+        var identifier: InstanceIdentifier {
+            switch self {
+            case .stream(let flowProtocol): return flowProtocol.identifier
+            case .datagram(let flowProtocol): return flowProtocol.identifier
+            case .inboundStream(let flowProtocol): return flowProtocol.identifier
+            case .inboundDatagram(let flowProtocol): return flowProtocol.identifier
+            case .passthroughStream(let flowProtocol): return flowProtocol.identifier
+            case .passthroughDatagram(let flowProtocol): return flowProtocol.identifier
+            }
+        }
     }
 
     /// The metadata published by a protocol in this flow's stack, or `nil` if that protocol is not
@@ -283,7 +349,7 @@ struct EndpointFlow: ~Copyable {
         self.context = flow.parameters.context
         self._state = .setup
         self.connectionID = uuid
-        self.reuse = true
+        self.flags = [.reuse]
         self.identifier = EndpointFlow.nextInstanceCounter
         self.storage = flow.storage
         self.context.acquireProtocolStorage()
@@ -307,7 +373,6 @@ struct EndpointFlow: ~Copyable {
         self._state = .setup
         self.connectionID = uuid
         self.identifier = EndpointFlow.nextInstanceCounter
-        self.reuse = false
         self.adoptedInboundFlowInstance = nil
         self.storage = self.context.acquireProtocolStorage()
     }
@@ -321,7 +386,6 @@ struct EndpointFlow: ~Copyable {
         self._state = .setup
         self.connectionID = uuid
         self.identifier = EndpointFlow.nextInstanceCounter
-        self.reuse = false
         self.adoptedInboundFlowInstance = nil
         self.storage = self.context.acquireProtocolStorage()
     }
@@ -376,15 +440,48 @@ struct EndpointFlow: ~Copyable {
             // then the disconnect itself. `disconnected` is last because it is what moves the flow
             // out of `.ready`, and the earlier steps need to run while it still is.
             self.handshakeReports.append(contentsOf: events.handshakeReports)
-            if !events.stackSignals.isEmpty || !events.handshakeReports.isEmpty || events.delayStartChildFlow != nil {
+            if !events.stackSignals.isEmpty || !events.handshakeReports.isEmpty || events.delayStartChildFlow != nil
+                || !events.otherEvents.isEmpty
+            {
                 parent.receiveStackSignals(
                     events.stackSignals,
                     handshakeReports: events.handshakeReports,
-                    delayStartChildFlow: events.delayStartChildFlow
+                    delayStartChildFlow: events.delayStartChildFlow,
+                    otherEvents: events.otherEvents
                 )
             }
-            if let connectedError = events.connected, self.state == .preparing {
-                self.startCompleted(connectedError, in: &eventContext)
+            #if !NETWORK_EMBEDDED
+            // The connected event of a transport that connects ahead of the connection comes with the event that says so
+            for event in events.otherEvents {
+                if let fastOpen = event.customEvent as? EndpointFlowFastOpenEvent {
+                    switch fastOpen {
+                    case .waitingForOutboundDataAvailability: self.holdsConnect = true
+                    case .connectedAfterFastOpen:
+                        // A protocol connects once, so the start the held connect was for completes now
+                        let wasHeld = self.connectIsHeld
+                        let held = self.heldDisconnect
+                        self.endFastOpenHold()
+                        if wasHeld, self.state == .preparing {
+                            self.startCompleted(nil, in: &eventContext)
+                        }
+                        // A disconnect that was held for a replacement attempt has no one to take it over now
+                        if let held, !self.cancelRequested {
+                            self.handleDisconnected(held, withoutError: false, in: &eventContext)
+                        }
+                    }
+                }
+            }
+            #endif
+            // A disconnect of the attempt the held connect is for is held too, for another attempt to take over. It
+            // also reports a failed connect, which must not fail the flow ahead of it.
+            let disconnectIsHeld =
+                events.disconnected != nil && self.holdsDisconnect && self.connectIsHeld && !self.cancelRequested
+            if let connectedError = events.connected, self.state == .preparing, !disconnectIsHeld {
+                if connectedError == nil, self.holdsConnect {
+                    self.connectIsHeld = true
+                } else {
+                    self.startCompleted(connectedError, in: &eventContext)
+                }
             }
             if let additionalDataAvailable = events.inboundDataAvailable, self.state == .ready,
                 !self.hasNoDataPath
@@ -397,8 +494,14 @@ struct EndpointFlow: ~Copyable {
             for inboundFlow in events.inboundFlows {
                 parent.receiveInboundFlow(inboundFlow)
             }
-            if let disconnectError = events.disconnected {
-                self.handleDisconnected(disconnectError, in: &eventContext)
+            if let disconnectError = events.disconnected, disconnectIsHeld {
+                self.heldDisconnect = disconnectError
+            } else if let disconnectError = events.disconnected {
+                self.handleDisconnected(
+                    disconnectError,
+                    withoutError: events.disconnectedWithoutError,
+                    in: &eventContext
+                )
             }
         }
     }
@@ -439,6 +542,7 @@ struct EndpointFlow: ~Copyable {
     /// after cancel this finishes that teardown; before cancel it fails the flow.
     private mutating func handleDisconnected(
         _ error: NetworkError,
+        withoutError: Bool,
         in eventContext: inout NetworkContext.EventContext
     ) {
         if self.cancelRequested {
@@ -448,6 +552,8 @@ struct EndpointFlow: ~Copyable {
             )
             self.completeTeardown(in: &eventContext)
         } else {
+            // What the peer sent before it went can still be read. A disconnect that named no error ends the input
+            self.drainInputForFailure(endsInput: withoutError, in: &eventContext)
             self.state = .failed(error)
         }
     }
@@ -475,6 +581,24 @@ struct EndpointFlow: ~Copyable {
         self.read(in: &eventContext)
     }
 
+    /// Clears everything a Fast Open hold keeps: that the connect and the disconnect are held, that the connect
+    /// came while held, and the disconnect that was held. Whoever ends the hold decides what those meant.
+    mutating func endFastOpenHold() {
+        flags.subtract(.fastOpenHold)
+        heldDisconnect = nil
+    }
+
+    /// Ends the hold on the connect: the stack's connected event completes the flow's start if it already came.
+    mutating func releaseHeldConnect() {
+        let wasHeld = connectIsHeld
+        endFastOpenHold()
+        guard wasHeld else { return }
+        guard state == .preparing else { return }
+        fromExternalOnFlow { eventContext, flow in
+            flow.startCompleted(nil, in: &eventContext)
+        }
+    }
+
     private mutating func inputAvailable(
         _ additionalDataAvailable: Bool,
         in eventContext: inout NetworkContext.EventContext
@@ -488,7 +612,7 @@ struct EndpointFlow: ~Copyable {
 
     /// Drains pending write requests. This is an external entry point; see `write(in:)`.
     private mutating func write() {
-        precondition(self.state == .ready)
+        precondition(self.state == .ready || self.connectIsHeld)
         parameters.context.assert()
         fromExternalOnFlow { eventContext, flow in
             flow.write(in: &eventContext)
@@ -496,7 +620,7 @@ struct EndpointFlow: ~Copyable {
     }
 
     private mutating func write(in eventContext: inout NetworkContext.EventContext) {
-        precondition(self.state == .ready)
+        precondition(self.state == .ready || self.connectIsHeld)
         if writeRequests.isEmpty {
             return
         }
@@ -610,7 +734,7 @@ struct EndpointFlow: ~Copyable {
 
     /// Drains pending read requests. This is an external entry point; see `read(in:)`.
     private mutating func read() {
-        precondition(self.state == .ready)
+        precondition(self.state == .ready || self.connectIsHeld)
         parameters.context.assert()
         fromExternalOnFlow { eventContext, flow in
             flow.read(in: &eventContext)
@@ -618,7 +742,7 @@ struct EndpointFlow: ~Copyable {
     }
 
     private mutating func read(in eventContext: inout NetworkContext.EventContext) {
-        precondition(self.state == .ready)
+        precondition(self.state == .ready || self.connectIsHeld)
 
         switch self.flowProtocol {
         case .stream(let flow):
@@ -1043,25 +1167,31 @@ struct EndpointFlow: ~Copyable {
 
         /// Tears each instance down. This is an external entry point; see `teardown(in:)`.
         func teardown() {
-            // Any one of the instances can acquire the event context; they share a context.
-            switch flowProtocol {
-            case .stream(let flowProtocol):
-                flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
-            case .datagram(let flowProtocol):
-                flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
-            case .inboundStream(let flowProtocol):
-                flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
-            case .passthroughStream(let flowProtocol):
-                flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
-            case .inboundDatagram(let flowProtocol):
-                flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
-            case .passthroughDatagram(let flowProtocol):
-                flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
-            case .none:
-                #if !NETWORK_NO_SWIFT_QUIC
-                datagramConnectionFlow?.fromExternal { eventContext in self.teardown(in: &eventContext) }
-                #endif
+            // An instance may have handed its event state back already, such as one torn down by the
+            // protocol that failed to attach above it. Any one that is still registered can acquire the
+            // event context; they share one.
+            if let flowProtocol, !flowProtocol.identifier.isNone {
+                switch flowProtocol {
+                case .stream(let flowProtocol):
+                    flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
+                case .datagram(let flowProtocol):
+                    flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
+                case .inboundStream(let flowProtocol):
+                    flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
+                case .passthroughStream(let flowProtocol):
+                    flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
+                case .inboundDatagram(let flowProtocol):
+                    flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
+                case .passthroughDatagram(let flowProtocol):
+                    flowProtocol.fromExternal { eventContext in self.teardown(in: &eventContext) }
+                }
+                return
             }
+            #if !NETWORK_NO_SWIFT_QUIC
+            if let datagramConnectionFlow, !datagramConnectionFlow.identifier.isNone {
+                datagramConnectionFlow.fromExternal { eventContext in self.teardown(in: &eventContext) }
+            }
+            #endif
         }
     }
 
@@ -1196,3 +1326,11 @@ extension NetworkUniqueDeque where Element == WriteRequest {
         return requestCount
     }
 }
+
+#if !NETWORK_PRIVATE
+@available(Network 0.1.0, *)
+extension EndpointFlow {
+    /// A flow whose requests this package services has nothing held back to read when the stack disconnects.
+    mutating func drainInputForFailure(endsInput: Bool, in eventContext: inout NetworkContext.EventContext) {}
+}
+#endif

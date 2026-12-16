@@ -169,7 +169,7 @@ struct EventParametersSet: EventProtocol {
     let initialSCID: QUICConnectionID?
     let retrySCID: QUICConnectionID?
     let disableActiveMigration: Bool?
-    let maxIdleTimeout: Int?
+    let maxIdleTimeout: NetworkDuration?
     let maxUDPPayloadSize: Int?
     let ackDelayExponent: Int?
     let maxAckDelay: NetworkDuration?
@@ -192,7 +192,8 @@ struct EventParametersSet: EventProtocol {
         data["retry_source_connection_id"] = retrySCID?.description
         data["initial_source_connection_id"] = initialSCID?.description
         data["disable_active_migration"] = disableActiveMigration?.description
-        data["max_idle_timeout"] = maxIdleTimeout
+        // qlog reports max_idle_timeout in milliseconds, matching the wire encoding.
+        data["max_idle_timeout"] = maxIdleTimeout.map { Int($0.milliseconds) }
         data["max_udp_payload_size"] = maxUDPPayloadSize
         data["ack_delay_exponent"] = ackDelayExponent
         // qlog reports max_ack_delay in milliseconds, matching the wire encoding.
@@ -447,12 +448,12 @@ struct EventFrame {
             data["acked_ranges"] = frame.buildAckRanges()
         case .resetStream(let frame):
             data["frame_type"] = "reset_stream"
-            data["stream_id"] = frame.id
+            data["stream_id"] = frame.id.value
             data["final_size"] = frame.finalSize
             data["error_code"] = frame.code
         case .stopSending(let frame):
             data["frame_type"] = "stop_sending"
-            data["stream_id"] = frame.id
+            data["stream_id"] = frame.id.value
             data["error_code"] = frame.code
         case .crypto(let frame):
             data["frame_type"] = "crypto"
@@ -464,14 +465,14 @@ struct EventFrame {
         case .stream(let frame):
             data["frame_type"] = "stream"
             data["offset"] = frame.offset
-            data["stream_id"] = frame.id
+            data["stream_id"] = frame.id.value
             data["length"] = frame.length
         case .maxData(let frame):
             data["frame_type"] = "max_data"
             data["maximum"] = frame.max
         case .maxStreamData(let frame):
             data["frame_type"] = "max_stream_data"
-            data["stream_id"] = frame.id
+            data["stream_id"] = frame.id.value
             data["maximum"] = frame.max
         case .maxStreamsBidirectional(let frame):
             data["frame_type"] = "max_streams"
@@ -486,7 +487,7 @@ struct EventFrame {
             data["limit"] = frame.limit
         case .streamDataBlocked(let frame):
             data["frame_type"] = "stream_data_blocked"
-            data["stream_id"] = frame.id
+            data["stream_id"] = frame.id.value
             data["limit"] = frame.limit
         case .streamsBlockedBidirectional(let frame):
             data["frame_type"] = "streams_blocked"
@@ -929,7 +930,7 @@ final class QLog {
         initialSCID: QUICConnectionID?,
         retrySCID: QUICConnectionID?,
         disableActiveMigration: Bool?,
-        maxIdleTimeout: Int?,
+        maxIdleTimeout: NetworkDuration?,
         maxUDPPayloadSize: Int?,
         ackDelayExponent: Int?,
         maxAckDelay: NetworkDuration?,
@@ -985,7 +986,7 @@ final class QLog {
             disableActiveMigration: transportParameters[
                 TransportParameterTypes.disableActiveMigration
             ] != nil ? true : false,
-            maxIdleTimeout: transportParameters[TransportParameterTypes.maxIdleTimeout]?.value,
+            maxIdleTimeout: transportParameters[TransportParameterTypes.maxIdleTimeout]?.duration,
             maxUDPPayloadSize: transportParameters[TransportParameterTypes.maxUDPPayloadSize]?
                 .value,
             ackDelayExponent: transportParameters[TransportParameterTypes.ackDelayExponent]?.value,

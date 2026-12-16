@@ -313,6 +313,16 @@ extension BottomProtocolHandler where Self: ~Copyable {
         teardown()
     }
 
+    public mutating func replaceUpperProtocol(
+        _ upperProtocol: LinkageType.PairedUpperLinkage,
+        replacing instance: InstanceIdentifier
+    ) throws(NetworkError) {
+        do { try validate(upper: instance, #function) } catch { throw NetworkError.posix(EINVAL) }
+        // A swap is destructive, so the instance is checked in release builds too, where `validate` does nothing
+        guard instance == upper.identifier else { throw NetworkError.posix(EINVAL) }
+        upper = upperProtocol
+    }
+
     public func connect(for instance: InstanceIdentifier, in eventContext: inout NetworkContext.EventContext) {
         do { try validate(upper: instance, #function) } catch { return }
         if canCallConnect(requested: true, in: &eventContext) {
@@ -358,6 +368,10 @@ extension BottomProtocolHandler where Self: ~Copyable {
             var snapshot = DataTransferSnapshot()
             updateDataTransferSnapshot(&snapshot)
             return .dataTransferSnapshot(snapshot)
+        #if !NETWORK_EMBEDDED
+        case .protocolMetadata:
+            return .protocolMetadata(metadata.map { [$0] } ?? [])
+        #endif
         }
     }
 

@@ -147,6 +147,46 @@ class QUICPathValidationMessageTests: XCTestCase {
         }
     }
 
+    // The client probes a new path that never answers, and builds a packet every millisecond. The
+    // first PATH_CHALLENGE goes out at once and each later one after twice the previous interval,
+    // starting at 250 ms: at 0, 250, 750, 1750, 3750 and 7750 ms. When the seventh would be due, at
+    // 15750 ms, the path becomes unreachable instead. Each challenge carries new data; RFC 9000,
+    // Section 8.2.1: "The endpoint MUST use unpredictable data in every PATH_CHALLENGE frame so that
+    // it can associate the peer's response with the corresponding PATH_CHALLENGE."
+    func testUnansweredPathChallengesDoubleTheirIntervalAndStopAfterSix() {
+        connection.context.onQueue {
+            connection.fromExternal { eventContext in
+                connection.testPath(pathID) { $0.beginValidation(in: &eventContext) }
+            }
+            XCTAssertEqual(connection.testPath(pathID) { $0.state }, .probing)
+
+            let start = NetworkClock.Instant.systemNow
+            var sentAt: [Int64] = []
+            var sentData: [UInt64] = []
+            var unreachableAt: Int64?
+            for millisecond in Int64(0)...20_000 {
+                var pendingItems = PendingItems(packetNumberSpace: .applicationData)
+                connection.fromExternal { eventContext in
+                    connection.testPath(pathID) {
+                        $0.addPendingItems(&pendingItems, now: start + .milliseconds(millisecond), in: &eventContext)
+                    }
+                }
+                for challenge in pendingItems.pathChallenges {
+                    sentAt.append(millisecond)
+                    sentData.append(challenge.data)
+                }
+                if connection.testPath(pathID, { $0.state }) == .unreachable {
+                    unreachableAt = millisecond
+                    break
+                }
+            }
+
+            XCTAssertEqual(sentAt, [0, 250, 750, 1750, 3750, 7750])
+            XCTAssertEqual(Set(sentData).count, sentData.count, "A retransmitted challenge reused its data")
+            XCTAssertEqual(unreachableAt, 15750)
+        }
+    }
+
     // MARK: The packet builder's stream borrow relies on the send path being claimed
 
     // Runs `body` with one stream in the connection's stream table, and removes it afterwards.

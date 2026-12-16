@@ -18,14 +18,20 @@ import XCTest
 
 #if canImport(SwiftNetwork)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import SwiftNetwork
-@_spi(Essentials) import SwiftNetworkTestSupport
 #elseif canImport(Network)
 @_spi(Essentials) @_spi(ProtocolProvider) @testable import Network
+#endif
+
+#if canImport(SwiftNetworkTestSupport)
+@_spi(Essentials) import SwiftNetworkTestSupport
 #endif
 
 #if canImport(SwiftNetworkTestHarness)
 @_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
 #endif
+
+@available(Network 0.1.0, *)
+private let flowControlLogPrefixer = LogPrefixer("[FlowControlTests]")
 
 @available(Network 0.1.0, *)
 final class FlowControlTests: XCTestCase {
@@ -447,7 +453,7 @@ final class FlowControlTests: XCTestCase {
         _ = stream.processIncomingStream(
             connection: connection,
             frame: FrameStreamReceived(
-                id: 0,
+                id: QUICStreamID(0),
                 offset: 0,
                 data: [UInt8](repeating: 0x41, count: byteCount),
                 isFinal: false
@@ -637,6 +643,389 @@ final class FlowControlTests: XCTestCase {
             done.fulfill()
         }
         wait(for: [done], timeout: 5.0)
+    }
+
+    // MARK: Receiving stream data against the local limits
+
+    /// Runs `body` on the test clock with a connection that is connected, has a path with a
+    /// 1200-byte MSS, and allows the peer `localMaxData` bytes. Connected matters: a connection
+    /// only decides to send MAX_DATA once it is connected.
+    private func withConnectedConnection(
+        localMaxData: UInt64 = UInt64(FlowControlGlobals.shared.initialMaxData),
+        _ body: (TestClockContext, QUICConnection, inout NetworkContext.EventContext) -> Void
+    ) {
+        let clock = TestClockContext("FlowControlTests")
+        let connection = clock.onQueue {
+            QUICConnection(context: clock.context)
+        }
+        defer {
+            clock.onQueue {
+                connection.currentPathID = nil
+                connection.destroyFromExternalTest()
+            }
+        }
+        clock.onQueue {
+            connection.fromExternal { eventContext in
+                var path = QUICPath(parent: connection, in: &eventContext)
+                path.mss = 1200
+                connection.installCurrentPath(path)
+                connection.flowControlState.initializeMaxDataValues(
+                    remoteMaxData: UInt64(FlowControlGlobals.shared.initialMaxData),
+                    localMaxData: localMaxData
+                )
+                connection.moveToConnectedFromExternalTest()
+                XCTAssertEqual(connection.state, .connected)
+                body(clock, connection, &eventContext)
+            }
+        }
+    }
+
+    /// A stream the peer opened, ready to receive, that allows the peer `localMaxStreamData` bytes.
+    private func makeInboundStream(
+        _ streamID: UInt32,
+        localMaxStreamData: UInt64 = UInt64(FlowControlGlobals.shared.initialMaxBidirectionalStreamLocalData),
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> QUICStreamInstance {
+        var stream = QUICStreamInstance(parent: connection, inbound: true, in: &eventContext)
+        stream.setup(streamID: QUICStreamID(streamID), logPrefixer: flowControlLogPrefixer)
+        stream.flowControlState.initializeMaxDataValues(
+            remoteMaxData: UInt64(FlowControlGlobals.shared.initialMaxBidirectionalStreamRemoteData),
+            localMaxData: localMaxStreamData
+        )
+        stream.receiveState = .receive
+        return stream
+    }
+
+    /// Hands the stream a STREAM frame carrying bytes `offset..<(offset + length)`, and returns
+    /// whether the stream accepted it.
+    @discardableResult
+    private func receive(
+        _ stream: inout QUICStreamInstance,
+        offset: Int,
+        length: Int,
+        fin: Bool = false,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        stream.processIncomingStream(
+            connection: connection,
+            frame: FrameStreamReceived(
+                id: stream.streamID!,
+                offset: UInt64(offset),
+                data: testPatternBytes(offset..<(offset + length)),
+                isFinal: fin
+            ),
+            in: &eventContext
+        )
+    }
+
+    /// Moves every in-order byte the stream holds to the application and returns those bytes,
+    /// as the datapath and an application read do together. With `read`, the application reads
+    /// them, which is what returns their flow control credit.
+    @discardableResult
+    private func deliver(
+        _ stream: inout QUICStreamInstance,
+        read: Bool = true,
+        connection: QUICConnection
+    ) -> [UInt8] {
+        connection.pendingReassemblyDequeue.remove(&stream)
+        guard var frames = stream.dequeueReassembledData(connection: connection) else { return [] }
+        var bytes: [UInt8] = []
+        frames.iterateMutableFrames { (frame: inout Frame) -> Bool in
+            var buffer = [UInt8]()
+            let length = frame.unclaimedLength
+            if length > 0 {
+                _ = Deserializer.deserialize(&frame, claim: false) { read throws(DeserializationError) in
+                    try read.buffer(&buffer, length: length)
+                }
+            }
+            bytes += buffer
+            frame.finalize(success: true)
+            return true
+        }
+        if read {
+            stream.deliveredInboundBytes(consumedLength: bytes.count, connection: connection)
+        }
+        return bytes
+    }
+
+    private func release(
+        _ stream: inout QUICStreamInstance,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        connection.pendingReassemblyDequeue.remove(&stream)
+        stream.upperReceiveQueue.finalizeAllFramesAsFailed()
+        stream.releaseResources()
+        stream.unregisterEventManager(in: &eventContext)
+    }
+
+    // MARK: Connection credit
+
+    // The peer sends 1000 bytes with FIN on each of 77 streams, and the application reads each
+    // stream to the end. No stream ever needs MAX_STREAM_DATA, as each ends well within its limit,
+    // but the connection allows 153000 bytes and must send MAX_DATA once more than half of that
+    // has been read: after the 77th stream, not the 76th.
+    func testConnectionCreditIsSentWhenOnlyFinishedStreamsHaveBeenRead() {
+        let localMaxData: UInt64 = 153_000
+        withConnectedConnection(localMaxData: localMaxData) { _, connection, eventContext in
+            for index in 0..<77 {
+                var stream = makeInboundStream(UInt32(index * 4), connection: connection, in: &eventContext)
+                XCTAssertTrue(
+                    receive(&stream, offset: 0, length: 1000, fin: true, connection: connection, in: &eventContext)
+                )
+                XCTAssertEqual(deliver(&stream, connection: connection).count, 1000)
+                release(&stream, connection: connection, in: &eventContext)
+
+                XCTAssertTrue(
+                    connection.applicationPendingItems.maxStreamDataFlows.isEmpty,
+                    "A stream that has received its FIN never needs MAX_STREAM_DATA (stream \(index))"
+                )
+                if index < 76 {
+                    XCTAssertFalse(
+                        connection.applicationPendingItems.maxData,
+                        "\((index + 1) * 1000) bytes read is not more than half of \(localMaxData)"
+                    )
+                    XCTAssertEqual(connection.flowControlState.inboundMaxData, localMaxData)
+                }
+            }
+
+            XCTAssertTrue(connection.applicationPendingItems.maxData, "77000 bytes read is more than half of 153000")
+            XCTAssertEqual(
+                connection.flowControlState.inboundMaxData,
+                77_000 + connection.flowControlState.maximumUnreadInboundBytesAllowed
+            )
+            XCTAssertNil(connection.closeError)
+        }
+    }
+
+    // MARK: Final size
+
+    // The peer sends stream 0 with two gaps, then a zero-length FIN at offset 14029 beyond them,
+    // and then retransmits, some of it data the stream already has. The final size must be
+    // established at 14029 without an error, the application must be able to read the 11074 bytes
+    // that are contiguous, and once the last gap is filled the stream must have received all
+    // 14029 bytes.
+    func testFinalSizeBeyondAGapIsKeptWhileRetransmissionsFillTheGap() {
+        withConnectedConnection { _, connection, eventContext in
+            var stream = makeInboundStream(0, connection: connection, in: &eventContext)
+            defer { release(&stream, connection: connection, in: &eventContext) }
+
+            let firstFlight = [(0, 472), (472, 1178), (1650, 1178), (2828, 1178), (7540, 1178), (8718, 1178)]
+            for (offset, length) in firstFlight {
+                XCTAssertTrue(
+                    receive(&stream, offset: offset, length: length, connection: connection, in: &eventContext)
+                )
+            }
+            XCTAssertTrue(
+                receive(&stream, offset: 14029, length: 0, fin: true, connection: connection, in: &eventContext)
+            )
+            XCTAssertEqual(stream.finalSize, 14029)
+            XCTAssertEqual(stream.receiveState, .sizeKnown)
+
+            let retransmissions = [
+                (0, 472), (472, 1178), (1650, 1178), (4006, 1178), (5184, 1178), (6362, 1178), (9896, 1178),
+            ]
+            for (offset, length) in retransmissions {
+                XCTAssertTrue(
+                    receive(&stream, offset: offset, length: length, connection: connection, in: &eventContext)
+                )
+            }
+            XCTAssertNil(connection.closeError)
+            XCTAssertEqual(stream.finalSize, 14029)
+            XCTAssertEqual(stream.receiveState, .sizeKnown, "Bytes 11074..<14029 are still missing")
+            XCTAssertEqual(deliver(&stream, connection: connection), testPatternBytes(0..<11074))
+
+            XCTAssertTrue(receive(&stream, offset: 11074, length: 2955, connection: connection, in: &eventContext))
+            XCTAssertNil(connection.closeError)
+            XCTAssertEqual(stream.receiveState, .dataReceived)
+            XCTAssertEqual(deliver(&stream, connection: connection), testPatternBytes(11074..<14029))
+        }
+    }
+
+    // A zero-length STREAM frame with FIN at offset 100 arrives before the 100 bytes at offset 0. The FIN
+    // alone sets the final size to 100 and moves the receive side to Size Known with nothing readable; once
+    // the bytes arrive, the receive side is in Data Recvd and all 100 bytes are delivered with FIN.
+    func testEmptyFinAheadOfDataIsDeliveredWithTheData() {
+        withConnectedConnection { _, connection, eventContext in
+            var stream = makeInboundStream(0, connection: connection, in: &eventContext)
+            defer { release(&stream, connection: connection, in: &eventContext) }
+
+            XCTAssertTrue(
+                receive(&stream, offset: 100, length: 0, fin: true, connection: connection, in: &eventContext)
+            )
+            XCTAssertEqual(stream.finalSize, 100)
+            XCTAssertEqual(stream.receiveState, .sizeKnown)
+            XCTAssertEqual(deliver(&stream, connection: connection), [], "Nothing is readable before offset 0")
+
+            XCTAssertTrue(receive(&stream, offset: 0, length: 100, connection: connection, in: &eventContext))
+            XCTAssertEqual(stream.receiveState, .dataReceived)
+            XCTAssertEqual(deliver(&stream, connection: connection), testPatternBytes(0..<100))
+            XCTAssertTrue(stream.markedInboundFINOnFrame, "The FIN must be delivered with the bytes")
+            XCTAssertNil(connection.closeError)
+        }
+    }
+
+    // MARK: When credit is sent
+
+    // The peer sends 1000, then 2000, then 3000 bytes on stream 0, and the application reads each
+    // batch as it arrives. Reading must not send MAX_STREAM_DATA or MAX_DATA each time: the
+    // receiver sends credit only once more than half of the advertised window has been read, and
+    // 6000 bytes is far from half of the default 2 MiB stream window.
+    func testSmallApplicationReadsDoNotSendCredit() {
+        withConnectedConnection { _, connection, eventContext in
+            var stream = makeInboundStream(0, connection: connection, in: &eventContext)
+            defer { release(&stream, connection: connection, in: &eventContext) }
+            let streamMaxData = stream.flowControlState.inboundMaxData
+            let connectionMaxData = connection.flowControlState.inboundMaxData
+
+            let batches: [[(Int, Int)]] = [
+                [(0, 1000)], [(1000, 1000), (2000, 1000)], [(3000, 1000), (4000, 1000), (5000, 1000)],
+            ]
+            var readOffset = 0
+            for batch in batches {
+                for (offset, length) in batch {
+                    XCTAssertTrue(
+                        receive(&stream, offset: offset, length: length, connection: connection, in: &eventContext)
+                    )
+                }
+                let bytes = deliver(&stream, connection: connection)
+                XCTAssertEqual(bytes, testPatternBytes(readOffset..<(readOffset + bytes.count)))
+                readOffset += bytes.count
+
+                XCTAssertTrue(
+                    connection.applicationPendingItems.maxStreamDataFlows.isEmpty,
+                    "after reading \(readOffset) bytes"
+                )
+                XCTAssertFalse(connection.applicationPendingItems.maxData, "after reading \(readOffset) bytes")
+            }
+            XCTAssertEqual(readOffset, 6000)
+            XCTAssertEqual(stream.flowControlState.inboundMaxData, streamMaxData)
+            XCTAssertEqual(connection.flowControlState.inboundMaxData, connectionMaxData)
+
+            // Reading past half of the stream window is what sends MAX_STREAM_DATA.
+            let pastHalf = Int(streamMaxData / 2) + 1
+            XCTAssertTrue(receive(&stream, offset: 6000, length: pastHalf, connection: connection, in: &eventContext))
+            XCTAssertEqual(deliver(&stream, connection: connection).count, pastHalf)
+            XCTAssertEqual(connection.applicationPendingItems.maxStreamDataFlows.first, stream.flowIdentifier)
+            XCTAssertGreaterThan(stream.flowControlState.inboundMaxData, streamMaxData)
+        }
+    }
+
+    // The peer sends about 51 KiB on stream 0, two packets at a time, 30 ms apart, including a
+    // retransmission of data already received and a gap. The application never reads. The
+    // receiver must not send MAX_STREAM_DATA or MAX_DATA for data that only arrived: nothing was
+    // read, and with the default 2 MiB window this rate is far too low to grow it.
+    func testUnreadDataArrivingOverManyRoundTripsDoesNotSendCredit() {
+        withConnectedConnection { clock, connection, eventContext in
+            var stream = makeInboundStream(0, connection: connection, in: &eventContext)
+            defer { release(&stream, connection: connection, in: &eventContext) }
+            let streamMaxData = stream.flowControlState.inboundMaxData
+            let streamWindow = stream.flowControlState.maximumUnreadInboundBytesAllowed
+            let connectionMaxData = connection.flowControlState.inboundMaxData
+
+            var segments: [(Int, Int)] = [(0, 1166), (1166, 1165)]
+            var offset = 2331
+            for length in [1165, 1165, 1165, 1165, 9, 1165] + Array(repeating: 1165, count: 8) {
+                segments.append((offset, length))
+                offset += length
+            }
+            for _ in 0..<8 {
+                segments.append((offset, 1163))
+                offset += 1163
+            }
+            segments += [(26789, 1163), (27952, 837), (26789, 1163), (27952, 837)]
+            offset = 30789
+            for _ in 0..<18 {
+                segments.append((offset, 1163))
+                offset += 1163
+            }
+
+            for (index, (segmentOffset, length)) in segments.enumerated() {
+                if index % 2 == 0 {
+                    clock.manual?.scheduler.advanceTime(by: .milliseconds(30))
+                }
+                XCTAssertTrue(
+                    receive(&stream, offset: segmentOffset, length: length, connection: connection, in: &eventContext)
+                )
+            }
+
+            XCTAssertNil(connection.closeError)
+            XCTAssertEqual(stream.lastReceivedOffset, 51722)
+            XCTAssertTrue(connection.applicationPendingItems.maxStreamDataFlows.isEmpty)
+            XCTAssertFalse(connection.applicationPendingItems.maxData)
+            XCTAssertEqual(stream.flowControlState.inboundMaxData, streamMaxData)
+            XCTAssertEqual(stream.flowControlState.maximumUnreadInboundBytesAllowed, streamWindow)
+            XCTAssertEqual(connection.flowControlState.inboundMaxData, connectionMaxData)
+        }
+    }
+
+    // MARK: Final size of a zombie stream
+
+    /// The application tore down client stream 4 before the peer sent anything on it, so stream 4 is
+    /// a zombie with nothing received. The peer then reports `finalSize` for it, either with a
+    /// STREAM frame carrying FIN or with a RESET_STREAM; both reach the zombie the same way.
+    private func zombieReceivesFinalSize(
+        _ finalSize: UInt64,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        var zombies = QUICStreamZombieList()
+        let streamID = QUICStreamID(UInt32(4))
+        zombies.append(
+            logIDString: "[FlowControlTests]",
+            streamID: streamID,
+            lastSize: 0,
+            localMaxStreamData: UInt64(FlowControlGlobals.shared.initialMaxBidirectionalStreamLocalData)
+        )
+        zombies.finalSizeReceived(
+            logIDString: "[FlowControlTests]",
+            streamID: streamID,
+            finalSize: finalSize,
+            connection: connection,
+            in: &eventContext
+        )
+        XCTAssertNil(zombies.find(streamID: streamID), "The final size retires the zombie")
+    }
+
+    // The connection allows the peer 1024 bytes. A zombie stream receives a FIN with a final size
+    // of 1000, bytes the application will never read. They must count against the connection
+    // limit without an error, and the connection must send MAX_DATA right away to return their
+    // credit.
+    func testFinOnZombieStreamSendsMaxData() {
+        withConnectedConnection(localMaxData: 1024) { _, connection, eventContext in
+            zombieReceivesFinalSize(1000, connection: connection, in: &eventContext)
+            XCTAssertNil(connection.closeError)
+            XCTAssertTrue(connection.applicationPendingItems.maxData)
+            XCTAssertGreaterThan(connection.flowControlState.inboundMaxData, 1024)
+            XCTAssertGreaterThan(connection.flowControlState.totalInOrderInboundBytesRead, 0)
+        }
+    }
+
+    // The connection allows the peer 102400 bytes. A zombie stream receives a RESET_STREAM with a
+    // final size of 100000. The bytes must count against the connection limit without an error,
+    // and the connection must send MAX_DATA right away to return their credit.
+    func testResetStreamOnZombieStreamSendsMaxData() {
+        withConnectedConnection(localMaxData: 102_400) { _, connection, eventContext in
+            zombieReceivesFinalSize(100_000, connection: connection, in: &eventContext)
+            XCTAssertNil(connection.closeError)
+            XCTAssertTrue(connection.applicationPendingItems.maxData)
+            XCTAssertGreaterThan(connection.flowControlState.inboundMaxData, 102_400)
+            XCTAssertGreaterThan(connection.flowControlState.totalInOrderInboundBytesRead, 0)
+        }
+    }
+
+    // A zombie stream receives a RESET_STREAM with a final size of 100000000, more than the
+    // connection allows the peer. The connection must close with FLOW_CONTROL_ERROR.
+    func testResetStreamOnZombieStreamBeyondConnectionLimitClosesWithFlowControlError() {
+        withConnectedConnection { _, connection, eventContext in
+            XCTAssertLessThan(connection.flowControlState.inboundMaxData, 100_000_000)
+            zombieReceivesFinalSize(100_000_000, connection: connection, in: &eventContext)
+            XCTAssertEqual(connection.closeError?.code, QUICTransportError(.flowControlError, "").code)
+            XCTAssertEqual(connection.closeError?.reason, "exceeded flow control limits")
+            XCTAssertTrue(connection.state.isTerminal)
+        }
     }
 }
 

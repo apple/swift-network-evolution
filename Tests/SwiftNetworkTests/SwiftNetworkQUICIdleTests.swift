@@ -26,6 +26,10 @@ import XCTest
 @_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
 #endif
 
+#if canImport(SwiftNetworkTestSupport)
+@_spi(Essentials) import SwiftNetworkTestSupport
+#endif
+
 #if IMPORT_SWIFTTLS
 #if EXPORT_SWIFTTLS
 @_spi(SwiftTLSOptions) @_spi(SwiftTLSProtocol) import SwiftTLS
@@ -284,6 +288,93 @@ final class SwiftNetworkQUICIdleTests: NetTestCase {
                             0,
                             "Client should not owe the peer an ACK once the delayed ACK has been sent"
                         )
+                    }
+                }
+            }
+        )
+    }
+
+    // A paced client grows its congestion window above the initial window, then sends after 60 s of
+    // idle and again after more than 3 minutes of idle. The first send must leave the window alone;
+    // the second must first reset the window to the initial window for the path MSS, raise the slow
+    // start threshold to at least 0.7 of the old window, and restart the pacer at its startup rate.
+    // Swift QUIC only does this on a paced path, so the client enables pacing.
+    func testIdleOverThreeMinutesResetsTheWindowBeforeTheNextSend() throws {
+        // Runs on a mock clock whichever clock the other tests use: it waits out more than 4 minutes
+        // of idle.
+        let clientOptions = QUICProtocol.options()
+        clientOptions.modifyConnectionOptions {
+            $0.enablePacing = true
+            $0.pmtud = false
+            $0.idleTimeout = .seconds(300)
+        }
+        let serverOptions = QUICProtocol.options()
+        serverOptions.modifyConnectionOptions { $0.idleTimeout = .seconds(300) }
+        QUICTestHarness(manual: ManualTimeContext(#function)).runQUICTest(
+            blockSize: 20000,
+            blockCount: 1,
+            clientLinkDelay: .milliseconds(50),
+            serverLinkDelay: .milliseconds(50),
+            timeout: 30,
+            clientOptions: clientOptions,
+            serverOptions: serverOptions,
+            afterData: { harness in
+                guard let opened = harness.quietClientStream() else { return }
+                let (client, stream) = opened
+                // The window the connection started with, ten packets of the path MSS (RFC 9002
+                // Section 7.2). The harness path allows 1472-byte packets, which makes it 14720 bytes.
+                let initialWindow = client.withCurrentPath { Cubic.initialCongestionWindow($0.mss) } ?? 0
+                func congestionState() -> (window: UInt64, slowStartThreshold: UInt64) {
+                    var snapshot = DataTransferSnapshot()
+                    let window =
+                        client.withCurrentPath { path -> UInt64 in
+                            path.congestionControlFilloutDataTransferSnapshot(snapshot: &snapshot)
+                            return path.congestionControlWindow
+                        } ?? 0
+                    return (window, snapshot.transportSlowStartThreshold)
+                }
+
+                var grown: UInt64 = 0
+                harness.onContext {
+                    XCTAssertEqual(client.withCurrentPath { client.isPacing(on: $0) }, true)
+                    grown = congestionState().window
+                }
+                XCTAssertGreaterThan(grown, initialWindow, "The transfer should have grown the window")
+
+                harness.allow(.seconds(60))
+                harness.onContext {
+                    XCTAssertTrue(stream.write([UInt8](repeating: 0x65, count: 100)))
+                }
+                harness.onContext {
+                    XCTAssertGreaterThanOrEqual(
+                        congestionState().window,
+                        grown,
+                        "60 s of idle must not reset the window"
+                    )
+                }
+
+                harness.wait(
+                    until: { client.recovery.totalAckElicitingPacketsInFlight == 0 },
+                    timeout: 5,
+                    "the client to have nothing in flight"
+                )
+                var before = (window: UInt64(0), slowStartThreshold: UInt64(0))
+                harness.onContext { before = congestionState() }
+
+                harness.allow(.seconds(181))
+                harness.onContext {
+                    XCTAssertTrue(stream.write([UInt8](repeating: 0x66, count: 100)))
+                }
+                harness.onContext {
+                    let after = congestionState()
+                    XCTAssertEqual(after.window, min(before.window, initialWindow))
+                    XCTAssertEqual(
+                        after.slowStartThreshold,
+                        max(before.slowStartThreshold, max(UInt64(Double(before.window) * 0.7), initialWindow))
+                    )
+                    client.withCurrentPath { path in
+                        XCTAssertEqual(path.pacer.rate, path.pacer.startupRate, "The pacer should restart")
+                        XCTAssertEqual(path.pacer.burstSize, path.pacer.startUpBurstSize)
                     }
                 }
             }

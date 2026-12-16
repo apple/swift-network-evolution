@@ -58,41 +58,13 @@ final class RecoveryTests: XCTestCase {
         }
         let expectation = XCTestExpectation()
         self.connection.context.async {
-            try? self.connection.setup(remote: nil, local: nil, parameters: nil, path: nil)
-            self.connection.recovery = Recovery(logPrefixer: recoveryTestsLogPrefixer)
-            self.connection.recovery.connection = self.connection
-            let (lowerHarness, lowerHarnessLinkage) = self.storage.createDatagramLowerHarness(
-                identifier: "Client",
-                context: .implicitContext
-            )
-            lowerHarness.fromExternal { eventContext in
-                lowerHarness.connect(in: &eventContext)
-            }
-            var newPath = QUICPath.makeFromExternalTest(parent: self.connection)
-            newPath.set(interface: nil, priority: 1, isInitial: true)
-            self.connection.fromExternal { eventContext in
-                newPath.assignDCID(QUICConnectionID(0), in: &eventContext)
-            }
-            newPath.setSCID(QUICConnectionID(0))
-            // Bind both directions: `attachLowerProtocol` only points the path at the harness,
-            // so the harness also needs the path as its upper protocol or its `validate(upper:)`
-            // rejects every call and `getDatagramsToSend` fails with EINVAL.
-            // The path is a framework protocol, so it is bound through the base form of the
-            // harness's linkage -- which carries the box that reaches back to the harness.
-            _ = try? newPath.attachLowerProtocol(lowerHarnessLinkage.base)
-            self.pathID = self.connection.installCurrentPath(newPath)
-            // The linkage names the path by the identifier it got when it was inserted
-            let upperLinkage = self.storage.completingQUICTestPathLinkage(
-                self.connection.testPath(self.pathID) { (path: inout QUICPath) in path.asUpperLinkage() },
-                connection: self.connection
-            )
-            try? lowerHarnessLinkage.base.invokeAttachUpperProtocol(
-                upperLinkage,
-                remote: nil,
-                local: nil,
-                parameters: nil,
-                path: nil
-            )
+            self.pathID =
+                self.connection.attachTestDatagramPath(
+                    storage: self.storage,
+                    dcid: QUICConnectionID(0),
+                    scid: QUICConnectionID(0),
+                    logPrefixer: recoveryTestsLogPrefixer
+                ).pathID
             expectation.fulfill()
         }
         wait(for: [expectation], timeout: 5.0)
@@ -485,43 +457,78 @@ final class RecoveryTests: XCTestCase {
 
     // MARK: - Loss detection and spurious losses
 
-    /// Records ack-eliciting application data packets of 1000 bytes sent on `path` at `time`.
+    /// The flow that the STREAM ranges recorded by `sendPackets` claim to belong to. No such flow
+    /// is registered; the tests only read which ranges are queued for retransmission.
+    private let unregisteredStreamFlowID = MultiplexedFlowIdentifier(testValue: 0x5EED)
+
+    /// Records ack-eliciting packets in `space`, each `length` bytes, sent on `path` at `time`.
+    /// With `streamLengths`, packet `i` carries the next `streamLengths[i]` bytes of stream 0,
+    /// starting at offset 0.
     private func sendPackets(
         _ numbers: ClosedRange<Int64>,
         on pathID: MultiplexingPathIdentifier,
+        length: Int = 1000,
+        space: PacketNumberSpace = .applicationData,
+        streamLengths: [UInt64] = [],
         at time: NetworkClock.Instant
     ) {
         // The context asserts that its event context is acquired on its queue, so hop there to
         // record the packets.
         connection.context.onQueue {
             connection.pinnedClock = .init(continuous: time, absolute: time)
-            for number in numbers {
+            var streamOffset: UInt64 = 0
+            for (index, number) in numbers.enumerated() {
                 var packet = SentPacketRecord()
-                packet.identifier = .init(space: .applicationData, number: PacketNumber(number))
+                packet.identifier = .init(space: space, number: PacketNumber(number))
                 packet.isInFlightEligible = true
                 packet.isAckEliciting = true
-                packet.totalLength = 1000
+                packet.totalLength = length
                 packet.sentPath = pathID
+                if index < streamLengths.count {
+                    packet.transmittedItems.sentStreams.append(
+                        TransmittedItems.SentStream(
+                            flowID: unregisteredStreamFlowID,
+                            streamID: QUICStreamID(0),
+                            offset: streamOffset,
+                            length: streamLengths[index],
+                            isFinal: false
+                        )
+                    )
+                    packet.transmittedItems.stream = true
+                    streamOffset += streamLengths[index]
+                }
                 sentPacket(packet, connection: connection)
             }
         }
     }
 
-    /// Delivers, on `path` at `time`, an ACK frame with a single range covering `acked`.
+    /// Delivers, on `path` at `time`, an application data ACK frame with no ACK delay that
+    /// acknowledges `ranges`, which must be given from the highest packet numbers down.
     private func receiveAck(
-        _ acked: ClosedRange<Int64>,
+        _ ranges: ClosedRange<Int64>...,
         on pathID: MultiplexingPathIdentifier,
         at time: NetworkClock.Instant
     ) {
+        var frameRanges = [FrameAckRange(gap: 0, range: PacketNumber(ranges[0].upperBound - ranges[0].lowerBound))]
+        for index in ranges.indices.dropFirst() {
+            // RFC 9000 Section 19.3.1: the gap counts the unacknowledged packets below the
+            // previous range, less one.
+            frameRanges.append(
+                FrameAckRange(
+                    gap: PacketNumber(ranges[index - 1].lowerBound - ranges[index].upperBound - 2),
+                    range: PacketNumber(ranges[index].upperBound - ranges[index].lowerBound)
+                )
+            )
+        }
         // As in `sendPackets`, the ACK is delivered on the context's queue.
         connection.context.onQueue {
             connection.pinnedClock = .init(continuous: time, absolute: time)
             connection.recovery.receivedAck(
                 ack: FrameAck(
                     packetNumberSpace: .applicationData,
-                    largest: PacketNumber(acked.upperBound),
+                    largest: PacketNumber(ranges[0].upperBound),
                     delay: 0,
-                    ranges: [FrameAckRange(gap: 0, range: PacketNumber(acked.upperBound - acked.lowerBound))]
+                    ranges: frameRanges
                 ),
                 ackedPath: pathID,
                 connection: connection,
@@ -2177,6 +2184,240 @@ final class RecoveryTests: XCTestCase {
         }
     }
 
+    // MARK: - Loss detection thresholds and lost packet bookkeeping
+
+    /// The time `number` was declared lost, `.zero` if it is outstanding and not lost, or `nil` if
+    /// Recovery no longer holds it.
+    private func lostTime(of number: Int64) -> NetworkClock.Instant? {
+        outstandingEntry(number)?.lostTime
+    }
+
+    /// The STREAM ranges queued in the application data space for retransmission. The connection
+    /// holds no 1-RTT keys, so a retransmission that Recovery queues stays in the application data
+    /// pending items, where a test can read it.
+    private var queuedStreamRetransmissions: [(offset: UInt64, length: UInt64)] {
+        connection.withPendingItems(for: .applicationData) { pendingItems in
+            var ranges: [(offset: UInt64, length: UInt64)] = []
+            for index in 0..<pendingItems.retransmitStreams.count {
+                let retransmit = pendingItems.retransmitStreams[index]
+                ranges.append((retransmit.offset, retransmit.length))
+            }
+            return ranges
+        }
+    }
+
+    private var congestionWindow: UInt64 {
+        connection.testPath(pathID) { $0.congestionControlWindow }
+    }
+
+    private var bytesInFlight: UInt64 {
+        connection.testPath(pathID) { $0.congestionControlBytesInFlight }
+    }
+
+    // Packets 1 to 4 are sent together. An ACK for 2 and 3 must leave packet 1 outstanding; a
+    // second ACK that adds 4 makes three later packets acknowledged, so packet 1 is declared lost by
+    // the packet threshold (RFC 9002 Section 6.1.1) and its STREAM range is queued for retransmission.
+    func testPacketThresholdLossNeedsThreeLaterPacketsAcknowledged() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+        let initialWindow = congestionWindow
+        sendPackets(1...4, on: pathID, streamLengths: [1000, 1000, 1000, 1000], at: start)
+
+        receiveAck(2...3, on: pathID, at: start + .milliseconds(10))
+        XCTAssertEqual(lostTime(of: 1), .zero, "Two later packets acknowledged must not make packet 1 lost")
+        XCTAssertTrue(queuedStreamRetransmissions.isEmpty)
+        XCTAssertEqual(congestionWindow, initialWindow + 2000)
+
+        // About 11.8 ms (9/8 of the 10.5 ms RTT) must pass before the time threshold applies,
+        // so only the packet threshold can declare the loss here.
+        receiveAck(2...4, on: pathID, at: start + .microseconds(10_500))
+        XCTAssertNotEqual(lostTime(of: 1) ?? .zero, .zero, "Packet 1 should be lost by the packet threshold")
+        let queued = queuedStreamRetransmissions
+        XCTAssertEqual(queued.count, 1)
+        XCTAssertEqual(queued.first?.offset, 0)
+        XCTAssertEqual(queued.first?.length, 1000)
+        XCTAssertLessThan(congestionWindow, initialWindow + 2000, "The loss must reduce the congestion window")
+        XCTAssertEqual(slowStartThreshold(of: pathID), congestionWindow)
+        XCTAssertEqual(bytesInFlight, 0)
+    }
+
+    // Packets 1 to 3 are sent together, and an ACK 10 ms later acknowledges 1 and 3, which arms a
+    // loss time for packet 2 at 9/8 of the 10 ms RTT after it was sent (RFC 9002 Section 6.1.2). The
+    // loss timer firing a microsecond early must declare nothing; firing at the loss time must declare
+    // packet 2 lost and queue its STREAM range for retransmission.
+    func testTimeThresholdLossIsDeclaredWhenTheLossTimerFires() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+        // Recovery only looks at the application data loss time once the handshake is complete.
+        connection.context.onQueue { connection.state = .connected }
+        sendPackets(1...3, on: pathID, streamLengths: [1166, 1165, 1069], at: start)
+
+        receiveAck(3...3, 1...1, on: pathID, at: start + .milliseconds(10))
+        XCTAssertEqual(lostTime(of: 2), .zero)
+        let lossTime = connection.recovery.withImmutableInnerState(packetNumberSpace: .applicationData) {
+            $0.lossTime
+        }
+        XCTAssertEqual(lossTime, start + .microseconds(11_250))
+        let windowAfterAck = congestionWindow
+
+        func fireLossTimer(at time: NetworkClock.Instant) {
+            connection.context.onQueue {
+                connection.pinnedClock = .init(continuous: time, absolute: time)
+                connection.fromExternal { eventContext in
+                    connection.recovery.timerFired(at: time, in: &eventContext)
+                }
+            }
+        }
+
+        fireLossTimer(at: lossTime - .microseconds(1))
+        XCTAssertEqual(lostTime(of: 2), .zero, "Packet 2 must not be lost before its loss time")
+        XCTAssertTrue(queuedStreamRetransmissions.isEmpty)
+
+        fireLossTimer(at: lossTime)
+        XCTAssertEqual(lostTime(of: 2), lossTime)
+        let queued = queuedStreamRetransmissions
+        XCTAssertEqual(queued.count, 1)
+        XCTAssertEqual(queued.first?.offset, 1166)
+        XCTAssertEqual(queued.first?.length, 1165)
+        XCTAssertLessThan(congestionWindow, windowAfterAck)
+        XCTAssertEqual(bytesInFlight, 0)
+    }
+
+    // A 500-byte Handshake packet and application data packets 1 to 5 are in flight, and an ACK for
+    // packet 5 declares 1 and 2 lost. Recovery keeps lost packets, already out of bytes in flight, so
+    // that a late ACK can still be matched to them; discarding the application data space must then
+    // take out only packets 3 and 4, leaving the Handshake packet's 500 bytes in flight.
+    func testDiscardingASpaceDoesNotTakeLostPacketsOutOfFlightTwice() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+        sendPackets(0...0, on: pathID, length: 500, space: .handshake, at: start)
+        sendPackets(1...5, on: pathID, at: start)
+        XCTAssertEqual(bytesInFlight, 5500)
+
+        receiveAck(5...5, on: pathID, at: start + .milliseconds(10))
+        XCTAssertNotEqual(lostTime(of: 1) ?? .zero, .zero)
+        XCTAssertNotEqual(lostTime(of: 2) ?? .zero, .zero)
+        XCTAssertEqual(lostTime(of: 3), .zero)
+        XCTAssertEqual(lostTime(of: 4), .zero)
+        XCTAssertEqual(lostPacketCount, 2, "The lost packets should still be held")
+        XCTAssertEqual(bytesInFlight, 2500)
+
+        connection.context.onQueue {
+            connection.recovery.resetPNSpace(packetNumberSpace: .applicationData, connection: connection)
+        }
+        XCTAssertEqual(bytesInFlight, 500, "Only packets 3 and 4 may be taken out of flight")
+        XCTAssertNil(lostTime(of: 1))
+        XCTAssertEqual(lostPacketCount, 0)
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .applicationData) { innerState in
+            XCTAssertFalse(innerState.hasOutstandingPackets)
+        }
+    }
+
+    // Three packets carrying only an ACK frame are sent, then one with data, and an ACK arrives for
+    // the data packet alone. Recovery does not hold the ACK-only packets, since they are not in flight
+    // (RFC 9002 Section 2), so none of them is declared lost and the congestion window grows instead
+    // of being reduced.
+    func testAckOnlyPacketsAreNotDeclaredLostAndDoNotReduceTheWindow() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+        let initialWindow = congestionWindow
+        connection.context.onQueue {
+            connection.pinnedClock = .init(continuous: start, absolute: start)
+            for number: Int64 in 0...2 {
+                var packet = SentPacketRecord()
+                packet.identifier = .init(space: .applicationData, number: PacketNumber(number))
+                packet.isInFlightEligible = false
+                packet.isAckEliciting = false
+                packet.totalLength = 50
+                packet.sentPath = pathID
+                packet.transmittedItems.ackFrame = .init(
+                    FrameAck(packetNumberSpace: .applicationData, largest: PacketNumber(number), delay: 0)
+                )
+                sentPacket(packet, connection: connection)
+            }
+        }
+        sendPackets(3...3, on: pathID, streamLengths: [1000], at: start)
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .applicationData) { innerState in
+            XCTAssertEqual(innerState.outstandingPackets.count, 1, "Only the data packet should be held")
+        }
+
+        receiveAck(3...3, on: pathID, at: start + .milliseconds(10))
+        XCTAssertEqual(lostPacketCount, 0)
+        connection.recovery.withImmutableInnerState(packetNumberSpace: .applicationData) { innerState in
+            XCTAssertEqual(innerState.outstandingPackets.count, 0)
+        }
+        XCTAssertEqual(congestionWindow, initialWindow + 1000)
+        XCTAssertEqual(slowStartThreshold(of: pathID), UInt64.max)
+    }
+
+    // MARK: - Pacing
+
+    // An L4S path runs Prague with its pacer enabled, and the test moves it through the connection
+    // and ECN states. Unless pacing was asked for explicitly, its packets must only be paced once the
+    // connection is established and ECN has been validated on the path.
+    func testPacingStartsOnceECNIsValidated() {
+        connection.testPath(pathID) { $0.setupL4SState(l4sEnabled: true) }
+        XCTAssertEqual(connection.testPath(pathID) { $0.congestionControlName }, "PRAGUE")
+        func isPacing() -> Bool {
+            connection.testPath(pathID) { (path: inout QUICPath) in connection.isPacing(on: path) }
+        }
+
+        connection.testPath(pathID) { $0.ecnState.state = .capable }
+        XCTAssertFalse(isPacing(), "Packets must not be paced before the connection is established")
+
+        connection.context.onQueue { connection.state = .connected }
+        for state in [ECNState.probing, .validate, .handshakeValidationSuccess] {
+            connection.testPath(pathID) { $0.ecnState.state = state }
+            XCTAssertFalse(isPacing(), "Packets must not be paced while ECN is \(state)")
+        }
+        connection.testPath(pathID) { $0.ecnState.state = .capable }
+        XCTAssertTrue(isPacing(), "Packets must be paced once ECN is validated")
+    }
+
+    // A first ACK gives a 100 ms RTT. Packets 1, 2 and 3 then go out 500 ms apart, packets 4 to 6 go
+    // out with packet 3, and an ACK for 4 to 6 declares 1 to 3 lost. The lost packets span 1 s, more
+    // than three PTOs (RFC 9002 Section 7.6), so the window must collapse to two packets and the pacer
+    // must go back to its startup rate: the initial window per 100 ms, one MSS at a time, which spaces
+    // full-size packets 10 ms apart.
+    func testPersistentCongestionCollapsesTheWindowAndRestartsThePacer() {
+        defer { connection.pinnedClock = nil }
+        connection.testPath(pathID) { path in
+            path.pacer = Pacer(enabled: true)
+            path.resetCongestionControl()
+        }
+        let (startupRate, startupBurstSize) = connection.testPath(pathID) {
+            ($0.pacer.startupRate, $0.pacer.startUpBurstSize)
+        }
+        XCTAssertEqual(startupRate, 12000 * 1_000_000 / 100_000)
+        XCTAssertEqual(startupBurstSize, 1200)
+
+        let start = NetworkClock.Instant.testBase
+        sendPackets(0...0, on: pathID, at: start)
+        receiveAck(0...0, on: pathID, at: start + .milliseconds(100))
+        XCTAssertNotEqual(connection.testPath(pathID) { $0.pacer.rate }, startupRate)
+
+        sendPackets(1...1, on: pathID, at: start + .milliseconds(100))
+        sendPackets(2...2, on: pathID, at: start + .milliseconds(600))
+        sendPackets(3...6, on: pathID, at: start + .milliseconds(1100))
+        receiveAck(4...6, on: pathID, at: start + .milliseconds(1200))
+
+        for number: Int64 in 1...3 {
+            XCTAssertNotEqual(lostTime(of: number) ?? .zero, .zero, "Packet \(number) should be lost")
+        }
+        XCTAssertEqual(congestionWindow, UInt64(2 * Constants.initialMSS))
+        connection.testPath(pathID) { path in
+            XCTAssertEqual(path.pacer.rate, startupRate)
+            XCTAssertEqual(path.pacer.burstSize, startupBurstSize)
+            XCTAssertEqual(path.rtt.minRTT, path.rtt.latestRTT)
+
+            let intervals = pacedSendIntervals(
+                &path.pacer,
+                lengths: [1200, 1200, 1200],
+                now: start + .milliseconds(1200)
+            )
+            XCTAssertEqual(intervals, [.milliseconds(10), .milliseconds(10)])
+        }
+    }
 }
 
 #endif

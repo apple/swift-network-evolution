@@ -130,6 +130,13 @@ public struct NetworkDuration: DurationProtocol, Hashable, Equatable, CustomStri
         NetworkDuration(nanoseconds: Int64(milliseconds * Double(NetworkDuration.nanosecondsPerMillisecond)))
     }
 
+    /// Converts `milliseconds`, clamping it to the longest duration `NetworkDuration` holds
+    /// (more than 290 years) instead of overflowing.
+    static func milliseconds(clamping milliseconds: UInt64) -> NetworkDuration {
+        let longestMilliseconds = UInt64(Int64.max / NetworkDuration.nanosecondsPerMillisecond)
+        return .milliseconds(min(milliseconds, longestMilliseconds))
+    }
+
     public static func seconds<T>(_ seconds: T) -> NetworkDuration where T: BinaryInteger {
         NetworkDuration(nanoseconds: Int64(seconds) * NetworkDuration.nanosecondsPerSecond)
     }

@@ -430,18 +430,24 @@ public class UpperHarness<LinkageFamily: DataLinkageFamily>: UpperHarnessProtoco
 public class DatagramUpperHarness<LinkageFamily: DatagramLinkageFamily>: UpperHarness<LinkageFamily>,
     TopDatagramProtocol
 {
-    public func write(_ datagram: [UInt8]) -> Bool {
+    /// Writes a datagram. `requestingSize` is how big a datagram to ask the protocol below for, when that is
+    /// not as big as the datagram: a protocol that asks for room for more than it then uses.
+    public func write(_ datagram: [UInt8], requestingSize: Int? = nil) -> Bool {
         fromExternal { eventContext in
-            write(datagram, in: &eventContext)
+            write(datagram, requestingSize: requestingSize, in: &eventContext)
         }
     }
 
     /// Writes using an event context the caller already holds.
-    public func write(_ datagram: [UInt8], in eventContext: inout NetworkContext.EventContext) -> Bool {
+    public func write(
+        _ datagram: [UInt8],
+        requestingSize: Int? = nil,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         do throws(NetworkError) {
             let frames = try invokeGetDatagramsToSend(
                 maximumDatagramCount: 1,
-                minimumDatagramSize: datagram.count,
+                minimumDatagramSize: max(requestingSize ?? 0, datagram.count),
                 in: &eventContext
             )
             guard var frames = frames else {
@@ -818,6 +824,10 @@ public class DatagramLowerHarness<LinkageFamily: DatagramLinkageFamily>: LowerHa
 
     public var maximumOutputSize = 1500
 
+    /// How many frames the protocol above has been given by `getDatagramsToSend`, which are the only frames this
+    /// harness is able to send.
+    public private(set) var allocatedFrameCount = 0
+
     public func receiveDatagrams(
         maximumDatagramCount: Int,
         in eventContext: inout NetworkContext.EventContext
@@ -837,6 +847,7 @@ public class DatagramLowerHarness<LinkageFamily: DatagramLinkageFamily>: LowerHa
         for _ in 0..<maximumDatagramCount {
             let frame = Frame(count: frameSize)
             frameArray.add(frame: frame)
+            allocatedFrameCount += 1
         }
         return frameArray
     }

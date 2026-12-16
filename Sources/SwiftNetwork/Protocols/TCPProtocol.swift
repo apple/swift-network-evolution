@@ -66,40 +66,42 @@ public struct TCPProtocol: NetworkProtocol {
             set { self._maximumSegmentSize = newValue }
         }
 
-        internal var _connectionTimeout: UInt32 = 0
-        public var connectionTimeout: UInt32 {
-            get { self._connectionTimeout }
-            set { self._connectionTimeout = newValue }
-        }
-
-        internal var _persistTimeout: UInt32 = 0
-        public var persistTimeout: UInt32 {
-            get { self._persistTimeout }
-            set { self._persistTimeout = newValue }
-        }
-
-        internal var _retransmitConnectionDropTime: UInt32 = 0
-        public var retransmitConnectionDropTime: UInt32 {
-            get { self._retransmitConnectionDropTime }
-            set { self._retransmitConnectionDropTime = newValue }
-        }
-
-        internal var _keepaliveIdleTime: UInt32 = 0
-        public var keepaliveIdleTime: UInt32 {
-            get { self._keepaliveIdleTime }
-            set { self._keepaliveIdleTime = newValue }
-        }
-
-        internal var _keepaliveInterval: UInt32 = 0
-        public var keepaliveInterval: UInt32 {
-            get { self._keepaliveInterval }
-            set { self._keepaliveInterval = newValue }
-        }
-
+        // Kept next to _maximumSegmentSize so the two UInt32s share a slot ahead of the
+        // 8-byte durations instead of each being padded out.
         internal var _keepaliveCount: UInt32 = 0
         public var keepaliveCount: UInt32 {
             get { self._keepaliveCount }
             set { self._keepaliveCount = newValue }
+        }
+
+        internal var _connectionTimeout: NetworkDuration = .zero
+        public var connectionTimeout: NetworkDuration {
+            get { self._connectionTimeout }
+            set { self._connectionTimeout = newValue }
+        }
+
+        internal var _persistTimeout: NetworkDuration = .zero
+        public var persistTimeout: NetworkDuration {
+            get { self._persistTimeout }
+            set { self._persistTimeout = newValue }
+        }
+
+        internal var _retransmitConnectionDropTime: NetworkDuration = .zero
+        public var retransmitConnectionDropTime: NetworkDuration {
+            get { self._retransmitConnectionDropTime }
+            set { self._retransmitConnectionDropTime = newValue }
+        }
+
+        internal var _keepaliveIdleTime: NetworkDuration = .zero
+        public var keepaliveIdleTime: NetworkDuration {
+            get { self._keepaliveIdleTime }
+            set { self._keepaliveIdleTime = newValue }
+        }
+
+        internal var _keepaliveInterval: NetworkDuration = .zero
+        public var keepaliveInterval: NetworkDuration {
+            get { self._keepaliveInterval }
+            set { self._keepaliveInterval = newValue }
         }
 
         internal var _maxPacingRate: UInt64 = 0
@@ -300,8 +302,12 @@ public struct TCPProtocol: NetworkProtocol {
             return sendBuffersize
         }
 
-        public func resetKeepalives(enableKeepalives: Bool, count: UInt32, idleTime: UInt32, interval: UInt32) -> Int32
-        {
+        public func resetKeepalives(
+            enableKeepalives: Bool,
+            count: UInt32,
+            idleTime: NetworkDuration,
+            interval: NetworkDuration
+        ) -> Int32 {
             guard let tcpCallbacks = self.callbacks,
                 let tcpHandle = self.handle,
                 let reset_keepalives = tcpCallbacks.reset_keepalives
@@ -311,7 +317,13 @@ public struct TCPProtocol: NetworkProtocol {
             }
             var ret: Int32 = 0
             mutex.withLock { _ in
-                ret = reset_keepalives(tcpHandle, enableKeepalives, count, idleTime, interval)
+                ret = reset_keepalives(
+                    tcpHandle,
+                    enableKeepalives,
+                    count,
+                    UInt32(clamping: idleTime.seconds),
+                    UInt32(clamping: interval.seconds)
+                )
             }
             return ret
         }
@@ -503,11 +515,11 @@ extension ProtocolOptions<TCPProtocol> {
         get { perProtocolOptions!.resetLocalPort }
         set { modifyPerProtocolOptions { $0.resetLocalPort = newValue } }
     }
-    public var keepaliveIdleTime: UInt32 {
+    public var keepaliveIdleTime: NetworkDuration {
         get { perProtocolOptions!.keepaliveIdleTime }
         set { modifyPerProtocolOptions { $0.keepaliveIdleTime = newValue } }
     }
-    public var keepaliveInterval: UInt32 {
+    public var keepaliveInterval: NetworkDuration {
         get { perProtocolOptions!.keepaliveInterval }
         set { modifyPerProtocolOptions { $0.keepaliveInterval = newValue } }
     }

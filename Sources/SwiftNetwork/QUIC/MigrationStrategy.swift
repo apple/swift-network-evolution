@@ -26,22 +26,32 @@ struct MigrationContext: Equatable, Sendable {
         let isPrimary: Bool
         // Higher is preferred; 0 means the path has no priority.
         let priority: Int
+        let isLossy: Bool
+        let isFallback: Bool
 
         init(
             identifier: MultiplexingPathIdentifier,
             state: QUICPathState,
             isPrimary: Bool = false,
-            priority: Int = 0
+            priority: Int = 0,
+            isLossy: Bool = false,
+            isFallback: Bool = false
         ) {
             self.identifier = identifier
             self.state = state
             self.isPrimary = isPrimary
             self.priority = priority
+            self.isLossy = isLossy
+            self.isFallback = isFallback
         }
     }
 
     let currentPath: PathSnapshot
     let otherPaths: [PathSnapshot]
+
+    // Whether the connection has nothing in flight, so a path that is not needed yet can wait for
+    // data before it is validated.
+    var connectionIsIdle = false
 
     // The path the peer sent its highest-numbered non-probing packet on, if a server has
     // received one.
@@ -118,11 +128,15 @@ enum MigrationStrategy: Equatable {
     }
 }
 
-// Keeps a client on the primary path.
+// Keeps a client on the primary path, and on the path the system advises falling back to while it does.
 //
 // The client brings up only the primary path, then assigns it a CID, probes it, and migrates to
 // it once it is validated. A validated path that is not primary stays up, so the client can go
 // back to it without probing again.
+//
+// A path the system advises falling back to is always a candidate, ahead of the primary path, and the client stays on
+// it until the advice is withdrawn. A path nothing needs yet waits until the connection has data to send, or the
+// current path stops being usable.
 @available(Network 0.1.0, *)
 struct FollowPrimaryStrategy: MigrationStrategyProtocol {
     func pathEvent(
@@ -131,40 +145,54 @@ struct FollowPrimaryStrategy: MigrationStrategyProtocol {
         context: MigrationContext
     ) -> [MigrationDecision] {
         let currentPath = context.currentPath
+        let usablePaths = context.otherPaths.filter { !$0.state.isUnusable }
+        if let fallback = usablePaths.first(where: { $0.isFallback }) {
+            return step(fallback, event: event, context: context)
+        }
+        if currentPath.isFallback, !currentPath.state.isUnusable {
+            return []
+        }
         if currentPath.isPrimary, !currentPath.state.isUnusable {
             return []
         }
-        guard let primary = context.otherPaths.first(where: { $0.isPrimary && !$0.state.isUnusable }) else {
+        guard let primary = usablePaths.first(where: { $0.isPrimary }) else {
             return []
         }
-        switch primary.state {
+        return step(primary, event: event, context: context)
+    }
+
+    // The next step toward moving to `path`, if there is one to take now.
+    private func step(
+        _ path: MigrationContext.PathSnapshot,
+        event: MigrationEvent,
+        context: MigrationContext
+    ) -> [MigrationDecision] {
+        switch path.state {
         case .routeAvailable:
             // Connect once per announcement; repeating it for unrelated events cannot help a
             // route that is still coming up.
-            if event.pathIdentifier == primary.identifier {
-                return [.bringUp(primary.identifier)]
-            }
-            return []
+            return event.pathIdentifier == path.identifier ? [.bringUp(path.identifier)] : []
         case .routeEstablished:
-            return [.assignCID(primary.identifier)]
+            let waits = context.connectionIsIdle && !context.currentPath.state.isUnusable
+            return waits ? [] : [.assignCID(path.identifier)]
         case .cidAssigned:
-            return [.probe(primary.identifier)]
+            return [.probe(path.identifier)]
         case .validated:
-            return [.migrateTo(primary.identifier)]
+            return [.migrateTo(path.identifier)]
         case .probing, .invalid, .unreachable, .closing, .routeUnavailable:
             return []
         }
     }
 }
 
-// Keeps a client on the highest-priority path it can use, ignoring which path is primary.
+// Keeps a client on the highest-priority path it can use, ignoring which path is primary and any advice to fall back.
 //
-// - A path is a candidate if its priority is higher than the current path's, or if the current path
-//   is unusable. The comparison is numeric, so a negative priority never takes over from a path
-//   without one, which makes it a fallback for when the current path goes away, while a path
-//   without one does take over from a negative one.
-// - Among candidates, a path with a priority ranks above one without; otherwise the higher priority
-//   wins, and among equals the lowest identifier.
+// - A path is a candidate if its priority is higher than the current path's and it is not lossy, if the current path
+//   is lossy and it is not, or if the current path is unusable. The comparison is numeric, so a negative priority
+//   never takes over from a path without one, which makes it a fallback for when the current path goes away, while a
+//   path without one does take over from a negative one.
+// - Among candidates, one that is not lossy ranks above one that is, then a path with a priority ranks above one
+//   without; otherwise the higher priority wins, and among equals the lowest identifier.
 // - The client moves to the best validated candidate, even when a better one is still coming up:
 //   it can move again once that one validates.
 // - Every candidate whose route is established gets a CID and is probed.
@@ -178,6 +206,9 @@ struct FollowPriorityStrategy: MigrationStrategyProtocol {
         _ path: MigrationContext.PathSnapshot,
         above other: MigrationContext.PathSnapshot
     ) -> Bool {
+        if path.isLossy != other.isLossy {
+            return !path.isLossy
+        }
         if (path.priority == 0) != (other.priority == 0) {
             return other.priority == 0
         }
@@ -203,7 +234,14 @@ struct FollowPriorityStrategy: MigrationStrategyProtocol {
     ) -> [MigrationDecision] {
         let currentPath = context.currentPath
         let candidates = context.otherPaths.filter {
-            !$0.state.isUnusable && (currentPath.state.isUnusable || $0.priority > currentPath.priority)
+            guard !$0.state.isUnusable else { return false }
+            if currentPath.state.isUnusable {
+                return true
+            }
+            if $0.isLossy {
+                return false
+            }
+            return currentPath.isLossy || $0.priority > currentPath.priority
         }
         guard !candidates.isEmpty else {
             return []

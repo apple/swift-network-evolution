@@ -55,7 +55,9 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
     // setup fills this from Endpoint.sourceInterfaceIndex(parameters:path:), and connect passes it
     // to connectx.
     private var sourceInterfaceIndex = 0
-    private var isUnixDomain = false
+    /// Whether the socket is not an IP one, such as a Unix-domain or VM socket: it has no IP or TCP options, no
+    /// IP addresses and no interface to bind to.
+    private var isNonIPSocket = false
     // A UDP flow attaches UDP metadata to each datagram it receives, unless its options say not to.
     private var attachesUDPMetadata = false
     // A send that fails with ENOBUFS tells the upper protocol that the flow is flow controlled. The
@@ -135,6 +137,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
         guard case .address(let address) = remote.type else {
             throw NetworkError.posix(EINVAL)
         }
+        // A VM socket is a stream socket only
         guard let family = address.addressFamily else {
             throw NetworkError.posix(EAFNOSUPPORT)
         }
@@ -153,7 +156,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
             isAdopted = false
         }
         // Reset what belongs to the previous socket, in case setup runs again.
-        isUnixDomain = family == .unix
+        isNonIPSocket = family == .unix
         configuredDSCP = 0
         lastTypeOfService = 0
         attachesUDPMetadata = false
@@ -226,7 +229,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
                 _ = try socket.connect(
                     to: remoteEndpoint,
                     address: address,
-                    local: isUnixDomain || wasReset ? nil : localEndpoint,
+                    local: isNonIPSocket || wasReset ? nil : localEndpoint,
                     sourceInterfaceIndex: sourceInterfaceIndex
                 )
             } catch {
@@ -236,7 +239,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
             }
         }
 
-        if !isUnixDomain {
+        if !isNonIPSocket {
             #if canImport(Darwin)
             if let bound = socket.boundIPAddress() {
                 connectedLocalEndpoint = endpoint(address: bound.address, port: bound.port)
@@ -936,7 +939,9 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
     // setup fills this from Endpoint.sourceInterfaceIndex(parameters:path:), and connect passes it
     // to connectx.
     private var sourceInterfaceIndex = 0
-    private var isUnixDomain = false
+    /// Whether the socket is not an IP one, such as a Unix-domain or VM socket: it has no IP or TCP options, no
+    /// IP addresses and no interface to bind to.
+    private var isNonIPSocket = false
     // A multipath socket runs MPTCP. The kernel has no TCP_CONNECTION_INFO for one.
     private(set) var isMultipath = false
     // These come from the TCP options. The connect uses them, and so do the options that only take
@@ -1032,11 +1037,16 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
         guard case .address(let address) = remote.type else {
             throw NetworkError.posix(EINVAL)
         }
-        guard let family = address.addressFamily else {
+        #if NETWORK_PRIVATE
+        let isVSock = address.isVSock
+        #else
+        let isVSock = false
+        #endif
+        guard isVSock || address.addressFamily != nil else {
             throw NetworkError.posix(EAFNOSUPPORT)
         }
         // Reset what belongs to the previous socket, in case setup runs again.
-        isUnixDomain = family == .unix
+        isNonIPSocket = address.addressFamily == .unix || isVSock
         isMultipath = false
         tcpOptions = nil
         resetLocalPort = false
@@ -1051,7 +1061,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
         connectedInterfaceIndex = 0
         setupParameters = parameters
         setupPath = path
-        if !isUnixDomain, case .tcp(let options)? = parameters?.defaultStack.transport {
+        if !isNonIPSocket, case .tcp(let options)? = parameters?.defaultStack.transport {
             tcpOptions = options.perProtocolOptions
         }
 
@@ -1085,7 +1095,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
 
         var multipathSocket: SystemSocket? = nil
         #if NETWORK_PRIVATE && !NETWORK_DRIVERKIT
-        if !isUnixDomain, let multipathFamily = parameters?.multipathProtocolFamily(path: path) {
+        if !isNonIPSocket, let multipathFamily = parameters?.multipathProtocolFamily(path: path) {
             do throws(NetworkError) {
                 multipathSocket = try SystemSocket(
                     rawProtocolFamily: multipathFamily,
@@ -1103,7 +1113,29 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
         if let multipathSocket {
             socket = multipathSocket
         } else {
-            socket = try SystemSocket(protocolFamily: family, sockType: .stream, protocolSubType: 0, nonBlocking: true)
+            var vsockSocket: SystemSocket? = nil
+            #if NETWORK_PRIVATE && !NETWORK_DRIVERKIT
+            if isVSock {
+                vsockSocket = try SystemSocket(
+                    rawProtocolFamily: SystemSocket.vsockFamily,
+                    sockType: .stream,
+                    protocolSubType: 0,
+                    nonBlocking: true
+                )
+            }
+            #endif
+            if let vsockSocket {
+                socket = vsockSocket
+            } else if let family = address.addressFamily {
+                socket = try SystemSocket(
+                    protocolFamily: family,
+                    sockType: .stream,
+                    protocolSubType: 0,
+                    nonBlocking: true
+                )
+            } else {
+                throw NetworkError.posix(EAFNOSUPPORT)
+            }
         }
 
         applyDefaultSocketOptions(socket: socket)
@@ -1203,7 +1235,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
         do {
             // A reset socket connects without its old source address, so the kernel picks a new
             // port.
-            let local = isUnixDomain || wasReset ? nil : localEndpoint
+            let local = isNonIPSocket || wasReset ? nil : localEndpoint
             let hasSourceAddress: Bool
             if case .address(let localAddress)? = local?.type, localAddress.addressFamily == address.addressFamily {
                 hasSourceAddress = true
@@ -1281,7 +1313,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
     #if NETWORK_PRIVATE && !NETWORK_DRIVERKIT
     // The kernel defers work for a connection that the app marks idle.
     public func handleApplicationEvent(_ event: ApplicationEvent, in eventContext: inout NetworkContext.EventContext) {
-        guard case .connectionIdle(let idle) = event.internalEvent, let socket, !isUnixDomain else { return }
+        guard case .connectionIdle(let idle) = event.internalEvent, let socket, !isNonIPSocket else { return }
         socket.setConnectionIdle(idle, log)
     }
     #endif
@@ -1396,7 +1428,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
     // The kernel picks the local port, and sometimes the address, so the protocol reads them back
     // once the connection is up. A multipath socket has no single local address.
     private func recordConnectedAddresses() {
-        guard let socket, !isUnixDomain else { return }
+        guard let socket, !isNonIPSocket else { return }
         #if canImport(Darwin)
         if !isMultipath, let bound = socket.boundIPAddress() {
             connectedLocalEndpoint = endpoint(address: bound.address, port: bound.port)
@@ -1522,7 +1554,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
     }
 
     private func applyAdaptiveTimeouts() {
-        guard let socket, isConnected, !isUnixDomain else { return }
+        guard let socket, isConnected, !isNonIPSocket else { return }
         socket.setAdaptiveTimeouts(
             readProbes: adaptiveReadTimeoutProbes,
             writeProbes: adaptiveWriteTimeoutProbes,
@@ -1537,7 +1569,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
     // snapshot has the byte counts this protocol keeps.
     public func updateDataTransferSnapshot(_ snapshot: inout DataTransferSnapshot) {
         #if NETWORK_PRIVATE && !NETWORK_DRIVERKIT
-        if let socket, !isUnixDomain {
+        if let socket, !isNonIPSocket {
             let multipath = isMultipath
             let filled = socket.withFileDescriptor {
                 fillPrivateDataTransferSnapshot(&snapshot, descriptor: $0, isMultipath: multipath)
@@ -1546,7 +1578,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
         }
         #endif
         #if canImport(Darwin)
-        if let socket, !isUnixDomain, !isMultipath {
+        if let socket, !isNonIPSocket, !isMultipath {
             do {
                 let info = try socket.getSocketOption(
                     level: CInt(IPPROTO_TCP),
@@ -1572,7 +1604,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
         #endif
         counts.fill(&snapshot, includingPackets: false)
         #if os(Linux) || os(Android)
-        if let socket, !isUnixDomain {
+        if let socket, !isNonIPSocket {
             do {
                 try LinuxTCPInfo(socket: socket).fill(&snapshot)
             } catch {
@@ -1587,7 +1619,7 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
     public var protocolEstablishmentReport: ProtocolEstablishmentReport? {
         guard let handshakeDuration else { return nil }
         #if NETWORK_PRIVATE && !NETWORK_DRIVERKIT
-        if let socket, !isUnixDomain,
+        if let socket, !isNonIPSocket,
             let state = socket.withFileDescriptor({ privateEstablishmentECNState(descriptor: $0) })
         {
             var report = ProtocolEstablishmentReport(
@@ -2231,8 +2263,8 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
             do {
                 try socket.setKeepalive(
                     enabled: true,
-                    idleTime: opts.keepaliveIdleTime,
-                    interval: opts.keepaliveInterval,
+                    idleTime: UInt32(clamping: opts.keepaliveIdleTime.seconds),
+                    interval: UInt32(clamping: opts.keepaliveInterval.seconds),
                     count: opts.keepaliveCount
                 )
             } catch {
@@ -2269,11 +2301,13 @@ public final class SocketStreamProtocol: BottomStreamProtocol {
         #endif
         // Zero means the option isn't set, so the kernel default applies.
         var timeouts: [(name: CInt, label: String, seconds: UInt32)] = [
-            (TCP_RXT_CONNDROPTIME, "TCP_RXT_CONNDROPTIME", opts.retransmitConnectionDropTime),
-            (PERSIST_TIMEOUT, "PERSIST_TIMEOUT", opts.persistTimeout),
+            (TCP_RXT_CONNDROPTIME, "TCP_RXT_CONNDROPTIME", UInt32(clamping: opts.retransmitConnectionDropTime.seconds)),
+            (PERSIST_TIMEOUT, "PERSIST_TIMEOUT", UInt32(clamping: opts.persistTimeout.seconds)),
         ]
         if !socketIsConnected {
-            timeouts.append((TCP_CONNECTIONTIMEOUT, "TCP_CONNECTIONTIMEOUT", opts.connectionTimeout))
+            timeouts.append(
+                (TCP_CONNECTIONTIMEOUT, "TCP_CONNECTIONTIMEOUT", UInt32(clamping: opts.connectionTimeout.seconds))
+            )
         }
         for timeout in timeouts where timeout.seconds != 0 {
             do {
@@ -2719,6 +2753,10 @@ extension SystemSocket {
             )
         case .unix(let path):
             return try connectSocket(toPath: path)
+        #if NETWORK_PRIVATE && !NETWORK_DRIVERKIT
+        case .vm(let vm):
+            return try connectSocket(toVM: vm)
+        #endif
         default:
             throw NetworkError.posix(EAFNOSUPPORT)
         }

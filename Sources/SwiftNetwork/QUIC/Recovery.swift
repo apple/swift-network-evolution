@@ -973,7 +973,8 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         connection: QUICConnection
     ) {
         let now = connection.now
-        while let packet = packets.popFirst() {
+        while !packets.isEmpty {
+            let packet = packets.removeFirst()
             let time = packet.pacedSendTime ?? now
             recordSentPacket(packet, time: time, connection: connection)
         }
@@ -985,8 +986,8 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         into collected: inout NetworkUniqueDeque<SentPacketRecord>
     ) -> Bool {
         let hadPackets = !packets.isEmpty
-        while let packet = packets.popFirst() {
-            collected.append(packet)
+        while !packets.isEmpty {
+            collected.append(packets.removeFirst())
         }
         return hadPackets
     }
@@ -1023,7 +1024,8 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         in eventContext: inout NetworkContext.EventContext
     ) {
         let now = connection.now
-        while let packet = sentPackets.popFirst() {
+        while !sentPackets.isEmpty {
+            let packet = sentPackets.removeFirst()
             let time = packet.pacedSendTime ?? now
             recordSentPacket(packet, time: time, connection: connection)
         }
@@ -1463,6 +1465,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         path.recoveryState.PTOCount = 0
         firstPTOTimestamp = nil
         log.datapath("PTO count reset to 0")
+        connection?.noteProbeTimeoutCountReset(on: &path)
     }
 
     mutating func sendPTO(
@@ -1618,6 +1621,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         }
         path.recoveryState.PTOCount += 1
         connection.stats.increment(.probeTimeOuts)
+        connection.noteProbeTimeoutCountChanged(on: &path)
 
         #if QlogOutput
         if let qLog = connection.qLog {
@@ -2054,13 +2058,14 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             connection.holdStateIfCurrent(ackedPath)
         }
         removeLostPackets(now: timeNow, connection: connection)
+        connection.checkFallbackRTT()
 
         // Any work/frames to send triggered by receiving this ACK is scheduled
         // in pendingItems and will be sent as part after inboundStopping
 
         if peerCompletedValidation(connection: connection) {
             _ = connection.withPath(ackedPathID) { (ackedPath: inout QUICPath) in
-                ackedPath.recoveryState.PTOCount = 0
+                resetPTOCount(path: &ackedPath)
             }
             firstPTOTimestamp = nil
         }

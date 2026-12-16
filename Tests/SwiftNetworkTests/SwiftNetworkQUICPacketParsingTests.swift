@@ -257,64 +257,186 @@ final class SwiftNetworkQUICPacketParsingTests: NetTestCase {
         XCTAssertEqual(server.instance.state, .versionSent)
     }
 
+    // How the second client Initial is addressed. The first one always goes to the client's
+    // original DCID.
+    private enum LaterInitialAddressing {
+        case originalDCID
+        case serverSCID
+        case unknownDCID
+        case differentSCID
+    }
+
+    // Sends a first Initial, then a second one addressed as `addressing` describes. Both use keys
+    // derived from the original DCID. Returns the largest Initial packet number the server accepted.
+    private func largestInitialTakenAfterSecondInitial(
+        _ addressing: LaterInitialAddressing
+    ) throws -> PacketNumber? {
+        let harness = QUICTestHarness()
+        let server = try attachIdleServer(harness)
+        defer {
+            harness.onContext {
+                server.harness.stop()
+                server.harness.teardown()
+                harness.storage.releaseHeldInstances()
+            }
+        }
+
+        let originalDCID = QUICConnectionID(8)
+        let clientSCID = QUICConnectionID(8)
+        var receivedBefore = server.instance.stats.connectionStatistics[.rxPackets] ?? 0
+        injectClientInitial(
+            datagramSize: Constants.minimumInitialDatagramSize,
+            destinationConnectionID: originalDCID,
+            sourceConnectionID: clientSCID,
+            harness
+        )
+        harness.wait(
+            until: { (server.instance.stats.connectionStatistics[.rxPackets] ?? 0) > receivedBefore },
+            timeout: 5.0,
+            "the server to receive the first Initial"
+        )
+        XCTAssertEqual(server.instance.state, .initialProcessed)
+
+        var serverSCID: QUICConnectionID?
+        harness.onContext { serverSCID = server.instance.localCIDs.managedConnectionIDs.first?.connectionID }
+        let serverCID = try XCTUnwrap(serverSCID)
+        let (destinationConnectionID, sourceConnectionID): (QUICConnectionID, QUICConnectionID) =
+            switch addressing {
+            case .originalDCID: (originalDCID, clientSCID)
+            case .serverSCID: (serverCID, clientSCID)
+            case .unknownDCID: (QUICConnectionID(8), clientSCID)
+            case .differentSCID: (originalDCID, QUICConnectionID(8))
+            }
+
+        receivedBefore = server.instance.stats.connectionStatistics[.rxPackets] ?? 0
+        injectClientInitial(
+            datagramSize: Constants.minimumInitialDatagramSize,
+            destinationConnectionID: destinationConnectionID,
+            sourceConnectionID: sourceConnectionID,
+            keysConnectionID: originalDCID,
+            packetNumber: 1,
+            harness
+        )
+        harness.wait(
+            until: { (server.instance.stats.connectionStatistics[.rxPackets] ?? 0) > receivedBefore },
+            timeout: 5.0,
+            "the server to receive the second Initial"
+        )
+        XCTAssertNil(server.instance.closeError, "A discarded Initial must not close the connection")
+        XCTAssertEqual(server.instance.state, .initialProcessed)
+
+        var largest: PacketNumber?
+        harness.onContext {
+            largest = server.instance.withAckState { $0.getLargestReceivedPacketNumber(packetNumberSpace: .initial) }
+        }
+        return largest
+    }
+
+    // A large ClientHello spans several Initials, all sent to the original DCID.
+    func testLaterInitialToOriginalDCIDIsTaken() throws {
+        XCTAssertEqual(try largestInitialTakenAfterSecondInitial(.originalDCID), PacketNumber(1))
+    }
+
+    // After receiving the server's Initial, the client sends to the server's SCID.
+    func testLaterInitialToServerSCIDIsTaken() throws {
+        XCTAssertEqual(try largestInitialTakenAfterSecondInitial(.serverSCID), PacketNumber(1))
+    }
+
+    func testLaterInitialToUnknownDCIDIsDiscarded() throws {
+        XCTAssertEqual(try largestInitialTakenAfterSecondInitial(.unknownDCID), PacketNumber(0))
+    }
+
+    // RFC 9000, Section 7.2: "if subsequent Initial packets include a different Source Connection ID,
+    // they MUST be discarded."
+    func testLaterInitialWithDifferentSCIDIsDiscarded() throws {
+        XCTAssertEqual(try largestInitialTakenAfterSecondInitial(.differentSCID), PacketNumber(0))
+    }
+
+    // Without a Retry, the client keeps using its original DCID until it receives the server's
+    // Initial, so the server must report that DCID for routing along with its own CIDs.
+    func testOriginalDCIDIsReportedForRouting() throws {
+        let harness = QUICTestHarness()
+        let server = try attachIdleServer(harness)
+        defer {
+            harness.onContext {
+                server.harness.stop()
+                server.harness.teardown()
+                harness.storage.releaseHeldInstances()
+            }
+        }
+
+        let originalDCID = QUICConnectionID(8)
+        let receivedBefore = server.instance.stats.connectionStatistics[.rxPackets] ?? 0
+        injectClientInitial(
+            datagramSize: Constants.minimumInitialDatagramSize,
+            destinationConnectionID: originalDCID,
+            harness
+        )
+        harness.wait(
+            until: { (server.instance.stats.connectionStatistics[.rxPackets] ?? 0) > receivedBefore },
+            timeout: 5.0,
+            "the server to receive the Initial"
+        )
+
+        harness.onContext {
+            let routed = server.instance.localConnectionIDsForRouting
+            XCTAssertTrue(routed.contains(originalDCID), "The original DCID should be routed to the server")
+            for localCID in server.instance.localCIDs.managedConnectionIDs {
+                XCTAssertTrue(routed.contains(localCID.connectionID))
+            }
+            XCTAssertFalse(
+                server.instance.localCIDs.managedConnectionIDs.contains { $0.connectionID == originalDCID },
+                "The original DCID has no sequence number, so it must not count as an issued CID"
+            )
+        }
+    }
+
+    // After the handshake is confirmed, the original DCID is no longer reported for routing.
+    func testOriginalDCIDIsNotReportedAfterHandshake() throws {
+        let harness = QUICTestHarness()
+        harness.runQUICTest(
+            afterHandshake: { harness in
+                harness.onContext {
+                    guard let serverInstance = harness.state?.serverInstance else {
+                        XCTFail("Server instance missing after handshake")
+                        return
+                    }
+                    XCTAssertNil(serverInstance.acceptedOriginalDCID)
+                    XCTAssertEqual(
+                        serverInstance.localConnectionIDsForRouting,
+                        serverInstance.localCIDs.managedConnectionIDs.map { $0.connectionID }
+                    )
+                }
+            }
+        )
+    }
+
     /// Delivers a client Initial of `datagramSize` bytes to the server, sealed with Initial keys so that
     /// it decrypts. It carries a PING padded to fill the datagram, so the server has nothing to process.
+    /// The keys are derived from `keysConnectionID` (the client's original DCID), or from
+    /// `destinationConnectionID` when it is nil.
     private func injectClientInitial(
         datagramSize: Int,
         destinationConnectionID: QUICConnectionID = QUICConnectionID(8),
         sourceConnectionID: QUICConnectionID = QUICConnectionID(8),
+        keysConnectionID: QUICConnectionID? = nil,
         packetNumber: Int64 = 0,
         version: QUICVersion = .v1,
         _ harness: QUICTestHarness
     ) {
         harness.onContext {
-            var protector = Protector(
-                isClient: true,
-                destinationCID: destinationConnectionID,
-                logPrefixer: LogPrefixer("[SwiftNetworkQUICPacketParsingTests]")
-            )
-            let tagLength = protector.getTagSize(for: .initial)
-            var packet = Packet(
-                number: PacketNumber(packetNumber),
-                lastAcked: .none,
-                keyState: .initial,
-                destinationConnectionID: destinationConnectionID,
-                sourceConnectionID: sourceConnectionID,
-                version: version
-            )
-            packet.tagLength = tagLength
-
-            var frame = Frame(count: datagramSize)
-            do throws(QUICError) {
-                XCTAssertTrue(frame.claim(fromStart: 0, fromEnd: Int(tagLength)))
-                let lengthBeforeHeader = frame.unclaimedLength
-                var payloadLengthOffset: Int?
-                var truncatedPacketNumberLength = 0
-                try packet.writeHeader(
-                    into: &frame,
-                    lastAcked: .none,
-                    token: [],
-                    payloadLengthOffset: &payloadLengthOffset,
-                    truncatedPacketNumberLength: &truncatedPacketNumberLength
+            guard
+                let frame = sealTestInitialPacket(
+                    isClient: true,
+                    keyDCID: keysConnectionID ?? destinationConnectionID,
+                    destinationConnectionID: destinationConnectionID,
+                    sourceConnectionID: sourceConnectionID,
+                    packetNumber: packetNumber,
+                    version: version,
+                    payload: [0x01],
+                    datagramSize: datagramSize
                 )
-                // A PING, then PADDING to the end of the datagram.
-                let body = [0x01] + [UInt8](repeating: 0x00, count: frame.unclaimedLength - 1)
-                let result = Serializer.serialize(&frame, claim: true) { write throws(SerializationError) in
-                    try write.buffer(body)
-                }
-                guard case .success = result, let payloadLengthOffset else {
-                    XCTFail("Failed to write the Initial")
-                    frame.finalize(success: false)
-                    return
-                }
-                XCTAssertTrue(frame.unclaim(fromStart: lengthBeforeHeader, fromEnd: Int(tagLength)))
-                packet.payloadLength = UInt16(datagramSize - Int(packet.headerLength))
-                try packet.updateLongHeaderPayloadLength(frame: &frame, payloadLengthOffset: payloadLengthOffset)
-                XCTAssertEqual(packet.totalLength, datagramSize)
-                try protector.seal(&packet, frame: &frame)
-            } catch {
-                XCTFail("Failed to seal the Initial: \(error.info.description)")
-                frame.finalize(success: false)
+            else {
                 return
             }
             BridgeDatagramProtocol.BridgeInstance.injectDatagram(frame, to: harness.serverPort)
@@ -506,6 +628,14 @@ final class SwiftNetworkQUICPacketParsingTests: NetTestCase {
         runLocalCloseTest(payload: payload, expectedCode: .frameEncodingError)
     }
 
+    // RFC 9000, Section 19.15: a Retire Prior To greater than the Sequence Number is a FRAME_ENCODING_ERROR.
+    func testNewConnectionIDRetiringAboveItsSequenceClosesWithFrameEncodingError() {
+        let payload: [UInt8] =
+            [0x18, 0x01, 0x02, 0x04, 0xAA, 0xAA, 0xAA, 0xAA]
+            + [UInt8](repeating: 0xBB, count: QUICStatelessResetToken.size)
+        runLocalCloseTest(payload: payload, expectedCode: .frameEncodingError)
+    }
+
     // RFC 9000, Section 19.7: "A client MUST treat receipt of a NEW_TOKEN frame with an empty Token
     // field as a connection error of type FRAME_ENCODING_ERROR."
     func testEmptyNewTokenClosesWithFrameEncodingError() {
@@ -586,55 +716,11 @@ final class SwiftNetworkQUICPacketParsingTests: NetTestCase {
     /// that it authenticates and reaches frame parsing, which nothing the stack sends itself can.
     private func injectAuthenticatedPacket(payload: [UInt8], fromClient: Bool, _ harness: QUICTestHarness) {
         harness.onContext {
-            guard
-                let sender = fromClient ? harness.state?.clientInstance : harness.state?.serverInstance,
-                let destinationConnectionID = sender.withCurrentPath({ (path: inout QUICPath) in path.dcid }) ?? nil
-            else {
+            guard let sender = fromClient ? harness.state?.clientInstance : harness.state?.serverInstance else {
                 XCTFail("Sender is missing after the handshake")
                 return
             }
-            let keyState = sender.keyState
-            let lastAcked = sender.largestAckedPacketNumber(space: .applicationData)
-            let tagLength = sender.protector.getTagSize(for: keyState)
-            var packet = Packet(
-                number: sender.protector.getPacketNumber(for: .applicationData),
-                lastAcked: lastAcked,
-                keyState: keyState,
-                destinationConnectionID: destinationConnectionID
-            )
-            packet.tagLength = tagLength
-
-            // Leading PADDING guarantees the bytes header protection samples, however short `payload` is.
-            let body = [UInt8](repeating: 0x00, count: 4) + payload
-            var frame = Frame(count: body.count + 64)
-            let lengthBeforeHeader = frame.unclaimedLength
-            do throws(QUICError) {
-                var payloadLengthOffset: Int?
-                var truncatedPacketNumberLength = 0
-                try packet.writeHeader(
-                    into: &frame,
-                    lastAcked: lastAcked,
-                    payloadLengthOffset: &payloadLengthOffset,
-                    truncatedPacketNumberLength: &truncatedPacketNumberLength
-                )
-                let result = Serializer.serialize(&frame, claim: true) { write throws(SerializationError) in
-                    try write.buffer(body)
-                }
-                guard case .success = result else {
-                    XCTFail("Failed to write the payload")
-                    frame.finalize(success: false)
-                    return
-                }
-                let writtenLength = lengthBeforeHeader - frame.unclaimedLength
-                XCTAssertTrue(frame.unclaim(fromStart: writtenLength))
-                packet.payloadLength = UInt16(writtenLength + Int(tagLength) - Int(packet.headerLength))
-                XCTAssertTrue(frame.claim(fromStart: 0, fromEnd: frame.unclaimedLength - packet.totalLength))
-                try sender.protector.seal(&packet, frame: &frame)
-            } catch {
-                XCTFail("Failed to seal the packet: \(error.info.description)")
-                frame.finalize(success: false)
-                return
-            }
+            guard let frame = sender.sealTestOneRTTPacket(payload: payload) else { return }
             BridgeDatagramProtocol.BridgeInstance.injectDatagram(
                 frame,
                 to: fromClient ? harness.serverPort : harness.clientPort
@@ -657,81 +743,26 @@ final class SwiftNetworkQUICPacketParsingTests: NetTestCase {
         var result: IdleServer?
 
         harness.onContext {
-            var serverParameters = Parameters(context: harness.context)
-            serverParameters.isServer = true
-
-            var (serverQUICStreamListener, _, serverQUICMultipath) = harness.storage.createTestQUICInstance()
-            guard let serverInstance = harness.storage.quicInstance(for: serverQUICStreamListener.base) else {
-                XCTFail("Failed to create the server QUIC instance")
-                return
-            }
-
             let serverOptions = QUICProtocol.options()
-            harness.updateQUICOptions(serverOptions, server: true)
             if retry {
                 serverOptions.modifyConnectionOptions { $0.retry = true }
             }
-            serverOptions.setLogID(
-                prefix: "L",
-                parent: "1",
-                protocolLogIDNumber: 1
-            )
-            serverOptions.setProtocolInstance(serverQUICStreamListener.identifier)
-            serverParameters.defaultStack.transport = .quic(serverOptions)
-
-            let serverBridge = harness.storage.createTestBridgeDatagramInstance()
-            let serverBridgeOptions = BridgeDatagramProtocol.options()
-            serverBridgeOptions.setProtocolInstance(serverBridge.identifier)
-            serverBridgeOptions.observeFrameHandler = observeFrameHandler
-            serverParameters.defaultStack.link = .custom(serverBridgeOptions)
-
-            var serverPath = PathProperties(parameters: serverParameters)
-            serverPath.effectiveMTU = 1500
-
-            let (serverFlowHarness, serverHarnessLinkage) = harness.storage.createNewStreamFlowHarness(
-                identifier: "Server",
-                local: harness.serverEndpoint,
-                remote: harness.clientEndpoint,
-                parameters: serverParameters,
-                path: serverPath,
-                context: harness.context
-            )
-
-            do {
-                // Attach from the upper linkage so both directions are bound.
-                try serverHarnessLinkage.invokeAttachLowerProtocol(
-                    serverQUICStreamListener,
-                    remote: harness.clientEndpoint,
-                    local: harness.serverEndpoint,
-                    parameters: serverParameters,
-                    path: serverPath
+            guard
+                let server = harness.attachEndpoint(
+                    isServer: true,
+                    options: serverOptions,
+                    observeFrameHandler: observeFrameHandler
                 )
-            } catch {
-                XCTFail("Failed to attach the server harness to QUIC: \(error)")
+            else {
                 return
             }
-
-            do {
-                try serverQUICMultipath.invokeAttachLowerProtocolForNewPath(
-                    serverBridge,
-                    remote: harness.clientEndpoint,
-                    local: harness.serverEndpoint,
-                    parameters: serverParameters,
-                    path: serverPath
-                )
-            } catch {
-                XCTFail("Failed to attach QUIC server to datagram bridge: \(error)")
-                return
-            }
-
-            result = IdleServer(instance: serverInstance, harness: serverFlowHarness)
+            result = IdleServer(instance: server.instance, harness: server.flow)
 
             // Begin listening, exactly as `quicHandshake` does before the
             // client sends anything. A server-side connect only activates
             // the receive path; it does not initiate a handshake, so the
             // connection stays in `.idle`.
-            serverFlowHarness.start()
-
+            server.flow.start()
         }
 
         guard let result else {

@@ -90,6 +90,11 @@ public struct AddressEndpoint: EndpointProtocol, EndpointCommonProtocol, Sendabl
             self.interface = interface
         }
 
+        // If link local set the scope
+        if case .v6 = self.type, address.isScopeEmbedded, let interface = self.interface {
+            self.scope = UInt32(clamping: interface.index)
+        }
+
         self.ethernetAddress = ethernetAddress
     }
 
@@ -107,6 +112,14 @@ public struct AddressEndpoint: EndpointProtocol, EndpointCommonProtocol, Sendabl
         self.type = .unix(path)
         self.interface = nil
     }
+
+    /// Whether this is a VM socket address, which has no `AddressFamily`.
+    #if NETWORK_PRIVATE
+    var isVSock: Bool {
+        if case .vm = type { return true }
+        return false
+    }
+    #endif
 
     var addressFamily: AddressFamily? {
         switch type {

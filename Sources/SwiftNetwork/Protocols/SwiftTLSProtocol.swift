@@ -100,6 +100,7 @@ public struct SwiftTLSProtocol: NetworkProtocol {
             var sessionState: [UInt8]?
             var newSessionTicketRequestCount: UInt8 = 0
             var clientAuthRequired: Bool = false
+            var keyExchangeGroup: UInt16 = SwiftTLSOptions.KeyExchangeGroup.x25519.rawValue
             var externalPSKIdentity: [UInt8]?
             var externalPSKData: [UInt8]?
         }
@@ -116,6 +117,8 @@ public struct SwiftTLSProtocol: NetworkProtocol {
                 tlsOptions.sessionState = _tlsOptions.sessionState
                 tlsOptions.newSessionTicketRequestCount = _tlsOptions.newSessionTicketRequestCount
                 tlsOptions.clientAuthRequired = _tlsOptions.clientAuthRequired
+                tlsOptions.keyExchangeGroup =
+                    SwiftTLSOptions.KeyExchangeGroup(rawValue: _tlsOptions.keyExchangeGroup) ?? .x25519
                 #if IMPORT_SWIFTTLS
                 if let externalPSKIdentity = _tlsOptions.externalPSKIdentity,
                     let externalPSKData = _tlsOptions.externalPSKData
@@ -138,6 +141,7 @@ public struct SwiftTLSProtocol: NetworkProtocol {
                 _tlsOptions.sessionState = newValue.sessionState
                 _tlsOptions.newSessionTicketRequestCount = newValue.newSessionTicketRequestCount
                 _tlsOptions.clientAuthRequired = newValue.clientAuthRequired
+                _tlsOptions.keyExchangeGroup = newValue.keyExchangeGroup.rawValue
             }
         }
 

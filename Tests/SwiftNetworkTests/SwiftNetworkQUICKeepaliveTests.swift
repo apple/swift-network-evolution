@@ -80,7 +80,7 @@ final class SwiftNetworkQUICKeepaliveTests: NetTestCase {
 
                     if let metadata: ProtocolMetadata<QUICProtocol> = harness.state?.clientHarness.getMetadata() {
                         // Add keep-alive for 1 second intervals
-                        metadata.connectionMetadata?.setKeepalive(keepAlive: 1)
+                        metadata.connectionMetadata?.setKeepalive(keepAlive: .seconds(1))
                     }
                 }
 
@@ -115,7 +115,7 @@ final class SwiftNetworkQUICKeepaliveTests: NetTestCase {
 
                     if let metadata: ProtocolMetadata<QUICProtocol> = harness.state?.clientHarness.getMetadata() {
                         // Add keep-alive for 1 second intervals
-                        metadata.connectionMetadata?.setKeepalive(keepAlive: 1)
+                        metadata.connectionMetadata?.setKeepalive(keepAlive: .seconds(1))
                     }
                 }
 

@@ -61,6 +61,14 @@ public protocol LowerProtocolHandler<UpperProtocol>: ~Copyable, ProtocolInstance
         in eventContext: inout NetworkContext.EventContext
     ) throws(NetworkError)
 
+    /// Hands this protocol to another protocol above it, in place of `instance`, which the owner of the stack is
+    /// replacing. Nothing is set up or torn down: the protocol stays as connected as it was, and only what it
+    /// reports to changes. A protocol that can't have its upper protocol replaced throws `ENOTSUP`.
+    mutating func replaceUpperProtocol(
+        _ upperProtocol: UpperProtocol,
+        replacing instance: InstanceIdentifier
+    ) throws(NetworkError)
+
     mutating func connect(for instance: InstanceIdentifier, in eventContext: inout NetworkContext.EventContext)
     mutating func disconnect(
         error: NetworkError?,

@@ -753,13 +753,13 @@ public struct TCP: StreamProtocol, Sendable {
     private var noPush: Bool?
     private var noOptions: Bool?
     private var keepaliveEnabled: Bool?
-    private var keepaliveIdleTime: UInt32?
-    private var keepaliveInterval: UInt32?
+    private var keepaliveIdleTime: NetworkDuration?
+    private var keepaliveInterval: NetworkDuration?
     private var keepaliveCount: UInt32?
     private var maximumSegmentSize: UInt32?
-    private var connectionTimeout: UInt32?
-    private var persistTimeout: UInt32?
-    private var retransmitConnectionDropTime: UInt32?
+    private var connectionTimeout: NetworkDuration?
+    private var persistTimeout: NetworkDuration?
+    private var retransmitConnectionDropTime: NetworkDuration?
     private var retransmitFinDrop: Bool?
     private var disableAckStretching: Bool?
     private var disableECN: Bool?
@@ -848,20 +848,20 @@ public struct TCP: StreamProtocol, Sendable {
     public func keepalive(idleTimeInSeconds: UInt32, count: UInt32, intervalInSeconds: UInt32) -> Self {
         var mutableSelf = self
         mutableSelf.keepaliveEnabled = true
-        mutableSelf.keepaliveIdleTime = idleTimeInSeconds
-        mutableSelf.keepaliveInterval = intervalInSeconds
+        mutableSelf.keepaliveIdleTime = .seconds(idleTimeInSeconds)
+        mutableSelf.keepaliveInterval = .seconds(intervalInSeconds)
         mutableSelf.keepaliveCount = count
         return mutableSelf
     }
 
     /// Enable TCP keepalives.
     ///
-    /// - Parameter idleTime: The number of seconds of idleness to wait before keepalive
-    ///		  probes are sent by TCP (`TCP_KEEPALIVE`).
+    /// - Parameter idleTime: The idle time to wait before keepalive
+    ///		  probes are sent by TCP (`TCP_KEEPALIVE`), in whole seconds.
     /// - Parameter count: The number of keepalive probes to send before terminating.
-    /// - Parameter interval: The number of seconds of to wait before resending TCP
-    ///		   keepalive probes (`TCP_KEEPINTVL`).
-    public func keepalive(idleTime: UInt32, count: UInt32, interval: UInt32) -> Self {
+    /// - Parameter interval: The time to wait before resending TCP
+    ///		   keepalive probes (`TCP_KEEPINTVL`), in whole seconds.
+    public func keepalive(idleTime: NetworkDuration, count: UInt32, interval: NetworkDuration) -> Self {
         var mutableSelf = self
         mutableSelf.keepaliveEnabled = true
         mutableSelf.keepaliveIdleTime = idleTime
@@ -876,13 +876,13 @@ public struct TCP: StreamProtocol, Sendable {
         return mutableSelf
     }
 
-    public func keepaliveIdle(_ val: UInt32) -> Self {
+    public func keepaliveIdle(_ val: NetworkDuration) -> Self {
         var mutableSelf = self
         mutableSelf.keepaliveIdleTime = val
         return mutableSelf
     }
 
-    public func keepaliveInterval(_ val: UInt32) -> Self {
+    public func keepaliveInterval(_ val: NetworkDuration) -> Self {
         var mutableSelf = self
         mutableSelf.keepaliveInterval = val
         return mutableSelf
@@ -901,11 +901,11 @@ public struct TCP: StreamProtocol, Sendable {
 
     /// Set the timeout for TCP connection establishment.
     ///
-    /// A timeout for TCP connection establishment, in seconds.
+    /// A timeout for TCP connection establishment, in whole seconds.
     /// (`TCP_CONNECTIONTIMEOUT`).
     ///
-    /// - Parameter timeout: The connection establishment timeout, in seconds.
-    public func connectionTimeout(_ timeout: UInt32) -> Self {
+    /// - Parameter timeout: The connection establishment timeout.
+    public func connectionTimeout(_ timeout: NetworkDuration) -> Self {
         var mutableSelf = self
         mutableSelf.connectionTimeout = timeout
         return mutableSelf
@@ -913,11 +913,11 @@ public struct TCP: StreamProtocol, Sendable {
 
     /// Set the TCP persist timeout.
     ///
-    /// The TCP persist timeout, in seconds (`PERSIST_TIMEOUT`).
+    /// The TCP persist timeout, in whole seconds (`PERSIST_TIMEOUT`).
     /// See RFC 6429.
     ///
-    /// - Parameter timeout: The persist timeout, in seconds.
-    public func persistTimeout(_ timeout: UInt32) -> Self {
+    /// - Parameter timeout: The persist timeout.
+    public func persistTimeout(_ timeout: NetworkDuration) -> Self {
         var mutableSelf = self
         mutableSelf.persistTimeout = timeout
         return mutableSelf
@@ -925,11 +925,11 @@ public struct TCP: StreamProtocol, Sendable {
 
     /// Set the TCP retransmission attempt timeout.
     ///
-    /// A timeout for TCP retransmission attempts, in seconds
+    /// A timeout for TCP retransmission attempts, in whole seconds
     /// (`TCP_RXT_CONNDROPTIME`).
     ///
-    /// - Parameter timeout: The retransmission attempt timeout, in seconds.
-    public func retransmitConnectionDropTime(_ timeout: UInt32) -> Self {
+    /// - Parameter timeout: The retransmission attempt timeout.
+    public func retransmitConnectionDropTime(_ timeout: NetworkDuration) -> Self {
         var mutableSelf = self
         mutableSelf.retransmitConnectionDropTime = timeout
         return mutableSelf
@@ -1174,9 +1174,9 @@ public struct QUIC: MultiplexProtocol, @unchecked Sendable {
     private var alpn: [String]
     private var trustedRawPublicKeyCertificates: [[UInt8]]?
     private var rawPrivateKey: [UInt8]?
-    private var idleTimeout: Int?
-    private var maxPTODuration: Int?
-    private var pathRecoveryTimeout: Int?
+    private var idleTimeout: NetworkDuration?
+    private var maxPTODuration: NetworkDuration?
+    private var pathRecoveryTimeout: NetworkDuration?
     private var maxUDPPayloadSize: Int?
     private var initialMaxData: Int?
     private var initialMaxStreamDataBidirectionalRemote: Int?
@@ -1201,9 +1201,9 @@ public struct QUIC: MultiplexProtocol, @unchecked Sendable {
             tlsOptions.trustedRawPublicKeyCertificates = trustedRawPublicKeyCertificates
         }
         if let rawPrivateKey { tlsOptions.rawPrivateKey = rawPrivateKey }
-        if let idleTimeout { connectionOptions.idleTimeout = .milliseconds(idleTimeout) }
-        if let maxPTODuration { connectionOptions.maxPTODuration = .milliseconds(maxPTODuration) }
-        if let pathRecoveryTimeout { connectionOptions.pathRecoveryTimeout = .milliseconds(pathRecoveryTimeout) }
+        if let idleTimeout { connectionOptions.idleTimeout = idleTimeout }
+        if let maxPTODuration { connectionOptions.maxPTODuration = maxPTODuration }
+        if let pathRecoveryTimeout { connectionOptions.pathRecoveryTimeout = pathRecoveryTimeout }
         if let maxUDPPayloadSize { connectionOptions.maxUDPPayloadSize = UInt16(maxUDPPayloadSize) }
         if let initialMaxData { connectionOptions.initialMaxData = UInt64(initialMaxData) }
         if let initialMaxStreamDataBidirectionalRemote {
@@ -1260,39 +1260,38 @@ public struct QUIC: MultiplexProtocol, @unchecked Sendable {
         defaultProtocolStack.transport = .quic(self.options)
     }
 
-    /// Set the idle timeout for the QUIC connection, in milliseconds.
+    /// Set the idle timeout for the QUIC connection.
     ///
     /// If no packets are sent or received within this timeout,
     /// the QUIC connection will be closed.
     ///
-    /// - Parameter timeout: The idle timeout, in milliseconds.
-    public func idleTimeout(_ timeout: Int) -> Self {
+    /// - Parameter timeout: The idle timeout.
+    public func idleTimeout(_ timeout: NetworkDuration) -> Self {
         var mutableSelf = self
         mutableSelf.idleTimeout = timeout
         return mutableSelf
     }
 
-    /// Set how long the QUIC connection may stay in probe timeout (PTO) recovery,
-    /// in milliseconds.
+    /// Set how long the QUIC connection may stay in probe timeout (PTO) recovery.
     ///
     /// If the peer does not acknowledge any of the probes the connection sends
     /// for this long, the QUIC connection will be closed with `ETIMEDOUT`.
     /// The default is 20 seconds; use a shorter limit to give up on an unresponsive peer sooner.
     ///
-    /// - Parameter duration: The longest time to stay in PTO recovery, in milliseconds,
-    ///   or 0 to disable the limit.
-    public func maxPTODuration(_ duration: Int) -> Self {
+    /// - Parameter duration: The longest time to stay in PTO recovery,
+    ///   or `.zero` to disable the limit.
+    public func maxPTODuration(_ duration: NetworkDuration) -> Self {
         var mutableSelf = self
         mutableSelf.maxPTODuration = duration
         return mutableSelf
     }
 
-    /// Set how long a QUIC client may wait for a usable path while it has data to send, in milliseconds.
+    /// Set how long a QUIC client may wait for a usable path while it has data to send.
     ///
     /// If no usable path comes back within this time, the QUIC connection will be closed with `ETIMEDOUT`.
     ///
-    /// - Parameter timeout: The path recovery timeout, in milliseconds, or 0 to disable it.
-    public func pathRecoveryTimeout(_ timeout: Int) -> Self {
+    /// - Parameter timeout: The path recovery timeout, or `.zero` to disable it.
+    public func pathRecoveryTimeout(_ timeout: NetworkDuration) -> Self {
         var mutableSelf = self
         mutableSelf.pathRecoveryTimeout = timeout
         return mutableSelf
