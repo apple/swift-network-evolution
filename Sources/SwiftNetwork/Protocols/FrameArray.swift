@@ -290,63 +290,77 @@ public struct FrameArray: ~Copyable {
         _claim(fromStart: fromStart, existingLength: self.unclaimedLength, removeClaimedFrames: removeClaimedFrames)
     }
 
+    /// Removes and returns the leading frames holding up to `maximumByteCount` bytes, splitting the frame that
+    /// crosses the limit.
+    ///
+    /// The work is proportional to the frames returned, not to the frames held, so draining a little from a
+    /// long array stays cheap.
     public mutating func drainArray(maximumByteCount: Int) -> FrameArray {
-        guard unclaimedLength > maximumByteCount else {
-            // Handle case where the entire array is consumed
+        // Count the whole frames that fit. When they reach the end, or only empty frames follow them, the
+        // whole array is returned.
+        let count = frames.count
+        var wholeFrameCount = 0
+        var wholeFrameBytes = 0
+        while wholeFrameCount < count, wholeFrameBytes < maximumByteCount {
+            let frameLength = frames[wholeFrameCount].unclaimedLength
+            guard wholeFrameBytes + frameLength <= maximumByteCount else { break }
+            wholeFrameBytes += frameLength
+            wholeFrameCount &+= 1
+        }
+        var trailingIndex = wholeFrameCount
+        if wholeFrameBytes == maximumByteCount {
+            while trailingIndex < count, frames[trailingIndex].unclaimedLength == 0 {
+                trailingIndex &+= 1
+            }
+        }
+        if trailingIndex == count {
             let returnArray = self
             self = FrameArray()
             return returnArray
         }
 
-        var returnArray = FrameArray()
-        var returnByteCount = 0
-
-        while returnByteCount < maximumByteCount, !isEmpty {
+        var returnArray = FrameArray(capacity: wholeFrameCount + 1)
+        for _ in 0..<wholeFrameCount {
+            returnArray.add(frame: frames.removeFirst())
+        }
+        // The first frame left crosses the limit unless the whole frames filled it exactly, so split it.
+        if wholeFrameBytes < maximumByteCount {
             let firstFrameLength = frames[0].unclaimedLength
+            let partialBytesToReturn = maximumByteCount - wholeFrameBytes
+            let partialBytesToKeep = firstFrameLength - partialBytesToReturn
 
-            if returnByteCount + firstFrameLength <= maximumByteCount {
-                returnByteCount += firstFrameLength
-                let firstFrame = frames.remove(at: 0)
-                returnArray.add(frame: firstFrame)
+            // The new split frame should allocate the smaller of the two sizes to avoid large allocations
+            if partialBytesToReturn < partialBytesToKeep {
+                // In this case, the new split frame is the one we return
+                var splitFrame = Frame(count: partialBytesToReturn)
+                let bytesCopied = frames[0].copyInto(&splitFrame, length: partialBytesToReturn)
+                precondition(bytesCopied == partialBytesToReturn)
+
+                // Claim from the start of the original frame
+                let claimed = frames[0].claim(fromStart: partialBytesToReturn)
+                precondition(claimed)
+
+                // Return the new frame
+                returnArray.add(frame: splitFrame)
             } else {
-                // Split the frame
-                let partialBytesToReturn = maximumByteCount - returnByteCount
-                let partialBytesToKeep = firstFrameLength - partialBytesToReturn
+                // In this case, the new split frame is the one we keep
+                var splitFrame = Frame(count: partialBytesToKeep)
+                let bytesCopied = frames[0].copyInto(
+                    &splitFrame,
+                    fromOffset: partialBytesToReturn,
+                    length: partialBytesToKeep
+                )
+                precondition(bytesCopied == partialBytesToKeep)
 
-                // The new split frame should allocate the smaller of the two sizes to avoid large allocations
-                if partialBytesToReturn < partialBytesToKeep {
-                    // In this case, the new split frame is the one we return
-                    var splitFrame = Frame(count: partialBytesToReturn)
-                    let bytesCopied = frames[0].copyInto(&splitFrame, length: partialBytesToReturn)
-                    precondition(bytesCopied == partialBytesToReturn)
+                // Claim from the end of the original frame
+                let claimed = frames[0].claim(fromStart: 0, fromEnd: partialBytesToKeep)
+                precondition(claimed)
 
-                    // Claim from the start of the original frame
-                    let claimed = frames[0].claim(fromStart: partialBytesToReturn)
-                    precondition(claimed)
+                // Swap the new frame with the original frame
+                swap(&splitFrame, &frames[0])
 
-                    // Return the new frame
-                    returnArray.add(frame: splitFrame)
-                } else {
-                    // In this case, the new split frame is the one we keep
-                    var splitFrame = Frame(count: partialBytesToKeep)
-                    let bytesCopied = frames[0].copyInto(
-                        &splitFrame,
-                        fromOffset: partialBytesToReturn,
-                        length: partialBytesToKeep
-                    )
-                    precondition(bytesCopied == partialBytesToKeep)
-
-                    // Claim from the end of the original frame
-                    let claimed = frames[0].claim(fromStart: 0, fromEnd: partialBytesToKeep)
-                    precondition(claimed)
-
-                    // Swap the new frame with the original frame
-                    swap(&splitFrame, &frames[0])
-
-                    // Return the split frame (which is really the original frame now)
-                    returnArray.add(frame: splitFrame)
-                }
-                break
+                // Return the split frame (which is really the original frame now)
+                returnArray.add(frame: splitFrame)
             }
         }
         return returnArray
@@ -369,6 +383,18 @@ public struct FrameArray: ~Copyable {
             return true
         }
         return length
+    }
+
+    /// Whether the frames hold at least `minimum` unclaimed bytes. Stops at the frame that reaches it, so the work
+    /// is proportional to `minimum`, not to the frames held.
+    public func hasUnclaimedLength(atLeast minimum: Int) -> Bool {
+        guard minimum > 0 else { return true }
+        var length = 0
+        iterateImmutableFrames { frame in
+            length += frame.unclaimedLength
+            return length < minimum
+        }
+        return length >= minimum
     }
 
     public var connectionComplete: Bool {

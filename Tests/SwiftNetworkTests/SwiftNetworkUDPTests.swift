@@ -315,6 +315,31 @@ final class SwiftNetworkUDPTests: NetTestCase {
         wait(for: [expectation], timeout: 10.0)
     }
 
+    func testUDPIPv4ChecksumIsComputedWithoutPartialChecksumOffload() {
+        internalTestUDPChecksumFlags(
+            localEndpoint: Endpoint(address: IPv4Address(SwiftNetworkUDPTests.localIPv4Address)!, port: 1234),
+            remoteEndpoint: Endpoint(address: IPv4Address(SwiftNetworkUDPTests.remoteIPv4Address)!, port: 2345),
+            fullChecksumOffload: false
+        ) { lowerHarness in
+            let flags = lowerHarness.pendingOutboundPackets.peekFirstFrame { $0.checksumOffloadFlags }
+            XCTAssertEqual(flags, 0, "Without partial checksum offload, the frame must not carry a request for it")
+            XCTAssertEqual(
+                lowerHarness.extractLastOutboundPacket(),
+                SwiftNetworkUDPTests.outputIPv4Packet,
+                "UDP must compute the checksum itself"
+            )
+        }
+    }
+
+    func testFrameThatCannotOffloadRefusesAChecksumRequest() {
+        var frame = Frame(count: 16)
+        XCTAssertFalse(frame.setInternetChecksum(flags: [.partial, .zeroInvert], startOffset: 20, checksumOffset: 26))
+        XCTAssertEqual(frame.checksumOffloadFlags, 0, "A refused request must leave no flags")
+        XCTAssertEqual(frame.checksumStartOffset, 0)
+        XCTAssertEqual(frame.checksumStoreOffset, 0)
+        frame.finalize(success: true)
+    }
+
     func testUDPIPv4FullChecksumOffload() {
         internalTestUDPChecksumFlags(
             localEndpoint: Endpoint(address: IPv4Address(SwiftNetworkUDPTests.localIPv4Address)!, port: 1234),

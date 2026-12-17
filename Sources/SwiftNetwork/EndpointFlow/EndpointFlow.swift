@@ -637,9 +637,7 @@ struct EndpointFlow: ~Copyable {
                 try writeQueuedRequests(to: flow, room: room, in: &eventContext)
 
             case .datagram(let flow):
-                while let writeRequest = writeRequests.popFirst() {
-                    writeSingleFrame(writeRequest, to: flow, in: &eventContext)
-                }
+                writeQueuedDatagrams(to: flow, in: &eventContext)
 
             case .inboundStream, .inboundDatagram:
                 // A multiplexing connection has no data path of its own; the application sends
@@ -668,6 +666,48 @@ struct EndpointFlow: ~Copyable {
     ) {
         let completion = writeRequest.completion
         let success = flow.write(writeRequest.frame, in: &eventContext)
+        deliverToApplication(in: &eventContext) {
+            WriteRequest.runCompletion(completion, error: success ? nil : .posix(ENOBUFS))
+        }
+    }
+
+    /// Hands the stack the queued datagrams it has room for. A datagram it has no room for stays queued until the
+    /// stack reports room again.
+    private mutating func writeQueuedDatagrams(
+        to flow: DatagramEndpointFlowProtocol,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        while !writeRequests.isEmpty {
+            let frames: FrameArray?
+            do throws(NetworkError) {
+                frames = try flow.framesToSend(length: writeRequests[0].frame.unclaimedLength, in: &eventContext)
+            } catch {
+                var writeRequest = writeRequests.removeFirst()
+                let completion = writeRequest.completion
+                writeRequest.frame.finalize(success: false)
+                deliverToApplication(in: &eventContext) {
+                    WriteRequest.runCompletion(completion, error: .posix(ENOBUFS))
+                }
+                continue
+            }
+            guard let frames else {
+                // The lower layer will record `outputRoomAvailable` when there is room again, which
+                // brings us back through the drain loop.
+                return
+            }
+            writeDatagram(writeRequests.removeFirst(), in: frames, to: flow, in: &eventContext)
+        }
+    }
+
+    /// Sends a queued datagram in the frames the stack vended for it.
+    private func writeDatagram(
+        _ writeRequest: consuming WriteRequest,
+        in frames: consuming FrameArray,
+        to flow: DatagramEndpointFlowProtocol,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        let completion = writeRequest.completion
+        let success = flow.send(writeRequest.frame, in: frames, in: &eventContext)
         deliverToApplication(in: &eventContext) {
             WriteRequest.runCompletion(completion, error: success ? nil : .posix(ENOBUFS))
         }
@@ -1308,9 +1348,6 @@ private protocol SingleFrameWriting {
 
 @available(Network 0.1.0, *)
 extension StreamEndpointFlowProtocol: SingleFrameWriting {}
-
-@available(Network 0.1.0, *)
-extension DatagramEndpointFlowProtocol: SingleFrameWriting {}
 
 @available(Network 0.1.0, *)
 extension NetworkUniqueDeque where Element == WriteRequest {

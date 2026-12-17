@@ -312,44 +312,89 @@ final class DatagramEndpointFlowProtocol: EndpointFlowProtocol<BaseDatagramLinka
         }
     }
 
+    /// What became of a datagram the flow was asked to send.
+    enum SendResult {
+        /// The protocol beneath took it.
+        case sent
+        /// The protocol beneath has no room for it now, and tells the flow when it has room again.
+        case noRoom
+        case failed
+    }
+
     /// Writes using an event context the caller already holds.
     ///
     /// Completions run inline while the delivering event holds the state, so they have to use
     /// this rather than `write(_:)`.
     func write(_ datagram: consuming Frame, in eventContext: inout NetworkContext.EventContext) -> Bool {
+        send(datagram, in: &eventContext) == .sent
+    }
+
+    /// Sends a datagram using an event context the caller already holds, saying whether the protocol beneath had room
+    /// for it. The datagram is finalized whatever becomes of it.
+    func send(_ datagram: consuming Frame, in eventContext: inout NetworkContext.EventContext) -> SendResult {
+        let frames: FrameArray?
         do throws(NetworkError) {
-            let length = datagram.unclaimedLength
+            frames = try framesToSend(length: datagram.unclaimedLength, in: &eventContext)
+        } catch {
+            datagram.finalize(success: false)
+            return .failed
+        }
+        guard let frames else {
+            datagram.finalize(success: false)
+            return .noRoom
+        }
+        return send(datagram, in: frames, in: &eventContext) ? .sent : .failed
+    }
+
+    /// The frames the protocol beneath vends to send a datagram of `length` bytes in, or nil when it has no room for
+    /// one now, in which case it tells the flow when it has room again.
+    func framesToSend(
+        length: Int,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> FrameArray? {
+        guard
             let frames = try lower.invokeGetDatagramsToSend(
                 maximumDatagramCount: 1,
                 minimumDatagramSize: length,
                 for: identifier,
                 in: &eventContext
             )
-            guard var frames = frames else {
-                datagram.finalize(success: false)
-                log.error("Failed to get datagram to send")
-                return false
+        else {
+            log.datapath("No room to send a datagram of \(length) bytes")
+            return nil
+        }
+        return frames
+    }
+
+    /// Sends a datagram in the frames `framesToSend(length:in:)` vended for it. The datagram is finalized whatever
+    /// becomes of it.
+    func send(
+        _ datagram: consuming Frame,
+        in frames: consuming FrameArray,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
+        let length = datagram.unclaimedLength
+        frames.iterateMutableFrames { frame in
+            let copiedLength = datagram.copyInto(&frame, length: length)
+            if copiedLength < length {
+                log.error("Failed to copy \(length) bytes, only copied \(copiedLength)")
             }
-            frames.iterateMutableFrames { frame in
-                let copiedLength = datagram.copyInto(&frame, length: length)
-                if copiedLength < length {
-                    log.error("Failed to copy \(length) bytes, only copied \(copiedLength)")
-                }
-                let frameLength = frame.unclaimedLength
-                if frameLength > copiedLength {
-                    _ = frame.collapse(to: copiedLength)
-                }
-                // The frame the stack vended is the one that goes out, so what the datagram carries besides its bytes,
-                // such as its ECN, service class and where it ends a message, has to be put on it
-                if copiedLength == length {
-                    frame.copyValues(from: datagram)
-                    #if !NETWORK_EMBEDDED
-                    frame.inheritMetadata(from: datagram, inheritComplete: true)
-                    #endif
-                }
-                datagram.finalize(success: true)
-                return false
+            let frameLength = frame.unclaimedLength
+            if frameLength > copiedLength {
+                _ = frame.collapse(to: copiedLength)
             }
+            // The frame the stack vended is the one that goes out, so what the datagram carries besides its bytes,
+            // such as its ECN, service class and where it ends a message, has to be put on it
+            if copiedLength == length {
+                frame.copyValues(from: datagram)
+                #if !NETWORK_EMBEDDED
+                frame.inheritMetadata(from: datagram, inheritComplete: true)
+                #endif
+            }
+            datagram.finalize(success: true)
+            return false
+        }
+        do throws(NetworkError) {
             try lower.invokeSendDatagrams(frames, from: identifier, in: &eventContext)
             return true
         } catch {
