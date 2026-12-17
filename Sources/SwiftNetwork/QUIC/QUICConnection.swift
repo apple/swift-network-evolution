@@ -529,7 +529,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     #endif
 
     private var pendOutboundData = false  // Don't immediately process application sends
-    private var ackHeldForBatch = false  // An immediate ACK decided while the application batches
+    private(set) var ackHeldForBatch = false  // An immediate ACK decided while the application batches
 
     // false == IPv6, true == IPv4
     private(set) var initialAddressIsIPv4 = false
@@ -5322,6 +5322,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             // or built here and bundled with other frames.
             if carriesAck {
                 ack.sent(self.now)
+                // The ACK held for the batch is on the wire; the batch's end has nothing left to flush.
+                if ackHeldForBatch, packetNumberSpace == .applicationData {
+                    ackHeldForBatch = false
+                }
             }
 
             #if !NETWORK_EMBEDDED

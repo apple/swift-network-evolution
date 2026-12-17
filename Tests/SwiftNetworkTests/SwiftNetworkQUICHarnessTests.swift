@@ -850,6 +850,54 @@ final class SwiftNetworkQUICHarnessTests: NetTestCase {
             }
         )
     }
+
+    func testAnAckHeldForABatchIsNoLongerHeldOnceTheDelayedAckTimerSendsIt() {
+        let manual = ManualTimeContext(#function)
+        QUICTestHarness(manual: manual).runQUICTest(
+            streamCount: 1,
+            blockSize: 1000,
+            blockCount: 1,
+            sendFIN: false,
+            afterData: { harness in
+                guard let state = harness.state else {
+                    XCTFail("State must be non-nil")
+                    return
+                }
+                let client = state.clientHarness.upperHarnesses[0]
+                let server = state.serverInstance
+
+                harness.allow(.milliseconds(200))
+                harness.flush()
+                harness.onContext {
+                    XCTAssertEqual(server.ack.immediateAcks, 0)
+                    state.serverHarness.invokeApplicationEvent(.outboundDataBatchStart)
+                    // A lone packet arms the delayed-ACK timer.
+                    XCTAssertTrue(client.write(Array(repeating: 0x2a, count: 100)))
+                }
+                harness.allow(.milliseconds(2))
+                harness.flush()
+                harness.onContext {
+                    // More than one packet's worth, so the ACK is due at once for the packet count and is held.
+                    XCTAssertTrue(client.write(Array(repeating: 0x2a, count: 3000)))
+                }
+                harness.allow(.milliseconds(2))
+                harness.flush()
+                harness.onContext {
+                    XCTAssertGreaterThan(server.ack.unackedPacketCount, 1, "the held ACK has not gone out")
+                    XCTAssertTrue(server.ackHeldForBatch)
+                }
+
+                // The batch outlasts the delayed-ACK timer, which sends the held ACK.
+                harness.allow(.milliseconds(50))
+                harness.flush()
+                harness.onContext {
+                    XCTAssertEqual(server.ack.unackedPacketCount, 0, "the delayed-ACK timer sent the ACK")
+                    XCTAssertFalse(server.ackHeldForBatch, "the batch's end has no ACK left to flush")
+                    state.serverHarness.invokeApplicationEvent(.outboundDataBatchEnd)
+                }
+            }
+        )
+    }
     #endif
 
     func testQUICEcho40KiBSmallReads() {
