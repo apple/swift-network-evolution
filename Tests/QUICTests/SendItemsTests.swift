@@ -771,6 +771,175 @@ final class SendItemsTests: XCTestCase {
         XCTAssertFalse(retransmissible)
     }
 
+    // MARK: - CRYPTO retransmission
+
+    // The client's first Initial (pn 0) carries the ClientHello, bytes 0..<208, and is lost. A PTO
+    // sends the same bytes again in pn 1. The server acknowledges pn 1 only, and that ACK also
+    // declares pn 0 lost. Its CRYPTO data must not be queued again: the server already has it, and
+    // queuing it would make the client send an Initial with only ACK and PADDING in it. Bytes the
+    // server has not acknowledged, 208..<308 here, must still be queued.
+    func testLostCryptoAlreadyAcknowledgedInALaterPacketIsNotQueuedAgain() {
+        let clock = TestClockContext("SendItemsTests")
+        let connection = clock.onQueue {
+            QUICConnection(context: clock.context)
+        }
+        let crypto = connection.crypto
+        // `QUICCrypto.acknowledged` needs the parent connection, which is normally set at setup
+        crypto.parentConnection = connection
+        defer {
+            clock.onQueue {
+                crypto.initialOutboundData.empty()
+                crypto.parentConnection = nil
+                connection.destroyFromExternalTest()
+            }
+        }
+
+        clock.onQueue {
+            crypto.initialOutboundData.addSendData(
+                Frame(copyBuffer: [UInt8](repeating: 0x16, count: 308)),
+                isLast: false
+            )
+            // pn 1 is acknowledged
+            crypto.acknowledged(offset: 0, length: 208, for: .initial)
+        }
+        XCTAssertEqual(crypto.storageOutboundStartOffset(for: .initial), 208)
+
+        // pn 0 is declared lost
+        var lostPacket = TransmittedItems()
+        lostPacket.sendCrypto = true
+        lostPacket.sentCrypto.append(TransmittedItems.SentCrypto(offset: 0, length: 208))
+        lostPacket.sentCrypto.append(TransmittedItems.SentCrypto(offset: 208, length: 100))
+        var pendingItems = PendingItems(packetNumberSpace: .initial)
+        FrameCrypto.addToPendingItems(&pendingItems, from: lostPacket, connection: connection)
+
+        XCTAssertEqual(pendingItems.retransmitCrypto.count, 1, "only the unacknowledged bytes are queued")
+        if !pendingItems.retransmitCrypto.isEmpty {
+            XCTAssertEqual(pendingItems.retransmitCrypto[0].offset, 208)
+            XCTAssertEqual(pendingItems.retransmitCrypto[0].length, 100)
+        }
+        XCTAssertTrue(pendingItems.sendCrypto)
+
+        // Once the rest is acknowledged too, losing the packet again queues nothing to send
+        clock.onQueue {
+            crypto.acknowledged(offset: 208, length: 100, for: .initial)
+        }
+        var nothingPending = PendingItems(packetNumberSpace: .initial)
+        FrameCrypto.addToPendingItems(&nothingPending, from: lostPacket, connection: connection)
+        XCTAssertTrue(nothingPending.retransmitCrypto.isEmpty)
+        XCTAssertFalse(nothingPending.sendCrypto)
+        XCTAssertFalse(nothingPending.hasPendingItems, "nothing is left to trigger a send")
+    }
+
+    // pn 0 carries CRYPTO bytes 0..<1150. pn 2 sends them again with 12 bytes less room, so it
+    // carries 0..<1138, and 1138..<1150 is queued for the next packet. The peer acknowledges pn 2,
+    // and that ACK also declares pn 0 lost. Only bytes 1138..<1150 of pn 0's range must be queued,
+    // and since they are already queued, the queue must hold them once.
+    func testLostCryptoRangeAcrossTheAcknowledgedOffsetIsTrimmed() {
+        let clock = TestClockContext("SendItemsTests")
+        let connection = clock.onQueue {
+            QUICConnection(context: clock.context)
+        }
+        let crypto = connection.crypto
+        // `QUICCrypto.acknowledged` needs the parent connection, which is normally set at setup
+        crypto.parentConnection = connection
+        defer {
+            clock.onQueue {
+                crypto.initialOutboundData.empty()
+                crypto.parentConnection = nil
+                connection.destroyFromExternalTest()
+            }
+        }
+
+        clock.onQueue {
+            crypto.initialOutboundData.addSendData(
+                Frame(copyBuffer: [UInt8](repeating: 0x16, count: 1500)),
+                isLast: false
+            )
+            // pn 2 is acknowledged
+            crypto.acknowledged(offset: 0, length: 1138, for: .initial)
+        }
+        XCTAssertEqual(crypto.storageOutboundStartOffset(for: .initial), 1138)
+
+        // The bytes that did not fit in pn 2 are waiting to be sent
+        var pendingItems = PendingItems(packetNumberSpace: .initial)
+        pendingItems.retransmitCrypto.append(TransmittedItems.SentCrypto(offset: 1138, length: 12))
+
+        // pn 0 is declared lost
+        var lostPacket = TransmittedItems()
+        lostPacket.sendCrypto = true
+        lostPacket.sentCrypto.append(TransmittedItems.SentCrypto(offset: 0, length: 1150))
+        FrameCrypto.addToPendingItems(&pendingItems, from: lostPacket, connection: connection)
+
+        XCTAssertEqual(pendingItems.retransmitCrypto.count, 1)
+        if !pendingItems.retransmitCrypto.isEmpty {
+            XCTAssertEqual(pendingItems.retransmitCrypto[0].offset, 1138)
+            XCTAssertEqual(pendingItems.retransmitCrypto[0].length, 12)
+        }
+        XCTAssertTrue(pendingItems.sendCrypto)
+    }
+
+    // pn 0 carries CRYPTO bytes 0..<1150, is declared lost, and the whole range is queued again.
+    // Before the next send, an ACK covers bytes 0..<1138, which another packet also carried. The
+    // next send must carry bytes 1138..<1150 rather than drop the range as already acknowledged.
+    func testQueuedCryptoRangeAcrossTheAcknowledgedOffsetIsTrimmedWhenWritten() {
+        let clock = TestClockContext("SendItemsTests")
+        let connection = clock.onQueue {
+            QUICConnection(context: clock.context)
+        }
+        let crypto = connection.crypto
+        // `QUICCrypto.acknowledged` needs the parent connection, which is normally set at setup
+        crypto.parentConnection = connection
+        defer {
+            clock.onQueue {
+                crypto.initialOutboundData.empty()
+                crypto.parentConnection = nil
+                connection.destroyFromExternalTest()
+            }
+        }
+
+        clock.onQueue {
+            crypto.initialOutboundData.addSendData(
+                Frame(copyBuffer: [UInt8](repeating: 0x16, count: 1500)),
+                isLast: false
+            )
+            // All of it has been sent once, so only the queued range can be written
+            crypto.incrementOutboundOffset(for: .initial, by: 1500)
+        }
+
+        var pendingItems = PendingItems(packetNumberSpace: .initial)
+        pendingItems.retransmitCrypto.append(TransmittedItems.SentCrypto(offset: 0, length: 1150))
+        pendingItems.sendCrypto = true
+
+        clock.onQueue {
+            crypto.acknowledged(offset: 0, length: 1138, for: .initial)
+        }
+        XCTAssertEqual(crypto.storageOutboundStartOffset(for: .initial), 1138)
+
+        var frame = Frame(count: 1200)
+        defer { frame.finalize(success: true) }
+        var shorthandFrames: [QUICShorthandFrame]? = nil
+        clock.onQueue {
+            do {
+                try FrameCrypto.write(
+                    into: &frame,
+                    pendingItems: &pendingItems,
+                    connection: connection,
+                    stats: &connection.stats,
+                    shorthandFrames: &shorthandFrames
+                )
+            } catch {
+                XCTFail("CRYPTO write failed: \(error)")
+            }
+        }
+
+        XCTAssertTrue(pendingItems.retransmitCrypto.isEmpty)
+        XCTAssertFalse(pendingItems.transmittedCrypto.isEmpty, "a CRYPTO frame was written")
+        for index in 0..<pendingItems.transmittedCrypto.count {
+            XCTAssertEqual(pendingItems.transmittedCrypto[index].offset, 1138)
+            XCTAssertEqual(pendingItems.transmittedCrypto[index].length, 12)
+        }
+    }
+
 }
 
 #endif

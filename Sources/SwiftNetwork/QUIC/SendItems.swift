@@ -461,11 +461,29 @@ extension FrameCrypto: SendableItem {
         from transmittedItems: borrowing TransmittedItems,
         connection: QUICConnection
     ) {
+        let ackedOffset = connection.crypto.storageOutboundStartOffset(for: pendingItems.packetNumberSpace)
         var index = 0
         while index < transmittedItems.sentCrypto.count {
+            let sentOffset = transmittedItems.sentCrypto[index].offset
+            let sentEnd = sentOffset + transmittedItems.sentCrypto[index].length
+            index += 1
+
+            // Skip CRYPTO data the peer has already acknowledged. This happens when the data was sent
+            // again in a later packet and that packet was acknowledged first: the same ACK then
+            // declares the original packet lost. Queuing the data again would trigger a send in
+            // which the CRYPTO frame is dropped as already acknowledged, so the packet would carry
+            // only ACK and PADDING.
+            guard sentEnd > ackedOffset else {
+                continue
+            }
+
+            // Queue only the bytes from `ackedOffset` on, so that the duplicate check below compares
+            // the bytes that would actually be sent. Without this, a lost range 0..<308 would not
+            // match an already queued 208..<308, and bytes 208..<308 would be sent twice.
+            let unackedOffset = max(sentOffset, ackedOffset)
             let sentCrypto = TransmittedItems.SentCrypto(
-                offset: transmittedItems.sentCrypto[index].offset,
-                length: transmittedItems.sentCrypto[index].length
+                offset: unackedOffset,
+                length: sentEnd - unackedOffset
             )
 
             // Check if this entry is already covered
@@ -480,7 +498,6 @@ extension FrameCrypto: SendableItem {
             if shouldAdd {
                 pendingItems.retransmitCrypto.append(sentCrypto)
             }
-            index += 1
         }
         pendingItems.sendCrypto = !pendingItems.retransmitCrypto.isEmpty
     }
@@ -497,15 +514,26 @@ extension FrameCrypto: SendableItem {
         // Try to send exactly one crypto frame at a time, and clean up the sources
         var sentCrypto = false
         while !sentCrypto, !pendingItems.retransmitCrypto.isEmpty {
-            let retransmitCryptoOffset = pendingItems.retransmitCrypto[0].offset
-            let retransmitCryptoLength = pendingItems.retransmitCrypto[0].length
-            guard connection.crypto.storageOutboundStartOffset(for: packetNumberSpace) <= retransmitCryptoOffset else {
+            let ackedOffset = connection.crypto.storageOutboundStartOffset(for: packetNumberSpace)
+            let queuedOffset = pendingItems.retransmitCrypto[0].offset
+            let queuedEnd = queuedOffset + pendingItems.retransmitCrypto[0].length
+            guard queuedEnd > ackedOffset else {
                 connection.log.datapath(
-                    "Not retransmitting data for \(packetNumberSpace) at offset \(retransmitCryptoOffset), already acked"
+                    "Not retransmitting data for \(packetNumberSpace) at offset \(queuedOffset), already acked"
                 )
                 _ = pendingItems.retransmitCrypto.popFirst()
                 continue
             }
+            // Send only the bytes from `ackedOffset` on. An ACK that arrived after this range was
+            // queued can cover the start of it, and the acknowledged bytes are no longer stored.
+            if queuedOffset < ackedOffset {
+                _ = pendingItems.retransmitCrypto.popFirst()
+                pendingItems.retransmitCrypto.prepend(
+                    TransmittedItems.SentCrypto(offset: ackedOffset, length: queuedEnd - ackedOffset)
+                )
+            }
+            let retransmitCryptoOffset = pendingItems.retransmitCrypto[0].offset
+            let retransmitCryptoLength = pendingItems.retransmitCrypto[0].length
 
             let lengthWritten = try FrameCrypto.write(
                 frame: &frame,
