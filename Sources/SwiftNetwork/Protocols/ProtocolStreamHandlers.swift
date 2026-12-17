@@ -284,15 +284,15 @@ extension AutomaticUpperStreamProcessing where Self: ~Copyable {
         guard !upperReceiveQueue.isEmpty else {
             return nil
         }
-        let remainingBytes = upperReceiveQueue.unclaimedLength
-        let complete = upperReceiveQueue.connectionComplete
-        guard remainingBytes >= minimumBytes || complete else {
+        // Check that `minimumBytes` is at least available
+        guard upperReceiveQueue.hasUnclaimedLength(atLeast: minimumBytes) || upperReceiveQueue.connectionComplete
+        else {
             return nil
         }
-        defer {
-            upperReceiveQueueDrainedBytes(min(remainingBytes, maximumBytes), in: &eventContext)
-        }
-        return upperReceiveQueue.drainArray(maximumByteCount: maximumBytes)
+        // Read up to `maximumBytes` or whatever is there
+        let streamData = upperReceiveQueue.drainArray(maximumByteCount: maximumBytes)
+        upperReceiveQueueDrainedBytes(streamData.unclaimedLength, in: &eventContext)
+        return streamData
     }
 
     public mutating func upperReceiveQueueDrainedBytes(_ bytes: Int, in eventContext: inout NetworkContext.EventContext)
