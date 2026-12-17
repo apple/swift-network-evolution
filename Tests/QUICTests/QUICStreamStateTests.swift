@@ -158,4 +158,140 @@ final class QUICReceiveStreamStateTests: XCTestCase {
     }
 }
 
+/// What a stream hands up for the bytes it received: only the FIN marks a frame complete, however the frames
+/// arrived.
+@available(Network 0.1.0, *)
+final class QUICReceiveStateDequeueTests: XCTestCase {
+    private let log = NetworkLoggerState("[QUICReceiveStateDequeueTests]")
+    private let unreadLimit: UInt64 = 1 << 20
+
+    /// A frame of stream bytes that keeps the marks of the packet it came in, which a datagram sets complete.
+    private func packetFrame(_ bytes: [UInt8], marked: Bool = true) -> Frame {
+        var frame = Frame(copyBuffer: bytes)
+        frame.metadataComplete = marked
+        frame.connectionComplete = marked
+        return frame
+    }
+
+    private func append(
+        _ receive: inout QUICReceiveState,
+        _ frame: consuming Frame,
+        offset: Int,
+        fin: Bool = false
+    ) {
+        // The frame is consumed here rather than inside the assertion's autoclosure, which cannot consume a capture
+        let result = receive.tryAppend(
+            frame: frame,
+            offset: offset,
+            fin: fin,
+            maximumUnreadInboundBytesAllowed: unreadLimit
+        )
+        XCTAssertNotNil(result)
+    }
+
+    private func marks(
+        of frames: borrowing FrameArray
+    ) -> [(length: Int, metadataComplete: Bool, connectionComplete: Bool)] {
+        var result: [(length: Int, metadataComplete: Bool, connectionComplete: Bool)] = []
+        frames.iterateImmutableFrames { frame in
+            result.append((frame.unclaimedLength, frame.metadataComplete, frame.connectionComplete))
+            return true
+        }
+        return result
+    }
+
+    /// Frames that still carry a packet's marks come up unmarked when no FIN has arrived.
+    func testBytesWithoutFINAreNotMarkedComplete() {
+        var receive = QUICReceiveState()
+        var markedFIN = false
+        append(&receive, packetFrame([1, 2, 3]), offset: 0)
+        append(&receive, packetFrame([4, 5]), offset: 3)
+
+        guard var frames = receive.dequeueReassembled(markedFIN: &markedFIN, log: log) else {
+            return XCTFail("Nothing was available to dequeue")
+        }
+        let received = marks(of: frames)
+        XCTAssertEqual(received.map(\.length), [3, 2])
+        XCTAssertEqual(received.map(\.metadataComplete), [false, false])
+        XCTAssertEqual(received.map(\.connectionComplete), [false, false])
+        XCTAssertFalse(markedFIN)
+        frames.finalizeAllFramesAsFailed()
+    }
+
+    /// The FIN marks the last frame, and the frames before it stay unmarked.
+    func testFINMarksOnlyTheLastFrame() {
+        var receive = QUICReceiveState()
+        var markedFIN = false
+        append(&receive, packetFrame([1, 2, 3]), offset: 0)
+        append(&receive, packetFrame([4, 5]), offset: 3, fin: true)
+
+        guard var frames = receive.dequeueReassembled(markedFIN: &markedFIN, log: log) else {
+            return XCTFail("Nothing was available to dequeue")
+        }
+        let received = marks(of: frames)
+        XCTAssertEqual(received.map(\.length), [3, 2])
+        XCTAssertEqual(received.map(\.metadataComplete), [false, true])
+        XCTAssertEqual(received.map(\.connectionComplete), [false, true])
+        XCTAssertTrue(markedFIN)
+        frames.finalizeAllFramesAsFailed()
+    }
+
+    /// A FIN that arrives in a frame of its own marks that empty frame, after the bytes were handed up unmarked.
+    func testFINInSeparateFrameMarksTheEmptyFrame() {
+        var receive = QUICReceiveState()
+        var markedFIN = false
+        append(&receive, packetFrame([1, 2, 3]), offset: 0)
+        guard var first = receive.dequeueReassembled(markedFIN: &markedFIN, log: log) else {
+            return XCTFail("Nothing was available to dequeue")
+        }
+        XCTAssertEqual(marks(of: first).map(\.connectionComplete), [false])
+        XCTAssertFalse(markedFIN)
+        first.finalizeAllFramesAsFailed()
+
+        append(&receive, packetFrame([], marked: false), offset: 3, fin: true)
+        guard var last = receive.dequeueReassembled(markedFIN: &markedFIN, log: log) else {
+            return XCTFail("Nothing was available to dequeue")
+        }
+        let received = marks(of: last)
+        XCTAssertEqual(received.map(\.length), [0])
+        XCTAssertEqual(received.map(\.metadataComplete), [true])
+        XCTAssertEqual(received.map(\.connectionComplete), [true])
+        XCTAssertTrue(markedFIN)
+        last.finalizeAllFramesAsFailed()
+    }
+
+    /// Bytes that fill a gap are reassembled in order, and only the frame that holds the FIN is marked.
+    func testOutOfOrderBytesAreMarkedOnlyAtTheFIN() {
+        var receive = QUICReceiveState()
+        var markedFIN = false
+        append(&receive, packetFrame([4, 5, 6]), offset: 3, fin: true)
+        append(&receive, packetFrame([1, 2, 3]), offset: 0)
+
+        guard var frames = receive.dequeueReassembled(markedFIN: &markedFIN, log: log) else {
+            return XCTFail("Nothing was available to dequeue")
+        }
+        let received = marks(of: frames)
+        XCTAssertEqual(received.map(\.length), [3, 3])
+        XCTAssertEqual(received.map(\.connectionComplete), [false, true])
+        XCTAssertEqual(received.map(\.metadataComplete), [false, true])
+        frames.finalizeAllFramesAsFailed()
+    }
+
+    /// Once the FIN has been handed up, a later empty entry for it is not marked a second time.
+    func testFINIsMarkedOnce() {
+        var receive = QUICReceiveState()
+        var markedFIN = true
+        append(&receive, packetFrame([1, 2], marked: false), offset: 0, fin: true)
+
+        guard var frames = receive.dequeueReassembled(markedFIN: &markedFIN, log: log) else {
+            return XCTFail("Nothing was available to dequeue")
+        }
+        let received = marks(of: frames)
+        XCTAssertEqual(received.map(\.length), [2])
+        XCTAssertEqual(received.map(\.metadataComplete), [false])
+        XCTAssertEqual(received.map(\.connectionComplete), [false])
+        frames.finalizeAllFramesAsFailed()
+    }
+}
+
 #endif

@@ -684,4 +684,129 @@ final class SwiftNetworkFrameArrayTests: NetTestCase {
         XCTAssertEqual(collectBytes(array), [4, 5, 6, 1, 2, 3])
         array.finalizeAllFramesAsFailed()
     }
+
+    // MARK: - Drain edge cases and minimum length
+
+    /// A frame with no bytes and the end of the input marked, as a stream hands over its FIN.
+    private func finalFrame() -> Frame {
+        var frame = Frame(count: 0)
+        frame.connectionComplete = true
+        return frame
+    }
+
+    /// When the whole frames fill the limit exactly, the empty frames that follow (a FIN) go with them, so the
+    /// end of the input is not left behind with nothing to read.
+    func testDrainByteCountExactFitTakesTrailingEmptyFrames() {
+        var array = FrameArray(frame: Frame(copyBuffer: [1, 2, 3]))
+        array.add(frame: Frame(copyBuffer: [4, 5]))
+        array.add(frame: finalFrame())
+
+        var drained = array.drainArray(maximumByteCount: 5)
+        XCTAssertTrue(array.isEmpty)
+        XCTAssertEqual(drained.count, 3)
+        XCTAssertEqual(collectBytes(drained), [1, 2, 3, 4, 5])
+        XCTAssertTrue(drained.connectionComplete)
+        drained.finalizeAllFramesAsFailed()
+    }
+
+    /// When the whole frames fill the limit exactly and more bytes follow, only the whole frames are returned.
+    func testDrainByteCountExactFitLeavesFollowingBytes() {
+        var array = FrameArray(frame: Frame(copyBuffer: [1, 2, 3]))
+        array.add(frame: Frame(copyBuffer: [4, 5]))
+        array.add(frame: Frame(copyBuffer: [6]))
+        array.add(frame: finalFrame())
+
+        var drained = array.drainArray(maximumByteCount: 5)
+        XCTAssertEqual(drained.count, 2)
+        XCTAssertEqual(collectBytes(drained), [1, 2, 3, 4, 5])
+        XCTAssertFalse(drained.connectionComplete)
+        XCTAssertEqual(array.count, 2)
+        XCTAssertEqual(collectBytes(array), [6])
+        XCTAssertTrue(array.connectionComplete)
+        drained.finalizeAllFramesAsFailed()
+        array.finalizeAllFramesAsFailed()
+    }
+
+    /// A split frame stays ahead of the frames after it, and the end of the input stays with them.
+    func testDrainByteCountSplitKeepsLaterFramesInOrder() {
+        var array = FrameArray(frame: Frame(copyBuffer: [1, 2]))
+        array.add(frame: Frame(copyBuffer: [3, 4, 5, 6]))
+        array.add(frame: finalFrame())
+
+        var drained = array.drainArray(maximumByteCount: 3)
+        XCTAssertEqual(drained.unclaimedLength, 3)
+        XCTAssertEqual(collectBytes(drained), [1, 2, 3])
+        XCTAssertFalse(drained.connectionComplete)
+        XCTAssertEqual(collectBytes(array), [4, 5, 6])
+        XCTAssertTrue(array.connectionComplete)
+        drained.finalizeAllFramesAsFailed()
+        array.finalizeAllFramesAsFailed()
+    }
+
+    /// Empty frames ahead of the content are returned with it and are never the frame that is split.
+    func testDrainByteCountLeadingEmptyFrames() {
+        var array = FrameArray(frame: Frame(count: 0))
+        array.add(frame: Frame(copyBuffer: [1, 2, 3, 4]))
+
+        var drained = array.drainArray(maximumByteCount: 2)
+        XCTAssertEqual(collectBytes(drained), [1, 2])
+        XCTAssertEqual(collectBytes(array), [3, 4])
+        drained.finalizeAllFramesAsFailed()
+        array.finalizeAllFramesAsFailed()
+    }
+
+    /// A limit of zero returns nothing and leaves the bytes queued.
+    func testDrainByteCountZeroLimit() {
+        var array = FrameArray(frame: Frame(copyBuffer: [1, 2, 3]))
+
+        var drained = array.drainArray(maximumByteCount: 0)
+        XCTAssertEqual(drained.unclaimedLength, 0)
+        XCTAssertEqual(array.unclaimedLength, 3)
+        XCTAssertEqual(collectBytes(array), [1, 2, 3])
+        drained.finalizeAllFramesAsFailed()
+        array.finalizeAllFramesAsFailed()
+    }
+
+    /// Draining a limit larger than the queue returns every frame and leaves a usable empty array.
+    func testDrainByteCountAllThenReuse() {
+        var array = FrameArray(frame: Frame(copyBuffer: [1, 2]))
+        var drained = array.drainArray(maximumByteCount: 1000)
+        XCTAssertEqual(collectBytes(drained), [1, 2])
+        XCTAssertTrue(array.isEmpty)
+        array.add(frame: Frame(copyBuffer: [3]))
+        XCTAssertEqual(collectBytes(array), [3])
+        drained.finalizeAllFramesAsFailed()
+        array.finalizeAllFramesAsFailed()
+    }
+
+    func testHasUnclaimedLengthAtLeast() {
+        var array = FrameArray()
+        XCTAssertTrue(array.hasUnclaimedLength(atLeast: 0))
+        XCTAssertFalse(array.hasUnclaimedLength(atLeast: 1))
+
+        array.add(frame: Frame(copyBuffer: [1, 2, 3]))
+        array.add(frame: Frame(count: 0))
+        array.add(frame: Frame(copyBuffer: [4, 5]))
+        XCTAssertTrue(array.hasUnclaimedLength(atLeast: -1))
+        XCTAssertTrue(array.hasUnclaimedLength(atLeast: 0))
+        XCTAssertTrue(array.hasUnclaimedLength(atLeast: 3))
+        XCTAssertTrue(array.hasUnclaimedLength(atLeast: 4))
+        XCTAssertTrue(array.hasUnclaimedLength(atLeast: 5))
+        XCTAssertFalse(array.hasUnclaimedLength(atLeast: 6))
+        array.finalizeAllFramesAsFailed()
+    }
+
+    /// The count follows what a drain leaves behind, including a split frame.
+    func testHasUnclaimedLengthAfterDrain() {
+        var array = FrameArray(frame: Frame(copyBuffer: [1, 2, 3, 4]))
+        array.add(frame: Frame(copyBuffer: [5, 6]))
+
+        var drained = array.drainArray(maximumByteCount: 5)
+        XCTAssertTrue(array.hasUnclaimedLength(atLeast: 1))
+        XCTAssertFalse(array.hasUnclaimedLength(atLeast: 2))
+        XCTAssertTrue(drained.hasUnclaimedLength(atLeast: 5))
+        XCTAssertFalse(drained.hasUnclaimedLength(atLeast: 6))
+        drained.finalizeAllFramesAsFailed()
+        array.finalizeAllFramesAsFailed()
+    }
 }

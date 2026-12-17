@@ -266,6 +266,12 @@ struct QUICReceiveState: ~Copyable {
 
             var frame = item.frame
 
+            // A STREAM frame that runs to the end of its packet keeps the packet's frame, which a datagram marks
+            // complete. Stream bytes end nothing, so only the FIN below marks the frame handed up as complete;
+            // otherwise each packet would read as a message of its own.
+            frame.metadataComplete = false
+            frame.connectionComplete = false
+
             // When we receive the FIN bit in a separate frame
             // and the reassembly queue is empty, we create a
             // zero-length entry in the reassembly queue.
