@@ -249,6 +249,13 @@ public protocol ExternalOutboundStreamLinkage: ExternalLowerProtocolLinkage {
         in eventContext: inout NetworkContext.EventContext
     ) throws(NetworkError) -> Int
 
+    /// The room for a write of `length` bytes, for a protocol that sizes the room it hands out to the write.
+    func getOutboundStreamDataRoomAvailable(
+        forWriteOf length: Int,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Int
+
     func sendStreamData(
         _ streamData: consuming FrameArray,
         from instance: InstanceIdentifier,
@@ -276,6 +283,14 @@ public protocol ExternalOutboundStreamLinkage: ExternalLowerProtocolLinkage {
 
 @available(Network 0.1.0, *)
 extension ExternalOutboundStreamLinkage {
+    public func getOutboundStreamDataRoomAvailable(
+        forWriteOf length: Int,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Int {
+        try getOutboundStreamDataRoomAvailable(for: instance, in: &eventContext)
+    }
+
     // Optional types that may not be supported, default to error
 
     public func replaceUpperProtocol(

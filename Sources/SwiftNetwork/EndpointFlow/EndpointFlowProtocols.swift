@@ -471,6 +471,14 @@ final class StreamEndpointFlowProtocol: EndpointFlowProtocol<BaseStreamLinkageFa
         try lower.invokeGetOutboundStreamDataRoomAvailable(for: self.identifier, in: &eventContext)
     }
 
+    /// The room for a write of `length` bytes, which a lower protocol can size the room it hands out to.
+    func getOutboundStreamDataRoomAvailable(
+        forWriteOf length: Int,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Int {
+        try lower.invokeGetOutboundStreamDataRoomAvailable(forWriteOf: length, for: identifier, in: &eventContext)
+    }
+
     func write(_ frame: consuming Frame) -> Bool {
         fromExternal(frame) { eventContext, frame in
             write(frame, in: &eventContext)

@@ -3610,6 +3610,24 @@ extension BaseOutboundStreamLinkage {
 
 @available(Network 0.1.0, *)
 extension BaseOutboundStreamLinkage {
+    /// Only an external protocol sizes the room it hands out to the write; every other protocol answers as it does for
+    /// any write.
+    public func getOutboundStreamDataRoomAvailable(
+        forWriteOf length: Int,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Int {
+        #if !NETWORK_EMBEDDED
+        if case .external(let external) = protocolType {
+            return try external.getOutboundStreamDataRoomAvailable(forWriteOf: length, for: instance, in: &eventContext)
+        }
+        #endif
+        return try getOutboundStreamDataRoomAvailable(for: instance, in: &eventContext)
+    }
+}
+
+@available(Network 0.1.0, *)
+extension BaseOutboundStreamLinkage {
     /// This linkage with the storage and the connection's place in it filled in.
     ///
     /// A QUIC connection sets up one the linkages to one of its flows.

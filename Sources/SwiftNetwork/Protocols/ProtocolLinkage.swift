@@ -697,6 +697,12 @@ public protocol OutboundStreamLinkage: OutboundDataLinkage where PairedUpperLink
         for instance: InstanceIdentifier,
         in eventContext: inout NetworkContext.EventContext
     ) throws(NetworkError) -> Int
+    /// The room for a write of `length` bytes, for a lower protocol that sizes the room it hands out to the write.
+    func getOutboundStreamDataRoomAvailable(
+        forWriteOf length: Int,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Int
     func sendStreamData(
         _ streamData: consuming FrameArray,
         from instance: InstanceIdentifier,
@@ -749,6 +755,26 @@ extension OutboundStreamLinkage {
         return try identifier.handleCallFromUpperProtocol(in: &eventContext) { eventContext throws(NetworkError) in
             try self.getOutboundStreamDataRoomAvailable(for: instance, in: &eventContext)
         }
+    }
+
+    public func invokeGetOutboundStreamDataRoomAvailable(
+        forWriteOf length: Int,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Int {
+        guard !identifier.isNone else { return 0 }
+        return try identifier.handleCallFromUpperProtocol(in: &eventContext) { eventContext throws(NetworkError) in
+            try self.getOutboundStreamDataRoomAvailable(forWriteOf: length, for: instance, in: &eventContext)
+        }
+    }
+
+    /// A lower protocol that does not size its room to the write answers as it does for any write.
+    public func getOutboundStreamDataRoomAvailable(
+        forWriteOf length: Int,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) throws(NetworkError) -> Int {
+        try getOutboundStreamDataRoomAvailable(for: instance, in: &eventContext)
     }
 
     public func invokeSendStreamData(
