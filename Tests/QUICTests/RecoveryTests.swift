@@ -2047,15 +2047,17 @@ final class RecoveryTests: XCTestCase {
         }
     }
 
-    /// Removes an outstanding packet, asserting it was present. `removeSentPacket`
-    /// returns a non-copyable entry, so the result is reduced to a `Bool` here.
+    /// Removes an outstanding packet, asserting it was present.
     private func removeOutstanding(
         _ innerState: inout Recovery.InnerState,
         _ number: Int64,
         _ message: String
     ) {
-        let removed = innerState.removeSentPacket(PacketNumber(number)) != nil
-        XCTAssertTrue(removed, message)
+        guard let index = innerState.indexOfPacketNumber(PacketNumber(number)) else {
+            XCTFail(message)
+            return
+        }
+        _ = innerState.removeSentPacket(at: index)
     }
 
     /// Every recorded packet must be findable, and absent numbers must not be

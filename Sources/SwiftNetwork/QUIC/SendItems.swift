@@ -3623,6 +3623,7 @@ struct TransmittedItems: ~Copyable {
         packetNumber: PacketNumber,
         packetNumberSpace: PacketNumberSpace,
         sentPath: MultiplexingPathIdentifier,
+        streamAcknowledgements: inout StreamAcknowledgementBatch,
         in eventContext: inout NetworkContext.EventContext
     ) {
         switch ackFrame {
@@ -3638,11 +3639,12 @@ struct TransmittedItems: ~Copyable {
         }
 
         for i in 0..<sentStreams.count {
-            connection.acknowledgedStream(
+            streamAcknowledgements.add(
                 flowID: sentStreams[i].flowID,
                 offset: sentStreams[i].offset,
                 length: sentStreams[i].length,
                 isFinal: sentStreams[i].isFinal,
+                connection: connection,
                 in: &eventContext
             )
         }
@@ -3652,6 +3654,11 @@ struct TransmittedItems: ~Copyable {
                 length: sentCrypto[i].length,
                 for: packetNumberSpace
             )
+        }
+
+        // These read or change stream and path state, so the held stream acknowledgements go first.
+        if streamResets != nil || pmtudProbeMSS != nil || isKeepalive {
+            streamAcknowledgements.flush(connection: connection, in: &eventContext)
         }
 
         if let streamResets {
