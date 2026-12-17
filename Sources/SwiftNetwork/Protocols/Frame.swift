@@ -322,6 +322,12 @@ public struct Frame: ~Copyable {
         }
     }
 
+    var canOffloadChecksum: Bool {
+        switch buffer {
+        default: return false
+        }
+    }
+
     var bufferTypeDescription: String {
         switch buffer {
         case .empty: return "empty"

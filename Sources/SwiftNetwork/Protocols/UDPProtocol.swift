@@ -408,6 +408,17 @@ public struct UDPProtocol: NetworkProtocol {
             return value + UDPProtocol.headerLength
         }
 
+        mutating func connect(in eventContext: inout NetworkContext.EventContext) {
+            deliverConnectedEvent(in: &eventContext)
+        }
+
+        mutating func handleApplicationEvent(
+            _ event: ApplicationEvent,
+            in eventContext: inout NetworkContext.EventContext
+        ) -> HandleNetworkEventResult {
+            .unconsumed
+        }
+
         mutating func handleNetworkProtocolEvent(
             _ event: NetworkProtocolEvent,
             in eventContext: inout NetworkContext.EventContext
@@ -507,7 +518,10 @@ public struct UDPProtocol: NetworkProtocol {
                     }
 
                     if !self.flags.contains(.fullChecksumOffload) {
-                        var checksumOffloadDisabled = !self.flags.contains(.partialChecksumOffload)
+                        // IP fragments are copies that don't carry the offload request
+                        var checksumOffloadDisabled =
+                            !self.flags.contains(.partialChecksumOffload)
+                            || length - UDPProtocol.headerLength > maximumDatagramSize
                         if !checksumOffloadDisabled {
                             let csumStart = UInt16(isIPv4 ? IPProtocol.ipv4HeaderLength : IPProtocol.ipv6HeaderLength)
                             let csumWrite = csumStart + UInt16(checksumOffset)

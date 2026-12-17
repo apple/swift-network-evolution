@@ -118,6 +118,22 @@ class SystemSocket {
     }
 
     #if canImport(Darwin)
+    var isIPv6Socket: Bool? {
+        var storage = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let result = withUnsafeMutablePointer(to: &storage) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(self.sockfd, $0, &length) }
+        }
+        guard result == 0 else { return nil }
+        switch CInt(storage.ss_family) {
+        case AF_INET6: return true
+        case AF_INET: return false
+        default: return nil
+        }
+    }
+    #endif
+
+    #if canImport(Darwin)
     /// Returns the IP address and port the socket is bound to, or nil if it has none.
     func boundIPAddress() -> (address: any IPAddress, port: UInt16)? {
         var storage = sockaddr_storage()

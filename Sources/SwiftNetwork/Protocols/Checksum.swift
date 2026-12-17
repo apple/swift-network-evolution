@@ -164,8 +164,11 @@ extension Frame {
     }
 
     mutating func setInternetChecksum(flags: ChecksumFlags, startOffset: UInt16, checksumOffset: UInt16) -> Bool {
+        guard canOffloadChecksum else { return false }
         checksumOffloadFlags |= flags.rawValue
-        return false
+        checksumStartOffset = startOffset
+        checksumStoreOffset = checksumOffset
+        return true
     }
 
     mutating func finalizeIPChecksum(checksumOffset: Int, zeroInvert: Bool) throws(ChecksumError) {
