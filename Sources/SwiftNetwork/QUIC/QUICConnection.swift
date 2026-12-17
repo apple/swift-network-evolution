@@ -529,6 +529,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     #endif
 
     private var pendOutboundData = false  // Don't immediately process application sends
+    private(set) var ackHeldForBatch = false  // An immediate ACK decided while the application batches
 
     // false == IPv6, true == IPv4
     private(set) var initialAddressIsIPv4 = false
@@ -3127,9 +3128,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         // put a datagram of its own on the wire just ahead of the data the application is about to
         // write. If processPending() decided to ACK immediately, the ACK frame is already queued:
         // bypass the ACK-only early return in sendFrames() so it is not held back until the delayed
-        // ACK timer fires.
+        // ACK timer fires. Under a batch, remember that decision so the batch's end does the same.
         if !pendOutboundData {
             sendFrames(delayedACK: sendAckImmediately, in: &eventContext)
+        } else if sendAckImmediately {
+            ackHeldForBatch = true
         }
     }
 
@@ -5319,6 +5322,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             // or built here and bundled with other frames.
             if carriesAck {
                 ack.sent(self.now)
+                // The ACK held for the batch is on the wire; the batch's end has nothing left to flush.
+                if ackHeldForBatch, packetNumberSpace == .applicationData {
+                    ackHeldForBatch = false
+                }
             }
 
             #if !NETWORK_EMBEDDED
@@ -8010,7 +8017,9 @@ extension QUICConnection {
         if event == .outboundDataBatchEnd {
             // Stop pending processing, resume sending
             pendOutboundData = false
-            sendFrames(in: &eventContext)
+            let heldAck = ackHeldForBatch
+            ackHeldForBatch = false
+            sendFrames(delayedACK: heldAck, in: &eventContext)
             migration.evaluatePathRecoveryTimer(connection: self, in: &eventContext)
             // The batch may have sent an ACK that was held for it, the last thing the connection owed
             checkConnectionIdle(unackedPacketCount: self.ack.unackedPacketCount, in: &eventContext)
