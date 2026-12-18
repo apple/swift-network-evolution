@@ -16,9 +16,9 @@
 import BasicContainers
 #endif
 
-/// The paths a many-to-many protocol multiplexes, stored in a gappy array.
+/// The paths a many-to-many protocol multiplexes, stored in a slot map.
 ///
-/// A path's identifier is made when the path is inserted, and is the path's slot in the array plus one, so
+/// A path's identifier is made when the path is inserted, and is the path's slot plus one, so
 /// `0` / `MultiplexingPathIdentifier.none` is never a path. A lookup goes straight to the slot, without a search.
 /// A slot is reused as soon as its path is removed.
 ///
@@ -27,7 +27,7 @@ import BasicContainers
 @available(Network 0.1.0, *)
 @_spi(ProtocolProvider)
 public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
-    @usableFromInline var paths = NetworkGappyArray<Path>()
+    @usableFromInline var paths = NetworkSlotMap<Path>()
 
     public init() {}
 
@@ -40,20 +40,10 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
         MultiplexingPathIdentifier(truncatingIfNeeded: slot + 1)
     }
 
-    /// The slot a path is in, or `nil` if no path has the identifier.
-    ///
-    /// - Parameter pathID: The identifier of the path to look up.
-    /// - Returns: The path's slot in the array.
-    @inline(always)
-    public func slot(of pathID: MultiplexingPathIdentifier) -> Int? {
-        let slot = Int(truncatingIfNeeded: pathID) - 1
-        guard slot >= 0, slot < paths.slotCount, paths.isOccupied(slot: slot) else { return nil }
-        return slot
-    }
-
     /// Whether a path has the identifier.
     public func contains(_ pathID: MultiplexingPathIdentifier) -> Bool {
-        slot(of: pathID) != nil
+        let slot = pathID &- 1
+        return UInt(bitPattern: slot) < UInt(bitPattern: paths.slotCount) && paths.isOccupied(slot: slot)
     }
 
     /// The identifier of the first path, if there is one.
@@ -121,8 +111,7 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
     /// - Parameter pathID: The identifier of the path to remove.
     /// - Returns: The path, or `nil` if there is none with that identifier.
     public mutating func remove(_ pathID: MultiplexingPathIdentifier) -> Path? {
-        guard let slot = slot(of: pathID) else { return nil }
-        return paths.take(slot: slot)
+        paths.take(slot: pathID &- 1)
     }
 
     /// Lends out the path with the given identifier, in place, or returns `nil` if there is none.
@@ -135,8 +124,7 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
         _ pathID: MultiplexingPathIdentifier,
         _ body: (inout Path) throws(E) -> R
     ) throws(E) -> R? {
-        guard let slot = slot(of: pathID) else { return nil }
-        return try paths.withElement(slot: slot, body)
+        try paths.withElement(ifOccupied: pathID &- 1, body)
     }
 
     /// Lends out every path in turn.
@@ -149,6 +137,6 @@ public struct MultiplexedPathEntries<Path: ~Copyable>: ~Copyable {
     /// Destroys every path, without any cleanup of its own. A path that holds an event state to unregister
     /// (`destroy(in:)`) has to be destroyed before this is called.
     public mutating func removeAll() {
-        paths = NetworkGappyArray<Path>()
+        paths = NetworkSlotMap<Path>()
     }
 }
