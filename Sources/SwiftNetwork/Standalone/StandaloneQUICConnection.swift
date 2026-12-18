@@ -188,12 +188,15 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
         parameters: Parameters,
         path: PathProperties
     ) throws(NetworkError) {
+        // Every path of a standalone connection is one the owner gave it, so the protocol takes a path down
+        // when the owner says the network below it is gone, a client as well as a server.
         try multipath.invokeAttachLowerProtocolForNewPath(
             link.outboundDatagramSuppliedUpper,
             remote: remote,
             local: local,
             parameters: parameters,
-            path: path
+            path: path,
+            attributes: MultiplexingPathAttributes(isInjected: true)
         )
         guard let connection = storage.quicInstance(for: multipath) else { throw NetworkError.posix(ENOENT) }
         var supplied = false
@@ -237,6 +240,9 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
         }
     }
 
+    /// Releases the connection and everything it holds. This does not close the connection toward the peer:
+    /// the CONNECTION_CLOSE comes from `disconnect(error:)`, which queues it for `takeOutbound`. To close
+    /// cleanly, call `disconnect(error:)`, send what `takeOutbound` returns, and then `close()`.
     public consuming func close() {
         // The work is in `deinit`, which runs as this call ends, so that dropping a connection
         // without closing it releases the same things.
@@ -288,9 +294,12 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
     /// - Parameter unidirectional: Whether the stream carries data in one direction only, from this
     ///   side to the peer. A stream is bidirectional by default.
     public func openStream(unidirectional: Bool) throws(NetworkError) -> StandaloneFlowID {
-        let parameters = self.parameters
+        var parameters = self.parameters
         if unidirectional {
-            // The stream's own options say which kind of stream it is.
+            // The stream's own options say which kind of stream it is. They go in a stack of this
+            // stream's own: the connection's stack is shared, and what is prepended to it would apply
+            // to every stream opened after.
+            parameters = Parameters(from: parameters, shallowCopy: true)
             let options = QUICStreamProtocol.options()
             options.isUnidirectional = true
             options.setProtocolInstance(streamListener.identifier)
@@ -320,6 +329,14 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
     }
 
     public func openDatagramFlow() throws(NetworkError) -> StandaloneFlowID {
+        // The flow's own options say it is a datagram flow, in a stack of its own, so a connection can
+        // carry streams and datagram flows both.
+        let parameters = Parameters(from: self.parameters, shallowCopy: true)
+        let options = QUICStreamProtocol.options()
+        options.isDatagram = true
+        options.modifyPerProtocolOptions { $0.associatedStreamID = 0 }
+        options.setProtocolInstance(datagramListener.identifier)
+        parameters.defaultStack.prepend(applicationProtocol: options)
         let link = StandaloneFlowLink.make(
             kind: .datagram,
             hasFlowID: true,
@@ -363,6 +380,25 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
 
     public func getMetadata<P: NetworkProtocol>(flow: StandaloneFlowID) -> ProtocolMetadata<P>? {
         try? flowLink(flow).getMetadata(context: context)
+    }
+
+    /// The metadata of the QUIC connection itself, which holds the connection-wide settings: the keepalive
+    /// interval (`connectionMetadata?.setKeepalive(keepAlive:)`), the peer's maximum datagram frame size
+    /// (`connectionMetadata?.remoteMaxDatagramFrameSize`) and the like.
+    ///
+    /// Unlike `getMetadata(flow:)`, this needs no flow, so it is there before the first stream is opened.
+    /// It reports the peer's settings once the handshake has completed.
+    public func getConnectionMetadata() -> ProtocolMetadata<QUICProtocol>? {
+        streamListener.invokeGetMetadata(for: streamConnection.identifier, in: &context.eventContext)
+    }
+
+    /// How many more bytes of a stream's data the connection takes now: what the stream's flow control
+    /// and the connection's allow. A stream that can take more reports `outboundRoomAvailable` events as
+    /// room opens. Call it from the event that reports the stream writable, and as the data is written.
+    ///
+    /// Throws `ENOENT` if there is no such flow, and `ENOTCONN` if the flow is closed or is not a stream.
+    public func outboundRoomAvailable(flow: StandaloneFlowID) throws(NetworkError) -> Int {
+        try flowLink(flow).outboundRoomAvailable(context: context)
     }
 
     // MARK: - From the application
@@ -450,6 +486,34 @@ public struct StandaloneQUICConnection: StandaloneManyToManyProtocol, ~Copyable 
         }
         paths[pathID] = link
         return pathID
+    }
+
+    /// Tells the protocol the network below a path is gone, so that it takes the path down. Client and server
+    /// both do: every path of a standalone connection is one the owner gave it.
+    ///
+    /// Use it to drop a path the owner no longer wants to keep, such as the oldest of the unvalidated paths a
+    /// peer opened when there are too many. The protocol reports `pathRemoved` when the path is down; call
+    /// `removePath(_:)` then. A path whose datagrams are being handled is taken down once they have been.
+    ///
+    /// Not for the path the connection runs on: the protocol marks it unavailable like any other, and the
+    /// connection has no path to send on unless it has migrated to one. Drop only paths the connection has
+    /// moved off, or never moved onto.
+    public func abandonPath(_ path: StandalonePathID) {
+        paths[path]?.deliverDisconnected(error: nil, context: context)
+    }
+
+    /// Frees what the owner holds for a path the protocol removed: call it when `pathRemoved` reports the
+    /// path. Datagrams that arrive from the path after this are dropped.
+    ///
+    /// Does nothing for a path the protocol still uses, and for an unknown path: the protocol calls a path's
+    /// link until it detaches from it. That holds for the `primaryPath` too: once the protocol has dropped
+    /// it (after a migration, say), it is freed like any other path.
+    public mutating func removePath(_ path: StandalonePathID) {
+        guard let link = paths[path],
+            context.eventContext.standalone.links[link.slot].closed
+        else { return }
+        paths.removeValue(forKey: path)
+        link.free(in: &context.eventContext)
     }
 
     public func receiveFromBelow(path: StandalonePathID, _ frames: consuming FrameArray) {

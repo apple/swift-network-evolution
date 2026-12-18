@@ -259,10 +259,6 @@ final class SwiftNetworkStandaloneTests: NetTestCase {
         }
         if datagram {
             options.modifyPerProtocolOptions { streamOptions in
-                if !server {
-                    streamOptions.isDatagram = true
-                    streamOptions.associatedStreamID = 0
-                }
                 streamOptions.modifyQUICConnectionOptions { connectionOptions in
                     connectionOptions.datagramQuarterStreamID = true
                     connectionOptions.datagramEnableFlowID = true
@@ -481,6 +477,546 @@ final class SwiftNetworkStandaloneTests: NetTestCase {
 
         for flow in streams { client.teardown(flow: flow) }
         for flow in loopback.serverEvents.newInboundFlows { server.teardown(flow: flow) }
+        client.close()
+        server.close()
+    }
+
+    /// A connection that receives a stateless reset enters the draining state without sending anything,
+    /// as RFC 9000 Section 10.3.1 says; it must not answer with a CONNECTION_CLOSE.
+    func testStandaloneQUICStatelessResetSendsNothing() throws {
+        let loopback = StandaloneLoopback()
+        let token = QUICStatelessResetToken()
+        let serverOptions = quicOptions(server: true)
+        serverOptions.modifyConnectionOptions { $0.initialStatelessResetToken = token }
+        let client = try makeClient(loopback)
+        let server = try StandaloneQUICConnection(
+            options: serverOptions,
+            isServer: true,
+            local: remoteEndpoint,
+            remote: localEndpoint,
+            environment: loopback.serverEnvironment
+        )
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains(connected: stream) && loopback.clientEvents.contains(connected: nil)
+            },
+            "the connection should complete its handshake"
+        )
+        // Let the client finish what it has queued, then see what it sends after the reset.
+        _ = client.takeOutboundDatagrams(path: client.primaryPath)
+
+        // What the server's endpoint would send for packets of a connection it lost: unpredictable bytes
+        // in the shape of a short header packet, ending in the connection ID's token.
+        var reset: [UInt8] = [0x40] + (1..<43).map { UInt8(truncatingIfNeeded: $0 &* 37) }
+        reset += token.token
+        // Control: the same bytes with a token that matches nothing are dropped silently.
+        var other = reset
+        other.replaceSubrange((other.count - 16)..., with: QUICStatelessResetToken().token)
+        client.receiveFromBelow(path: client.primaryPath, other)
+        loopback.clientEnvironment.turn()
+        XCTAssertTrue(client.takeOutboundDatagrams(path: client.primaryPath).isEmpty, "undecryptable bytes are dropped")
+
+        client.receiveFromBelow(path: client.primaryPath, reset)
+        loopback.clientEnvironment.turn()
+        let sent = client.takeOutboundDatagrams(path: client.primaryPath)
+        XCTAssertTrue(
+            sent.isEmpty,
+            "a connection that got a stateless reset sends no CONNECTION_CLOSE: \(sent.count) datagrams"
+        )
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains {
+                    if case .disconnected(nil, let error?) = $0 {
+                        return error == NetworkError.posix(ECONNRESET)
+                    } else {
+                        return false
+                    }
+                }
+            },
+            "the client should report the connection reset"
+        )
+
+        client.teardown(flow: stream)
+        client.close()
+        server.close()
+    }
+
+    /// A flow that disconnects with an error is released too, as one that disconnects cleanly is.
+    func testStandaloneQUICReleasesFlowsThatDisconnectWithAnError() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback, releasesFlowsOnDisconnect: true)
+        let server = try makeServer(loopback, releasesFlowsOnDisconnect: true)
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(drive(loopback, client, server) { loopback.clientEvents.contains(connected: stream) })
+        XCTAssertTrue(client.writeStream(flow: stream, Array("ping".utf8)))
+        XCTAssertTrue(drive(loopback, client, server) { !loopback.serverEvents.newInboundFlows.isEmpty })
+        let serverStream = try XCTUnwrap(loopback.serverEvents.newInboundFlows.first)
+
+        // The client closes the connection with an application error, which fails the server's stream.
+        client.disconnect(error: NetworkError(quicApplicationError: 42))
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.serverEvents.contains {
+                    if case .disconnected(serverStream, let error?) = $0 {
+                        return error.quicApplicationError == 42
+                    } else {
+                        return false
+                    }
+                }
+            },
+            "the server's stream should disconnect with the error: \(loopback.serverEvents.map { "\($0)" }.filter { !$0.contains("connection ID") })"
+        )
+        XCTAssertNil(server.readStream(flow: serverStream), "a released flow takes no more calls")
+
+        server.teardown(flow: serverStream)
+        client.teardown(flow: stream)
+        client.close()
+        server.close()
+    }
+
+    /// The owner can have the protocol take a path down, to keep the paths a peer can make it hold in
+    /// check: `abandonPath` makes the protocol drop it, which it reports with `pathRemoved`, and
+    /// `removePath` then frees it. The connection goes on over its own path.
+    func testStandaloneQUICAbandonsAPath() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback)
+        var server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(drive(loopback, client, server) { loopback.clientEvents.contains(connected: stream) })
+
+        // What the server's context holds before the path, which it holds again once the path is freed.
+        func registered() -> Int { loopback.serverEnvironment.context.eventContext.protocolEventStates.count }
+        let registeredBefore = registered()
+
+        // The peer shows up from a second address: the server makes a path for it.
+        let extra = try server.addPath(
+            local: remoteEndpoint,
+            remote: Endpoint(address: IPv4Address("10.0.0.30")!, port: 5555)
+        )
+        func removed() -> Bool {
+            loopback.serverEvents.contains { if case .pathRemoved(extra) = $0 { return true } else { return false } }
+        }
+        server.abandonPath(extra)
+        XCTAssertTrue(
+            drive(loopback, client, server) { removed() },
+            "the protocol should take the abandoned path down: \(loopback.serverEvents)"
+        )
+        server.removePath(extra)
+        XCTAssertTrue(server.takeOutbound(path: extra).isEmpty)
+        XCTAssertEqual(registered(), registeredBefore, "the freed path's event state is given back")
+
+        // The connection goes on, over the path it runs on.
+        XCTAssertTrue(client.writeStream(flow: stream, Array("still here".utf8), sendFIN: true))
+        XCTAssertTrue(drive(loopback, client, server) { !loopback.serverEvents.newInboundFlows.isEmpty })
+        let serverStream = try XCTUnwrap(loopback.serverEvents.newInboundFlows.first)
+        XCTAssertTrue(drive(loopback, client, server) { server.readStream(flow: serverStream)?.bytes.isEmpty == false })
+
+        client.teardown(flow: stream)
+        server.teardown(flow: serverStream)
+        client.close()
+        server.close()
+    }
+
+    /// A client takes down a path it is told to abandon too: every path a standalone connection has, the owner
+    /// gave it.
+    func testStandaloneQUICClientAbandonsAPath() throws {
+        let loopback = StandaloneLoopback()
+        var client = try makeClient(loopback)
+        let server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(drive(loopback, client, server) { loopback.clientEvents.contains(connected: stream) })
+        func registered() -> Int { loopback.clientEnvironment.context.eventContext.protocolEventStates.count }
+        let registeredBefore = registered()
+
+        let extra = try client.addPath(
+            local: Endpoint(address: IPv4Address("10.0.0.21")!, port: 1234),
+            remote: remoteEndpoint
+        )
+        client.abandonPath(extra)
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains {
+                    if case .pathRemoved(extra) = $0 { return true } else { return false }
+                }
+            },
+            "the client should take the abandoned path down"
+        )
+        client.removePath(extra)
+        XCTAssertEqual(registered(), registeredBefore, "the freed path's event state is given back")
+
+        XCTAssertTrue(client.writeStream(flow: stream, Array("still here".utf8), sendFIN: true))
+        XCTAssertTrue(drive(loopback, client, server) { !loopback.serverEvents.newInboundFlows.isEmpty })
+
+        client.teardown(flow: stream)
+        for inbound in loopback.serverEvents.newInboundFlows { server.teardown(flow: inbound) }
+        client.close()
+        server.close()
+    }
+
+    /// `removePath` frees a path only once the protocol has removed it: the protocol keeps calling the
+    /// link of a path it uses.
+    func testStandaloneQUICRemovePathLeavesPathsTheProtocolUses() throws {
+        let loopback = StandaloneLoopback()
+        var client = try makeClient(loopback)
+        let server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(drive(loopback, client, server) { loopback.clientEvents.contains(connected: stream) })
+
+        let extra = try client.addPath(
+            local: Endpoint(address: IPv4Address("10.0.0.21")!, port: 1234),
+            remote: remoteEndpoint
+        )
+        XCTAssertNotEqual(extra, client.primaryPath)
+        client.removePath(extra)  // The protocol still uses it.
+        client.removePath(client.primaryPath)  // Nor the primary path, while it is in use.
+        client.removePath(StandalonePathID(rawValue: 9999))  // Unknown.
+
+        XCTAssertTrue(client.writeStream(flow: stream, Array("still works".utf8), sendFIN: true))
+        XCTAssertTrue(drive(loopback, client, server) { !loopback.serverEvents.newInboundFlows.isEmpty })
+        let serverStream = try XCTUnwrap(loopback.serverEvents.newInboundFlows.first)
+        XCTAssertTrue(drive(loopback, client, server) { server.readStream(flow: serverStream)?.bytes.isEmpty == false })
+
+        client.teardown(flow: stream)
+        server.teardown(flow: serverStream)
+        client.close()
+        server.close()
+    }
+
+    /// With pacing enabled, the datagrams a connection builds carry the time they should leave at, spread over
+    /// the burst, for the owner to send them at: the protocol has no timer of its own for that.
+    func testStandaloneQUICPacedDatagramsCarryDepartureTimes() throws {
+        let loopback = StandaloneLoopback()
+        let clientOptions = quicOptions(server: false)
+        clientOptions.modifyConnectionOptions { $0.enablePacing = true }
+        let client = try StandaloneQUICConnection(
+            options: clientOptions,
+            isServer: false,
+            local: localEndpoint,
+            remote: remoteEndpoint,
+            environment: loopback.clientEnvironment
+        )
+        let server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains(connected: stream) && loopback.clientEvents.contains(connected: nil)
+            }
+        )
+        var pending = client.takeOutbound(path: client.primaryPath)
+        pending.finalizeAllFramesAsFailed()
+
+        XCTAssertTrue(client.writeStream(flow: stream, [UInt8](repeating: 1, count: 256 * 1024)))
+        loopback.clientEnvironment.turn()
+        var outbound = client.takeOutbound(path: client.primaryPath)
+        var times: [NetworkClock.Instant] = []
+        outbound.iterateMutableFrames { frame in
+            times.append(frame.departureTime)
+            return true
+        }
+        XCTAssertGreaterThan(times.count, 2, "a burst of datagrams")
+        XCTAssertTrue(times.allSatisfy { $0 != .zero }, "each carries a departure time: \(times)")
+        XCTAssertEqual(times, times.sorted(), "in order")
+        XCTAssertGreaterThan(times.last ?? .zero, times.first ?? .zero, "spread over time, not all at once")
+        outbound.finalizeAllFramesAsFailed()
+
+        client.teardown(flow: stream)
+        client.close()
+        server.close()
+    }
+
+    /// A stream held back by the peer's flow control reports no room, and says when room opens.
+    func testStandaloneQUICReportsRoomWhenFlowControlCreditArrives() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback)
+        let serverOptions = quicOptions(server: true)
+        serverOptions.modifyConnectionOptions { $0.initialMaxStreamDataBidirectionalRemote = 16 * 1024 }
+        let server = try StandaloneQUICConnection(
+            options: serverOptions,
+            isServer: true,
+            local: remoteEndpoint,
+            remote: localEndpoint,
+            environment: loopback.serverEnvironment
+        )
+        server.connect()
+        client.connect()
+        let stream = try client.openStream()
+        client.connect(flow: stream)
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains(connected: stream) && loopback.clientEvents.contains(connected: nil)
+            }
+        )
+
+        // More than the window: the rest waits for credit.
+        XCTAssertTrue(client.writeStream(flow: stream, [UInt8](repeating: 9, count: 100 * 1024)))
+        XCTAssertTrue(
+            drive(loopback, client, server) { !loopback.serverEvents.newInboundFlows.isEmpty },
+            "the server should see the stream"
+        )
+        let serverStream = try XCTUnwrap(loopback.serverEvents.newInboundFlows.first)
+        // Everything the window allows is sent, and the stream has no more room.
+        let heldBack = drive(loopback, client, server) { (try? client.outboundRoomAvailable(flow: stream)) == 0 }
+        XCTAssertTrue(heldBack, "the peer's window holds the stream back")
+        func roomEvents() -> Int {
+            loopback.clientEvents.filter {
+                if case .outboundRoomAvailable(stream) = $0 { return true } else { return false }
+            }.count
+        }
+        let before = roomEvents()
+
+        // The server reads what arrived, which raises the credit.
+        var total = 0
+        _ = drive(loopback, client, server) {
+            while let read = server.readStream(flow: serverStream), !read.bytes.isEmpty { total += read.bytes.count }
+            return roomEvents() > before
+        }
+        XCTAssertGreaterThan(roomEvents(), before, "room opening is reported")
+
+        client.teardown(flow: stream)
+        server.teardown(flow: serverStream)
+        client.close()
+        server.close()
+    }
+
+    /// The Version Negotiation packet a server would answer `initial` with, listing `versions`: the
+    /// connection IDs of the Initial, swapped.
+    func versionNegotiation(answering initial: [UInt8], listing versions: [UInt32]) -> [UInt8] {
+        // A long header packet: flags, version, then the destination and source connection IDs.
+        let dcidLength = Int(initial[5])
+        let dcid = Array(initial[6..<(6 + dcidLength)])
+        let scidLength = Int(initial[6 + dcidLength])
+        let scid = Array(initial[(7 + dcidLength)..<(7 + dcidLength + scidLength)])
+        var packet: [UInt8] = [0xcf, 0, 0, 0, 0, UInt8(scid.count)] + scid
+        packet += [UInt8(dcid.count)] + dcid
+        for version in versions {
+            packet += [
+                UInt8(version >> 24), UInt8((version >> 16) & 0xff), UInt8((version >> 8) & 0xff),
+                UInt8(version & 0xff),
+            ]
+        }
+        return packet
+    }
+
+    /// A Version Negotiation packet is as short as 7 bytes plus its connection IDs and versions, which can be
+    /// less than the smallest packet that is protected: a server answering a client that has no source
+    /// connection ID with one version it does not share is 19 bytes. It still ends the connection.
+    func testStandaloneQUICAcceptsAShortVersionNegotiation() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback)
+        client.connect()
+        loopback.clientEnvironment.turn()
+        let initial = try XCTUnwrap(client.takeOutboundDatagrams(path: client.primaryPath).first)
+        let negotiation = versionNegotiation(answering: initial, listing: [0x0bad_cafe])
+        XCTAssertLessThan(negotiation.count, 21, "shorter than the smallest protected packet")
+
+        client.receiveFromBelow(path: client.primaryPath, negotiation)
+        loopback.clientEnvironment.turn()
+        var events: [StandaloneEvent] = []
+        while let event = loopback.clientEnvironment.nextEvent() { events.append(event) }
+        XCTAssertTrue(
+            events.contains { if case .disconnected(nil, _) = $0 { return true } else { return false } },
+            "a Version Negotiation with no usable version ends the connection: \(events)"
+        )
+        client.close()
+    }
+
+    /// A client discards a Version Negotiation packet that lists the version it used (RFC 9000 Section 6.2):
+    /// the server has no reason to send one, and acting on it would restart the handshake.
+    func testStandaloneQUICIgnoresVersionNegotiationListingItsVersion() throws {
+        // Control: one that lists only a version the client lacks is understood, and ends the connection.
+        let control = StandaloneLoopback()
+        let controlled = try makeClient(control)
+        controlled.connect()
+        control.clientEnvironment.turn()
+        let controlInitial = try XCTUnwrap(controlled.takeOutboundDatagrams(path: controlled.primaryPath).first)
+        controlled.receiveFromBelow(
+            path: controlled.primaryPath,
+            versionNegotiation(answering: controlInitial, listing: [0x0bad_cafe, 0x0bad_cafd])
+        )
+        control.clientEnvironment.turn()
+        var controlEvents: [StandaloneEvent] = []
+        while let event = control.clientEnvironment.nextEvent() { controlEvents.append(event) }
+        XCTAssertTrue(
+            controlEvents.contains { if case .disconnected(nil, _) = $0 { return true } else { return false } },
+            "a Version Negotiation with no usable version ends the connection: \(controlEvents)"
+        )
+        controlled.close()
+
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback)
+        let server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+        loopback.clientEnvironment.turn()
+        let initial = try XCTUnwrap(client.takeOutboundDatagrams(path: client.primaryPath).first)
+        // The server's reply lists the client's own version, QUIC v1.
+        client.receiveFromBelow(
+            path: client.primaryPath,
+            versionNegotiation(answering: initial, listing: [1, 0x0bad_cafe])
+        )
+        loopback.clientEnvironment.turn()
+        XCTAssertTrue(
+            client.takeOutboundDatagrams(path: client.primaryPath).isEmpty,
+            "the Initial is not sent again"
+        )
+
+        // The handshake goes on with the Initial the server now gets.
+        server.receiveFromBelow(path: server.primaryPath, initial)
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains(connected: nil) && loopback.serverEvents.contains(connected: nil)
+            },
+            "the handshake should complete"
+        )
+        client.close()
+        server.close()
+    }
+
+    /// A stream's outbound room is what its flow control and the connection's allow, and it falls as data
+    /// is queued: a driver that hands what a stream may take to its writer relies on that.
+    func testStandaloneQUICOutboundRoomFallsAsDataIsQueued() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback)
+        let server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+        let flow = try client.openStream()
+        client.connect(flow: flow)
+        XCTAssertTrue(
+            drive(loopback, client, server) { loopback.clientEvents.contains(connected: flow) },
+            "the stream should connect"
+        )
+
+        let before = try client.outboundRoomAvailable(flow: flow)
+        XCTAssertGreaterThan(before, 0, "a connected stream has room")
+        XCTAssertTrue(client.writeStream(flow: flow, [UInt8](repeating: 7, count: 4096)))
+        let after = try client.outboundRoomAvailable(flow: flow)
+        XCTAssertLessThan(after, before, "queued data takes room")
+
+        XCTAssertThrowsError(try client.outboundRoomAvailable(flow: StandaloneFlowID(rawValue: 12345)))
+
+        client.teardown(flow: flow)
+        for inbound in loopback.serverEvents.newInboundFlows { server.teardown(flow: inbound) }
+        client.close()
+        server.close()
+    }
+
+    /// The connection's metadata is there without any flow, once the handshake has completed: it carries
+    /// the peer's datagram frame size and takes the keepalive interval.
+    func testStandaloneQUICConnectionMetadataNeedsNoFlow() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback, datagram: true)
+        let server = try makeServer(loopback, datagram: true)
+        server.connect()
+        client.connect()
+        XCTAssertTrue(
+            drive(loopback, client, server) { loopback.clientEvents.contains(connected: nil) },
+            "the connection should complete its handshake"
+        )
+
+        let metadata = try XCTUnwrap(client.getConnectionMetadata()?.connectionMetadata)
+        XCTAssertEqual(metadata.remoteMaxDatagramFrameSize, 65535)
+        XCTAssertEqual(metadata.getKeepalive(), .zero)
+        metadata.setKeepalive(keepAlive: .seconds(7))
+        XCTAssertEqual(try XCTUnwrap(client.getConnectionMetadata()?.connectionMetadata).getKeepalive(), .seconds(7))
+
+        client.close()
+        server.close()
+    }
+
+    /// Opening a unidirectional stream must not make the streams opened after it unidirectional.
+    func testStandaloneQUICUnidirectionalOpenDoesNotChangeLaterStreams() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback)
+        let server = try makeServer(loopback)
+        server.connect()
+        client.connect()
+
+        let flows = [
+            try client.openStream(unidirectional: true),
+            try client.openStream(),
+            try client.openStream(),
+        ]
+        for flow in flows { client.connect(flow: flow) }
+        XCTAssertTrue(
+            drive(loopback, client, server) { flows.allSatisfy { loopback.clientEvents.contains(connected: $0) } },
+            "the streams should connect"
+        )
+        for flow in flows { XCTAssertTrue(client.writeStream(flow: flow, Array("x".utf8), sendFIN: true)) }
+
+        func streamIDs() -> [UInt64] {
+            loopback.serverEvents.compactMap {
+                if case .newInboundFlow(_, let tag) = $0 { return tag } else { return nil }
+            }
+        }
+        XCTAssertTrue(drive(loopback, client, server) { streamIDs().count == 3 }, "the server should see the streams")
+        XCTAssertEqual(
+            streamIDs().map { $0 & 0x3 },
+            [0x2, 0x0, 0x0],
+            "one unidirectional stream, then two bidirectional ones"
+        )
+
+        for flow in flows { client.teardown(flow: flow) }
+        for case .newInboundFlow(let flow, _) in loopback.serverEvents { server.teardown(flow: flow) }
+        client.close()
+        server.close()
+    }
+
+    /// A connection carries streams and datagram flows both: opening one kind must not depend on, or
+    /// change, the options of the other.
+    func testStandaloneQUICCarriesStreamsAndDatagramFlowsOnOneConnection() throws {
+        let loopback = StandaloneLoopback()
+        let client = try makeClient(loopback, datagram: true)
+        let server = try makeServer(loopback, datagram: true)
+        server.connect()
+        client.connect()
+
+        let stream = try client.openStream()
+        let datagrams = try client.openDatagramFlow()
+        client.connect(flow: stream)
+        client.connect(flow: datagrams)
+        XCTAssertTrue(
+            drive(loopback, client, server) {
+                loopback.clientEvents.contains(connected: stream)
+                    && loopback.clientEvents.contains(connected: datagrams)
+            },
+            "the stream and the datagram flow should connect"
+        )
+        XCTAssertTrue(client.writeStream(flow: stream, Array("stream".utf8), sendFIN: true))
+        XCTAssertTrue(client.writeDatagram(flow: datagrams, Array("datagram".utf8)))
+
+        var received: [StandaloneFlowID: [UInt8]] = [:]
+        let done = drive(loopback, client, server) {
+            for flow in loopback.serverEvents.newInboundFlows {
+                if let read = server.readStream(flow: flow) {
+                    received[flow, default: []].append(contentsOf: read.bytes)
+                } else if let datagram = server.readDatagram(flow: flow) {
+                    received[flow, default: []].append(contentsOf: datagram)
+                }
+            }
+            return Set(received.values.map { String(decoding: $0, as: UTF8.self) }) == ["stream", "datagram"]
+        }
+        XCTAssertTrue(done, "the server should receive the stream's bytes and the datagram: \(received)")
+
         client.close()
         server.close()
     }
