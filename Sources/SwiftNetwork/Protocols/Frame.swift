@@ -804,7 +804,7 @@ public struct Frame: ~Copyable {
     }
 
     /// The time at which the kernel should send the packet, on the absolute clock.
-    var departureTime: NetworkClock.Instant {
+    public var departureTime: NetworkClock.Instant {
         get {
             extras.read(default: .zero) { $0.departureTime }
         }
