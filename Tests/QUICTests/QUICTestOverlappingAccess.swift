@@ -130,7 +130,7 @@ final class QUICTestOverlappingAccessTests: XCTestCase {
         )
     }
 
-    // Scenario: sendFrames(in:) -> QUICPath.addPendingItems -> addPathChallenge -> Migration.resetTimer ->
+    // Scenario: sendFrames(in:) -> QUICPath.addPendingItems -> addPathChallenge -> QUICConnection.resetMigrationTimer ->
     // sendPendingChallenges -> sendFrames(on: waitingPath)
     func testSendFramesOnCurrentPathTriggersChallengeOnWaitingPath() {
         let expectation = XCTestExpectation()
@@ -157,7 +157,7 @@ final class QUICTestOverlappingAccessTests: XCTestCase {
     }
 
     // Scenario: serviceReceivedDatagrams -> inboundStopping -> sendFrames(in:) -> addPendingItems ->
-    // addPathChallenge -> Migration.resetTimer -> sendPendingChallenges ->
+    // addPathChallenge -> QUICConnection.resetMigrationTimer -> sendPendingChallenges ->
     // sendFrames(on: waitingPath)
     func testInboundStoppingTriggersChallengeOnWaitingPath() {
         let expectation = XCTestExpectation()
@@ -185,7 +185,7 @@ final class QUICTestOverlappingAccessTests: XCTestCase {
     }
 
     // Scenario: fireRecoveryTimer -> Recovery.timerFired -> sendPTO -> retransmitOnePacketForced ->
-    // sendFramesFromRecovery -> addPendingItems -> addPathChallenge -> Migration.resetTimer ->
+    // sendFramesFromRecovery -> addPendingItems -> addPathChallenge -> QUICConnection.resetMigrationTimer ->
     // sendPendingChallenges -> sendFrames(on: waitingPath)
     func testRecoveryPTOTimerTriggersChallengeOnWaitingPath() {
         let expectation = XCTestExpectation()
@@ -222,7 +222,7 @@ final class QUICTestOverlappingAccessTests: XCTestCase {
     }
 
     // Scenario: fireDelayedAckTimer -> Ack.timerFired -> sendFrames(delayedACK:true) -> addPendingItems ->
-    // addPathChallenge -> Migration.resetTimer -> sendPendingChallenges ->
+    // addPathChallenge -> QUICConnection.resetMigrationTimer -> sendPendingChallenges ->
     // sendFrames(on: waitingPath)
     func testAckTimerTriggersChallengeOnWaitingPathWhileFlushingOwedAck() {
         let expectation = XCTestExpectation()

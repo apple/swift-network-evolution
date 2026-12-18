@@ -303,10 +303,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         set { migrationWork.pendingMigrationEvents = newValue }
     }
 
-    var isPathRecoveryTimerArmed = false
-
     // RETIRE_CONNECTION_ID frames for CIDs that paths gave up, waiting for the next send.
     var queuedRetireConnectionIDSequences: [UInt64] = []
+    // A CID of the peer's that more than one path sends with, once for each path beyond the first. Only paths over a
+    // companion link share a CID.
+    var sharedDCIDHolders: [QUICConnectionID] = []
     private(set) var crypto: QUICCrypto
 
     var protector: Protector
@@ -341,7 +342,14 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     var unackedKeepaliveCount = 0
 
     var maxPTODuration: NetworkDuration = Constants.defaultMaxPTODuration
-    var pathRecoveryTimeout: NetworkDuration = Constants.defaultPathRecoveryTimeout
+    // How long the connection runs without a path it can use before it is closed
+    var pathRecoveryTimeout: QUICConnectionProtocol.Options.PathRecoveryTimeout = .systemDefault
+    // A path can still be injected after the connection loses its paths, so losing one is not fatal
+    var ignorePathErrors = false
+    // The connection runs over a companion link, whose path comes and goes
+    var isOverCompanion = false
+    // The connection was started as a fallback for another one
+    var isFallbackConnection = false
 
     /// A continuous and an absolute reading of the clock, taken back to back.
     struct ClockSample {
@@ -654,6 +662,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         self.isServer = parameters?.isServer ?? false
         self.logPrefixer.log.logPrefix = self.log.logPrefix
         self.initialInterface = path?.directInterface ?? nil
+        self.isOverCompanion = initialInterface?.interfaceSubtype == .companion
         self.logPrefixer.logIDString = ""
 
         state = .idle
@@ -704,13 +713,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 description: "Path recovery",
                 timerNow: self.now,
                 in: &eventContext
-            ) { _, timerState in
-                self.isPathRecoveryTimerArmed = false
-                if !self.state.isTerminal, self.applicationPendingItems.hasUnsentApplicationData {
-                    self.log.error("No usable path within the path recovery timeout, closing connection")
-                    self.errorToReport = .posix(ETIMEDOUT)
-                    self.close(with: .noError, "path recovery timeout", in: &timerState)
-                }
+            ) { firedAt, timerState in
+                self.pathRecoveryTimerFired(at: firedAt, in: &timerState)
             }
         }
 
@@ -734,6 +738,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
 
         // What the options say about how to migrate, which is known only once they are read
         var multipathService = Parameters.MultipathServiceType.handover
+        var probeSimultaneously = false
+        // QUIC carried inside another protocol only migrates if it was asked to
+        let isNonTransport = parameters.map { quicIsApplicationProtocol(in: $0) } ?? false
+        var migrationForNonTransport = false
         if let parameters,
             let quicOptions = quicOptions(from: parameters, for: .allFlows),
             let protocolOptions = quicOptions.perProtocolOptions
@@ -777,8 +785,11 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
             maxPTODuration = quicConnectionOptions.maxPTODuration
             pathRecoveryTimeout = quicConnectionOptions.pathRecoveryTimeout
+            ignorePathErrors = quicConnectionOptions.ignorePathErrors
 
             multipathService = quicConnectionOptions.multipathService ?? .handover
+            probeSimultaneously = quicConnectionOptions.probeSimultaneously
+            migrationForNonTransport = quicConnectionOptions.migrationForNonTransport
             migration.fallbackThreshold = quicConnectionOptions.fallbackThreshold
             migration.ignoreLinkQuality = quicConnectionOptions.ignoreLinkQuality
             migration.ptoThreshold = quicConnectionOptions.migrationPTOThreshold
@@ -862,10 +873,16 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
 
         // A server follows its peer; a client follows the best path its multipath service allows, or does not migrate.
-        // The service comes from the options, which are only known here.
+        // The service comes from the options, which are only known here. QUIC inside another protocol does not track
+        // its paths at all unless it was asked to migrate.
+        if isNonTransport, !migrationForNonTransport {
+            multipathService = .disabled
+            migration.ignoresEvents = true
+        }
         migration.strategy = Migration.strategy(
             isServer: isServer,
-            multipathService: multipathService
+            multipathService: multipathService,
+            probeSimultaneously: probeSimultaneously
         )
         #if QlogOutput
         // There are 2 ways to setup a Qlog directory, one through the configuration and one through Preferences
@@ -1377,7 +1394,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                     try remoteCIDs.insert(
                         sequenceNumber: QUICConnectionIDList.preferredAddressSequenceNumber,
                         connectionID: preferredAddress.connectionID,
-                        token: preferredAddress.statelessResetToken
+                        token: preferredAddress.statelessResetToken,
+                        preferredAddress: true
                     )
                 } catch {
                     // Not a fatal error
@@ -1391,7 +1409,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 maximumOutOfOrder: 2 * remoteCIDs.activeConnectionIDLimit
             )
             migrationSupported = true
-            migration.addPreferredAddress(preferredAddress)
+            addPreferredAddress(preferredAddress)
         }
     }
 
@@ -2955,8 +2973,14 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
     }
 
+    // Over a companion link the peer may never issue another CID, so a new path can reuse `currentPathDCID`, the one
+    // the current path uses, which the caller reads before it borrows the path.
     @discardableResult
-    func assignNewDCID(to path: inout QUICPath, in eventContext: inout NetworkContext.EventContext) -> Bool {
+    func assignNewDCID(
+        to path: inout QUICPath,
+        reusing currentPathDCID: QUICConnectionID? = nil,
+        in eventContext: inout NetworkContext.EventContext
+    ) -> Bool {
         // A peer that chose a zero-length CID is reached with it on every path
         if isServer, peerUsesZeroLengthCID, path.pathIdentifier != currentPathID {
             log.notice("Using zero length CIDs during migration")
@@ -2989,6 +3013,12 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         }
 
         guard let eligibleCID else {
+            if isOverCompanion, let currentPathDCID {
+                log.notice("Reusing the current path's CID on path \(path.pathIdentifier)")
+                sharedDCIDHolders.append(currentPathDCID)
+                path.assignDCID(currentPathDCID, in: &eventContext)
+                return true
+            }
             log.error("No available DCIDs to assign")
             return false
         }
@@ -3215,7 +3245,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 return
             }
             sendFrames(in: &eventContext)
-            migration.evaluatePathRecoveryTimer(connection: self, in: &eventContext)
         }
 
     }
@@ -3313,6 +3342,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             snapshot.transportRTTVariance = path.rtt.RTTVariance
             path.congestionControlFilloutDataTransferSnapshot(snapshot: &snapshot)
         }
+        snapshot.protocolSpecific = .quic(quicStatistics)
     }
 
     public var protocolEstablishmentReport: ProtocolEstablishmentReport? {
@@ -5900,6 +5930,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         log.debug("Handshake keys discarded")
         // Migration is not allowed during the handshake, so it ran on the current path.
         _ = withCurrentPath { (path: inout QUICPath) in path.handshakeValidated() }
+        // The server's preferred address can be moved to now
+        requestPreferredAddressPath(in: &eventContext)
         runMigrationStrategyForAllPaths(in: &eventContext)
     }
 
@@ -7508,7 +7540,6 @@ extension QUICConnection {
         if !sendFrames(in: &eventContext) {
             log.datapath("Failed to send DATAGRAM frames")
         }
-        migration.evaluatePathRecoveryTimer(connection: self, in: &eventContext)
     }
 
     func setupNewDatagramFlow(
@@ -8022,7 +8053,6 @@ extension QUICConnection {
             let heldAck = ackHeldForBatch
             ackHeldForBatch = false
             sendFrames(delayedACK: heldAck, in: &eventContext)
-            migration.evaluatePathRecoveryTimer(connection: self, in: &eventContext)
             // The batch may have sent an ACK that was held for it, the last thing the connection owed
             checkConnectionIdle(unackedPacketCount: self.ack.unackedPacketCount, in: &eventContext)
             return .consumed
@@ -8402,6 +8432,12 @@ extension QUICConnection {
     // For inbound (local) CIDs
     func retireConnectionID(sequenceNumber: UInt64, in eventContext: inout NetworkContext.EventContext) {
         if let retiredCID = localCIDs.retire(sequenceNumber: sequenceNumber) {
+            // A path that is closing waits for the peer to retire the CID it was reached with, and is gone once it has
+            applyToAllMutablePaths { (path: inout QUICPath) in
+                if path.state == .closing, path.scid == retiredCID {
+                    path.state = .routeUnavailable
+                }
+            }
             deliverNetworkProtocolEvent(
                 flow: .allFlows,
                 event: .init(quicEvent: .retiredInboundConnectionID(retiredCID)),
@@ -8569,6 +8605,23 @@ extension QUICConnection {
     /// Disables active migration on a connection built outside a protocol stack, for tests only.
     func disableActiveMigrationFromExternalTest() {
         migration.disableActiveMigration()
+    }
+
+    /// Adds a CID the connection issued to the peer, for tests only.
+    func insertLocalCIDFromExternalTest(sequence: UInt64, connectionID: QUICConnectionID) {
+        try? localCIDs.insert(
+            sequenceNumber: sequence,
+            connectionID: connectionID,
+            token: QUICStatelessResetToken()
+        )
+    }
+
+    /// Sets the idle timeout both endpoints announced, as their transport parameters do, for tests only.
+    func setIdleTimeoutsFromExternalTest(local: NetworkDuration, remote: NetworkDuration) {
+        localTransportParameters.append(.maxIdleTimeout(duration: local))
+        var remoteParameters = remoteTransportParameters ?? TransportParameters(logPrefixer: logPrefixer)
+        remoteParameters.append(.maxIdleTimeout(duration: remote))
+        remoteTransportParameters = remoteParameters
     }
 }
 

@@ -462,7 +462,8 @@ public struct Interface: Sendable, Hashable, CustomStringConvertible {
         constrained: Bool = false,
         mtu: Int = 0,
         ipv4Netmask: IPv4Address? = nil,
-        ipv4Broadcast: IPv4Address? = nil
+        ipv4Broadcast: IPv4Address? = nil,
+        linkQuality: PathProperties.LinkQuality = .unknown
     ) {
         self.backing = Backing(
             storage: BackingClass.Storage(
@@ -476,7 +477,8 @@ public struct Interface: Sendable, Hashable, CustomStringConvertible {
                 constrained: constrained,
                 mtu: mtu,
                 ipv4Netmask: ipv4Netmask,
-                ipv4Broadcast: ipv4Broadcast
+                ipv4Broadcast: ipv4Broadcast,
+                linkQuality: linkQuality
             )
         )
     }

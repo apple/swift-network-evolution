@@ -62,7 +62,8 @@ enum QUICPathState: CustomStringConvertible, CaseIterable {
         // Route bring-up, as the path manager reports it.
         case (.invalid, .routeAvailable),  // route available
             (.invalid, .routeEstablished),  // initial path, its route already established
-            (.routeAvailable, .routeEstablished):  // route established
+            (.routeAvailable, .routeEstablished),  // route established
+            (.routeUnavailable, .routeAvailable):  // route came back
             return true
 
         // Path validation (RFC 9000 §8.2).
@@ -98,6 +99,16 @@ enum QUICPathState: CustomStringConvertible, CaseIterable {
     // these states.
     var holdsCID: Bool {
         isOpenForSending
+    }
+
+    // The path was given a CID, so it was being validated or used, and has not gone away.
+    var isPastCIDAssignment: Bool {
+        switch self {
+        case .cidAssigned, .probing, .validated, .unreachable, .closing:
+            return true
+        case .invalid, .routeAvailable, .routeEstablished, .routeUnavailable:
+            return false
+        }
     }
 
     var isInvalid: Bool {
@@ -408,14 +419,15 @@ public struct QUICPath: ~Copyable, MultiplexingDatapathPath, AutomaticLowerDatag
     }
 
     // Gives the peer's CID back once the path can no longer send with it. The connection retires
-    // it, unless the peer already has. A zero-length CID is not something the peer can run out
-    // of, and a pre-assigned one belongs to the path, so those are kept.
+    // it, unless the peer already has, or another path still sends with it, as a path over a
+    // companion link can. A zero-length CID is not something the peer can run out of, and a
+    // pre-assigned one belongs to the path, so those are kept.
     private mutating func releaseDCID() {
         guard let dcid, dcid.length > 0, !hasPreAssignedCIDs else {
             return
         }
-        parentProtocol.retireOutboundCID(dcid)
         self.dcid = nil
+        parentProtocol.releaseOutboundCID(dcid)
     }
 
     /// What a new path takes from the paths the connection already has.
