@@ -28,7 +28,7 @@ internal enum SystemResources {
     #if canImport(Android)
     static func getFDLimit() -> UInt64 {
         var existing = rlimit()
-        if getrlimit(RLIMIT_NOFILE, &existing) == 0 {
+        if unsafe getrlimit(RLIMIT_NOFILE, &existing) == 0 {
             return UInt64(existing.rlim_cur)
         }
         return 0

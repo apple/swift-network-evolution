@@ -29,7 +29,7 @@ final class SwiftNetworkSafeAccessTests: NetTestCase {
         let myStruct = withUnsafeBytes(
             of: &ipv4Addr,
             { rawBufferPointer in
-                SafeAccess.loadCStructure(buffer: rawBufferPointer, type: sockaddr_in.self)
+                unsafe SafeAccess.loadCStructure(buffer: rawBufferPointer, type: sockaddr_in.self)
             }
         )
         XCTAssertNotNil(myStruct)
@@ -43,7 +43,7 @@ final class SwiftNetworkSafeAccessTests: NetTestCase {
         let myStruct = withUnsafeBytes(
             of: &test,
             { rawBufferPointer in
-                SafeAccess.loadCStructure(buffer: rawBufferPointer, type: sockaddr_in.self)
+                unsafe SafeAccess.loadCStructure(buffer: rawBufferPointer, type: sockaddr_in.self)
             }
         )
         XCTAssertNil(myStruct)  // This should return nil because of the size of the buffer
@@ -53,11 +53,11 @@ final class SwiftNetworkSafeAccessTests: NetTestCase {
         let myStruct2 = withUnsafeBytes(
             of: &bytes,
             { rawBufferPointer in
-                let misalignedBuffer = UnsafeRawBufferPointer(
+                let misalignedBuffer = unsafe UnsafeRawBufferPointer(
                     start: rawBufferPointer.baseAddress!.advanced(by: 1),
                     count: rawBufferPointer.count
                 )
-                return SafeAccess.loadCStructure(buffer: misalignedBuffer, type: [UInt16].self)
+                return unsafe SafeAccess.loadCStructure(buffer: misalignedBuffer, type: [UInt16].self)
             }
         )
         XCTAssertNil(myStruct2)  // This should return nil because its misaligned

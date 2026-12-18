@@ -40,7 +40,7 @@ internal import SwiftSystem
 #if canImport(CryptoKit)
 internal import CryptoKit
 #elseif canImport(Crypto)
-@preconcurrency internal import Crypto
+@preconcurrency @unsafe internal import Crypto
 #endif
 #endif
 

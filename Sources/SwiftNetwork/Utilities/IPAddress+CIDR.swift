@@ -142,7 +142,7 @@ extension IPv6Address {
             prefixes.contains { (prefix: NAT64Prefix) in
                 let len = Int(prefix.length.rawValue)
                 return withUnsafeBytes(of: prefix.address.address) { prefixBuf in
-                    selfBuf.prefix(len).elementsEqual(prefixBuf.prefix(len))
+                    unsafe selfBuf.prefix(len).elementsEqual(prefixBuf.prefix(len))
                 }
             }
         }

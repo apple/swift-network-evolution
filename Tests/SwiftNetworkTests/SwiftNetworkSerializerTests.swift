@@ -80,30 +80,30 @@ final class SwiftNetworkSerializerTests: NetTestCase {
         let mallocedBuffer = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 1)
 
         // Serialize
-        let writeResult = Serializer.serialize(mallocedBuffer.mutableSpan) { write throws(SerializationError) in
+        let writeResult = unsafe Serializer.serialize(mallocedBuffer.mutableSpan) { write throws(SerializationError) in
             try write.uint8(toWrite.oneByte)
         }
         XCTAssertEqual(writeResult.remainingBytes, 0, "Invalid write result \(writeResult)")
-        XCTAssertEqual(mallocedBuffer[0], toWrite.oneByte, "Invalid buffer value")
+        unsafe XCTAssertEqual(mallocedBuffer[0], toWrite.oneByte, "Invalid buffer value")
 
         let readBuffer = UnsafeRawBufferPointer(mallocedBuffer)
 
         // Validate
-        let validateResult = Deserializer.deserialize(readBuffer.bytes) { read throws(DeserializationError) in
+        let validateResult = unsafe Deserializer.deserialize(readBuffer.bytes) { read throws(DeserializationError) in
             try read.uint8(expect: toWrite.oneByte)
         }
         XCTAssertEqual(validateResult.remainingBytes, 0, "Invalid result \(validateResult)")
 
         // Deserialize
         var toRead: UInt8 = 0
-        let readResult = Deserializer.deserialize(readBuffer.bytes) { read throws(DeserializationError) in
+        let readResult = unsafe Deserializer.deserialize(readBuffer.bytes) { read throws(DeserializationError) in
             try read.uint8(&toRead)
         }
 
         XCTAssertEqual(readResult.remainingBytes, 0, "Invalid read result \(readResult)")
         XCTAssertEqual(toRead, toWrite.oneByte, "Failed to deserialize")
 
-        mallocedBuffer.deallocate()
+        unsafe mallocedBuffer.deallocate()
     }
 
     func testSerializeUInt8Array() {
@@ -1690,7 +1690,7 @@ final class SwiftNetworkSerializerTests: NetTestCase {
             guard index < buffers.count else { return nil }
             let buffer = buffers[index]
             index += 1
-            return _overrideLifetime(buffer.span.bytes, borrowing: self)
+            return unsafe _overrideLifetime(buffer.span.bytes, borrowing: self)
         }
 
         var availableByteCount: Int {
@@ -1895,7 +1895,7 @@ final class SwiftNetworkSerializerTests: NetTestCase {
             0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
         ]
         withUnsafeBytes(of: value) { uuidBytes in
-            XCTAssertEqual([UInt8](uuidBytes), expectedBytes, "UUID bytes mismatch")
+            unsafe XCTAssertEqual([UInt8](uuidBytes), expectedBytes, "UUID bytes mismatch")
         }
         XCTAssertEqual(factory.index, 3)
     }
@@ -1913,7 +1913,7 @@ final class SwiftNetworkSerializerTests: NetTestCase {
         XCTAssertEqual(result.remainingBytes, 0, "Invalid result \(result)")
         let expectedBytes: [UInt8] = Array(1...16)
         withUnsafeBytes(of: value) { uuidBytes in
-            XCTAssertEqual([UInt8](uuidBytes), expectedBytes, "UUID bytes mismatch")
+            unsafe XCTAssertEqual([UInt8](uuidBytes), expectedBytes, "UUID bytes mismatch")
         }
         XCTAssertEqual(factory.index, 16)
     }
@@ -1957,7 +1957,7 @@ final class SwiftNetworkSerializerTests: NetTestCase {
         XCTAssertEqual(u16nbo, 0x0080)
         let expectedUUIDBytes: [UInt8] = Array(0xA0...0xAF)
         withUnsafeBytes(of: uuid) { uuidBytes in
-            XCTAssertEqual([UInt8](uuidBytes), expectedUUIDBytes, "UUID bytes mismatch")
+            unsafe XCTAssertEqual([UInt8](uuidBytes), expectedUUIDBytes, "UUID bytes mismatch")
         }
         XCTAssertEqual(u32nbo, 0x0000_0100)
         XCTAssertEqual(u64, 1)
@@ -2125,8 +2125,8 @@ final class SwiftNetworkSerializerTests: NetTestCase {
         var factory = TestSpanFactory([buffer1, buffer2, buffer3])
 
         let expectedUUID: SystemUUID = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 16) { buf in
-            for i in 0..<16 { buf[i] = UInt8(i + 1) }
-            return buf.baseAddress!.withMemoryRebound(to: SystemUUID.self, capacity: 1) { $0.pointee }
+            for i in 0..<16 { unsafe buf[i] = UInt8(i + 1) }
+            return unsafe buf.baseAddress!.withMemoryRebound(to: SystemUUID.self, capacity: 1) { unsafe $0.pointee }
         }
 
         let result = Deserializer<TestSpanFactory>.deserialize(&factory) { read throws(DeserializationError) in
@@ -3043,43 +3043,46 @@ final class SwiftNetworkSerializerTests: NetTestCase {
 
     // MARK: - InPlaceSerializer factory tests
 
+    // SAFETY: The factory allocates `allocations` in `init` and deallocates them in `deinit`. It is `~Copyable`, and
+    // the spans it hands out are bound to its lifetime.
+    @safe
     struct TestMutableSpanFactory: ~Copyable, SerializerSpanFactory {
         var allocations: [UnsafeMutableBufferPointer<UInt8>]
         var index = 0
 
         init(_ sizes: [Int]) {
-            self.allocations = sizes.map { size in
+            unsafe self.allocations = sizes.map { size in
                 let ptr = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: size)
-                ptr.update(repeating: 0)
-                return ptr
+                unsafe ptr.update(repeating: 0)
+                return unsafe ptr
             }
         }
 
         deinit {
-            for alloc in allocations {
-                alloc.deallocate()
+            for unsafe alloc in unsafe allocations {
+                unsafe alloc.deallocate()
             }
         }
 
         mutating func nextMutableSpan() -> MutableRawSpan? {
-            guard index < allocations.count else { return nil }
-            let alloc = allocations[index]
+            guard unsafe index < allocations.count else { return nil }
+            let alloc = unsafe allocations[index]
             index += 1
-            let span = MutableRawSpan(_unsafeBytes: UnsafeMutableRawBufferPointer(alloc))
-            return _overrideLifetime(span, borrowing: self)
+            let span = unsafe MutableRawSpan(_unsafeBytes: UnsafeMutableRawBufferPointer(alloc))
+            return unsafe _overrideLifetime(span, borrowing: self)
         }
 
         var availableByteCount: Int {
-            allocations.reduce(0) { $0 + $1.count }
+            unsafe allocations.reduce(0) { $0 + $1.count }
         }
 
         var buffers: [[UInt8]] {
-            allocations.map { Array($0) }
+            unsafe allocations.map { unsafe Array($0) }
         }
 
         /// Concatenate all buffers into a single byte array for verification.
         var allBytes: [UInt8] {
-            allocations.flatMap { Array($0) }
+            unsafe allocations.flatMap { unsafe Array($0) }
         }
     }
 
@@ -3270,7 +3273,7 @@ final class SwiftNetworkSerializerTests: NetTestCase {
         frameArray.iterateMutableFrames { frame in
             if let allBytes = frame.bytes {
                 allBytes.withUnsafeBytes { buffer in
-                    bytes.append(contentsOf: buffer)
+                    unsafe bytes.append(contentsOf: buffer)
                 }
             }
             frame.finalize(success: true)
@@ -3650,7 +3653,7 @@ final class SwiftNetworkSerializerTests: NetTestCase {
         let source: [UInt8] = [0xDE, 0xAD, 0xBE, 0xEF]
         var resultFrameArray: FrameArray?
         source.withUnsafeBytes { ptr in
-            let rawSpan = RawSpan(_unsafeBytes: UnsafeRawBufferPointer(ptr))
+            let rawSpan = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(ptr))
             resultFrameArray = Serializer.serialize(frameCapacity: 16) { write in
                 write.span(rawSpan)
             }
@@ -3847,7 +3850,7 @@ final class SwiftNetworkSerializerTests: NetTestCase {
         let spanSource: [UInt8] = [0xCA, 0xFE]
         var resultFrameArray: FrameArray?
         spanSource.withUnsafeBytes { ptr in
-            let rawSpan = RawSpan(_unsafeBytes: UnsafeRawBufferPointer(ptr))
+            let rawSpan = unsafe RawSpan(_unsafeBytes: UnsafeRawBufferPointer(ptr))
             resultFrameArray = Serializer.serialize(frameCapacity: 32) { write in
                 write.uint8(0x01)
                 write.vle(UInt64(63))  // 1-byte VLE: 0x3F

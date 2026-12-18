@@ -1073,11 +1073,19 @@ final class SwiftNetworkQUICStackTests: NetTestCase {
                     datagrams = server.pathStatistic(newPath, .txPackets)
                 }
                 XCTAssertEqual(received, forged.count)
+                #if canImport(Darwin)
+                XCTAssertLessThanOrEqual(
+                    sent,
+                    3 * received,
+                    unsafe "Server sent \(sent) bytes in \(datagrams) datagrams for \(received) received (\(String(format: "%.2f", Double(sent) / Double(max(received, 1))))x)"
+                )
+                #else
                 XCTAssertLessThanOrEqual(
                     sent,
                     3 * received,
                     "Server sent \(sent) bytes in \(datagrams) datagrams for \(received) received (\(String(format: "%.2f", Double(sent) / Double(max(received, 1))))x)"
                 )
+                #endif
 
                 harness.onContext {
                     server.fromExternal { eventContext in

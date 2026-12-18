@@ -127,7 +127,7 @@ final class SwiftNetworkQUICClosedConnectionInboundTests: NetTestCase {
         var bytes: [UInt8]?
         harness.onContext {
             guard var frame = harness.state?.serverInstance.sealTestOneRTTPacket(payload: payload) else { return }
-            bytes = frame.span?.withUnsafeBufferPointer { Array($0) }
+            bytes = frame.span?.withUnsafeBufferPointer { unsafe Array($0) }
             frame.finalize(success: true)
         }
         return bytes

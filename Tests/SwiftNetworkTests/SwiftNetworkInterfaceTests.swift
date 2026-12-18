@@ -77,14 +77,14 @@ final class SwiftNetworkInterfaceTests: NetTestCase {
         // unprivileged process can never raise again -- every later test would fail to open a
         // descriptor.
         var original = rlimit()
-        guard getrlimit(descriptorLimit, &original) == 0 else {
+        guard unsafe getrlimit(descriptorLimit, &original) == 0 else {
             XCTFail("could not read the descriptor limit: errno \(errno)")
             return
         }
 
         var restricted = original
         restricted.rlim_cur = 0
-        guard setrlimit(descriptorLimit, &restricted) == 0 else {
+        guard unsafe setrlimit(descriptorLimit, &restricted) == 0 else {
             XCTFail("could not lower the descriptor limit: errno \(errno)")
             return
         }
@@ -106,7 +106,7 @@ final class SwiftNetworkInterfaceTests: NetTestCase {
         } catch {
             interfaceResult = .failure(error)
         }
-        XCTAssertEqual(setrlimit(descriptorLimit, &original), 0, "could not restore the descriptor limit")
+        unsafe XCTAssertEqual(setrlimit(descriptorLimit, &original), 0, "could not restore the descriptor limit")
 
         switch interfaceResult {
         case .success:
@@ -169,7 +169,7 @@ final class SwiftNetworkInterfaceTests: NetTestCase {
         #endif
         var ipv4Addr2 = sockaddr_in()
         let _ = "10.0.0.1".withCString { p in
-            inet_pton(Int32(AddressFamily.ipv4.rawValue), p, &ipv4Addr2.sin_addr)
+            unsafe inet_pton(Int32(AddressFamily.ipv4.rawValue), p, &ipv4Addr2.sin_addr)
         }
 
         let address2 = IPv4Address(ipv4Addr2.sin_addr.s_addr)
