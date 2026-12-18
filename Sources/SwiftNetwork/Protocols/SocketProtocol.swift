@@ -48,6 +48,7 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
     private var waitingForWritable = false
     private var inputUnacknowledged = false
     private var inputSourceSuspended = false
+    private var isBufferedInputNotificationScheduled = false
     private var incomingFrames = FrameArray()
     private var pendingOutputFrames = FrameArray()
     var localEndpoint: Endpoint?
@@ -483,6 +484,17 @@ public final class SocketDatagramProtocol: BottomDatagramProtocol {
         if inputSourceSuspended {
             inputSourceSuspended = false
             dispatchReadSource?.resume()
+        }
+        // The read source fires only for datagrams still in the kernel, not ones already in `incomingFrames`. If the
+        // upper took fewer than are buffered, tell it again on the next turn so it reads the rest.
+        if !incomingFrames.isEmpty, !isBufferedInputNotificationScheduled {
+            isBufferedInputNotificationScheduled = true
+            // Held until the block runs once
+            async(in: &eventContext) { [self] eventContext in
+                isBufferedInputNotificationScheduled = false
+                guard !incomingFrames.isEmpty else { return }
+                upper.deliverInboundDataAvailableEvent(from: identifier, in: &eventContext)
+            }
         }
         return result
     }
