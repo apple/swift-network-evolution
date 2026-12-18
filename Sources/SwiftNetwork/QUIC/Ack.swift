@@ -1348,4 +1348,52 @@ extension Ack {
         return size
     }
 }
+
+// MARK: - StreamAcknowledgementBatch
+
+/// Stream acknowledgements from one ACK frame, held so that adjacent ranges of a stream are delivered together.
+///
+/// Holds at most one range, so it needs no storage beyond its own fields.
+@available(Network 0.1.0, *)
+struct StreamAcknowledgementBatch {
+    private var flowID: MultiplexedFlowIdentifier?
+    private var offset: UInt64 = 0
+    private var length: UInt64 = 0
+    private var isFinal = false
+
+    /// Holds the range, first delivering the one held unless it ends where this range begins on the same stream.
+    mutating func add(
+        flowID: MultiplexedFlowIdentifier,
+        offset: UInt64,
+        length: UInt64,
+        isFinal: Bool,
+        connection: QUICConnection,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        // Nothing follows a FIN, so a range that carries one is never extended.
+        if self.flowID == flowID, !self.isFinal, self.offset &+ self.length == offset {
+            self.length &+= length
+            self.isFinal = isFinal
+            return
+        }
+        flush(connection: connection, in: &eventContext)
+        self.flowID = flowID
+        self.offset = offset
+        self.length = length
+        self.isFinal = isFinal
+    }
+
+    /// Delivers the held range, if any.
+    mutating func flush(connection: QUICConnection, in eventContext: inout NetworkContext.EventContext) {
+        guard let flowID else { return }
+        self.flowID = nil
+        connection.acknowledgedStream(
+            flowID: flowID,
+            offset: offset,
+            length: length,
+            isFinal: isFinal,
+            in: &eventContext
+        )
+    }
+}
 #endif

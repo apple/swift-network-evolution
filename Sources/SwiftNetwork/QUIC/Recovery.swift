@@ -184,14 +184,6 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
         }
 
         @_optimize(speed)
-        mutating func removeSentPacket(_ packetNumber: PacketNumber) -> PacketContainerEntry? {
-            if let index = indexOfPacketNumber(packetNumber) {
-                return removeSentPacket(at: index)
-            }
-            return nil
-        }
-
-        @_optimize(speed)
         mutating func removeSentPacket(at index: Int) -> PacketContainerEntry {
             // `remove(at:)` is O(count) and runs the full gap-closing analysis
             // even when there is nothing to shift. Acknowledgements arrive
@@ -559,6 +551,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             sentPath sentPathID: MultiplexingPathIdentifier,
             sentEntry: borrowing PacketContainerEntry,
             ackedBytes: inout AckedBytesBatch,
+            streamAcknowledgements: inout StreamAcknowledgementBatch,
             connection: QUICConnection,
             in eventContext: inout NetworkContext.EventContext
         ) {
@@ -607,6 +600,7 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                 packetNumber: sentEntry.packet.number,
                 packetNumberSpace: sentEntry.packet.numberSpace,
                 sentPath: sentPathID,
+                streamAcknowledgements: &streamAcknowledgements,
                 in: &eventContext
             )
         }
@@ -695,12 +689,14 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
             let packetNumberSpace = ackFrame.packetNumberSpace
             var newlyECTAcked: UInt64 = 0
             var ackedBytes = AckedBytesBatch(pathID: pathID, connection: connection)
+            var streamAcknowledgements = StreamAcknowledgementBatch()
 
             let newlyAckedPacketNumbers = findNewlyAckedPackets(ackFrame: ackFrame)
 
             for newlyAckedPacketNumber in newlyAckedPacketNumbers {
-                let ackedEntry = removeSentPacket(newlyAckedPacketNumber)
-                guard let ackedEntry else { continue }
+                // The entry is moved out of the queue once, straight into `ackedEntry`, not through an optional.
+                guard let ackedIndex = indexOfPacketNumber(newlyAckedPacketNumber) else { continue }
+                let ackedEntry = removeSentPacket(at: ackedIndex)
 
                 // We should count all newly acked packets that were originally
                 // sent with either ECT(0) or ECT(1).
@@ -750,10 +746,12 @@ struct Recovery: ~Copyable, PrefixedLoggable, NonCopyableTimerUser {
                     sentPath: sentPathID,
                     sentEntry: ackedEntry,
                     ackedBytes: &ackedBytes,
+                    streamAcknowledgements: &streamAcknowledgements,
                     connection: connection,
                     in: &eventContext
                 )
             }
+            streamAcknowledgements.flush(connection: connection, in: &eventContext)
             ackedBytes.flush(connection: connection)
 
             // Process ECN after packet_acked.
