@@ -151,7 +151,7 @@ public struct TCPProtocol: NetworkProtocol {
             set { if newValue { flags.insert(.disableAckStretching) } else { flags.remove(.disableAckStretching) } }
         }
         public var disableBlackholeDetection: Bool {
-            get { flags.contains(.noOptions) }
+            get { flags.contains(.disableBlackholeDetection) }
             set {
                 if newValue {
                     flags.insert(.disableBlackholeDetection)
