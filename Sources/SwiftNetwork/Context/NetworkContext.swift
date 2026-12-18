@@ -150,7 +150,7 @@ public final class NetworkContext: NetworkContextProtocol, @unchecked Sendable {
         }
         #endif
 
-        internal var protocolEventStates = NetworkGappyArray<ProtocolEventManagerState>()
+        internal var protocolEventStates = NetworkSlotMap<ProtocolEventManagerState>()
         private var standaloneState: StandaloneState?
         internal var standalone: StandaloneState {
             _read { yield standaloneState! }

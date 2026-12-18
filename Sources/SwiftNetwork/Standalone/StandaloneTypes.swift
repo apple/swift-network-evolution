@@ -19,7 +19,7 @@ internal import DequeModule
 struct StandaloneState: ~Copyable {
     /// The state of the links of a standalone protocol, keyed by the slot a link holds. See
     /// `StandaloneLinks.swift`.
-    var links = NetworkGappyArray<StandaloneLinkState>()
+    var links = NetworkSlotMap<StandaloneLinkState>()
     /// The events those links have queued for their owner.
     var events = StandaloneEventQueue()
     /// Where a standalone protocol's datagram frames come from, when the owner supplies them.
