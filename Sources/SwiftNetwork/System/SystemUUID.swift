@@ -44,18 +44,23 @@ public struct SystemUUID: Hashable, Equatable, CustomStringConvertible, Sendable
     static public let empty = SystemUUID(UUIDStorage(repeating: 0x00))
 
     static public func == (lhs: SystemUUID, rhs: SystemUUID) -> Bool {
-        for i in 0..<lhs.storage.count {
-            if lhs.storage[i] != rhs.storage[i] {
-                return false
-            }
-        }
-        return true
+        lhs.words == rhs.words
     }
 
     public func hash(into hasher: inout Hasher) {
-        for i in 0..<storage.count {
-            hasher.combine(storage[i])
+        hasher.combine(words.high)
+        hasher.combine(words.low)
+    }
+
+    private var words: (high: UInt64, low: UInt64) {
+        var high = UInt64(0)
+        var low = UInt64(0)
+        // This for loop is optimized into two 64-bit loads.
+        for i in 0..<8 {
+            high = (high << 8) | UInt64(storage[i])
+            low = (low << 8) | UInt64(storage[i + 8])
         }
+        return (high, low)
     }
 
     public var span: Span<UInt8> {

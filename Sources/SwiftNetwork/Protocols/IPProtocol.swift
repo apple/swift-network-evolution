@@ -87,29 +87,21 @@ public struct IPProtocol: NetworkProtocol {
         case stable = 2
     }
 
+    /// The ECN codepoint, which is the raw value, as the low two bits of the IPv4 TOS or IPv6
+    /// traffic class carry it (RFC 3168).
     public enum ECN: UInt8 {
         /// Non-ECN-capable transport.
         case nonECT = 0
         /// ECN-capable transport (0).
-        case ect0 = 1
+        case ect0 = 2
         /// ECN-capable transport (1).
-        case ect1 = 2
+        case ect1 = 1
         /// Congestion experienced.
         case ce = 3
 
-        init(_ rawValue: UInt8) {
-            switch rawValue {
-            case 0:
-                self = .nonECT
-            case 1:
-                self = .ect0
-            case 2:
-                self = .ect1
-            case 3:
-                self = .ce
-            default:
-                self = .nonECT
-            }
+        /// The codepoint in a TOS or traffic class byte, whose upper bits are the DSCP.
+        init(_ typeOfService: UInt8) {
+            self = ECN(rawValue: typeOfService & 0x3) ?? .nonECT
         }
     }
 
@@ -1866,12 +1858,8 @@ public struct IPProtocol: NetworkProtocol {
 
                     var flow: UInt32 = 0x0000_0060 | (self.flowLabel & UInt32(0xffff_0f00))
 
-                    switch frame.ecnFlag {
-                    case .ect0: flow |= 0x0000_1000
-                    case .ect1: flow |= 0x0000_2000
-                    case .ce: flow |= 0x0000_3000
-                    default: break
-                    }
+                    // The codepoint is the low bits of the traffic class, the top nibble of the second byte
+                    flow |= UInt32(frame.ecnFlag.rawValue) << 12
                     var dscpValue = frame.dscpValue ?? 0
                     if dscpValue == 0, let pathDSCP = self.pathProperties.dscpValue {
                         dscpValue = pathDSCP
