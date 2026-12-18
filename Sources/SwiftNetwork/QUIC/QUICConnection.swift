@@ -7726,6 +7726,7 @@ extension QUICConnection {
         packetNumber: PacketNumber,
         packetNumberSpace: PacketNumberSpace,
         sentPath: MultiplexingPathIdentifier,
+        streamAcknowledgements: inout StreamAcknowledgementBatch,
         in eventContext: inout NetworkContext.EventContext
     ) {
         packet.transmittedItems.allAcknowledged(
@@ -7733,6 +7734,7 @@ extension QUICConnection {
             packetNumber: packetNumber,
             packetNumberSpace: packetNumberSpace,
             sentPath: sentPath,
+            streamAcknowledgements: &streamAcknowledgements,
             in: &eventContext
         )
     }
