@@ -3281,7 +3281,7 @@ open class BaseNetworkProtocolStorage {
 
     // MARK: - Datagram Protocol Instances
 
-    internal var udpInstances = NetworkGappyArray<UDPProtocol.UDPInstance>()
+    internal var udpInstances = NetworkSlotMap<UDPProtocol.UDPInstance>()
 
     public func createUDPInstance() -> (BaseInboundDatagramLinkage, BaseOutboundDatagramLinkage) {
         createUDPInstance(in: &context.eventContext)
@@ -3309,7 +3309,7 @@ open class BaseNetworkProtocolStorage {
         return (inbound, outbound)
     }
 
-    internal var demuxInstances = NetworkGappyArray<DemuxProtocol.DemuxInstance>()
+    internal var demuxInstances = NetworkSlotMap<DemuxProtocol.DemuxInstance>()
 
     public func createDemuxInstance() -> (BaseInboundDatagramLinkage, BaseOutboundDatagramLinkage) {
         let instance = DemuxProtocol.DemuxInstance(context: context)
@@ -3331,7 +3331,7 @@ open class BaseNetworkProtocolStorage {
         return (inbound, outbound)
     }
 
-    internal var ipInstances = NetworkGappyArray<IPProtocol.IPInstance>()
+    internal var ipInstances = NetworkSlotMap<IPProtocol.IPInstance>()
 
     public func createIPInstance() -> (BaseInboundDatagramLinkage, BaseOutboundDatagramLinkage) {
         createIPInstance(in: &context.eventContext)
@@ -3360,7 +3360,7 @@ open class BaseNetworkProtocolStorage {
     }
 
     #if !NETWORK_PRIVATE && !NETWORK_STANDALONE
-    internal var socketDatagramInstances = NetworkGappyArray<SocketDatagramProtocol>()
+    internal var socketDatagramInstances = NetworkSlotMap<SocketDatagramProtocol>()
 
     public func createSocketDatagramInstance() -> BaseOutboundDatagramLinkage {
         let instance = SocketDatagramProtocol(context: context)
@@ -3373,7 +3373,7 @@ open class BaseNetworkProtocolStorage {
     }
     #endif
 
-    internal var bridgeDatagramInstances = NetworkGappyArray<BridgeDatagramProtocol.BridgeInstance>()
+    internal var bridgeDatagramInstances = NetworkSlotMap<BridgeDatagramProtocol.BridgeInstance>()
 
     public func createBridgeDatagramInstance() -> BaseOutboundDatagramLinkage {
         let instance = BridgeDatagramProtocol.BridgeInstance(context: context)
@@ -3410,7 +3410,7 @@ open class BaseNetworkProtocolStorage {
 
     // MARK: - Stream Protocol Instances
 
-    internal var tcpInstances = NetworkGappyArray<TCPProtocol.TCPInstance>()
+    internal var tcpInstances = NetworkSlotMap<TCPProtocol.TCPInstance>()
 
     // TCP straddles the two families: stream data above, datagrams below. The returned
     // inbound linkage is therefore a *datagram* linkage, for lower protocols to attach
@@ -3437,7 +3437,7 @@ open class BaseNetworkProtocolStorage {
     }
 
     #if !NETWORK_PRIVATE && !NETWORK_STANDALONE
-    internal var socketStreamInstances = NetworkGappyArray<SocketStreamProtocol>()
+    internal var socketStreamInstances = NetworkSlotMap<SocketStreamProtocol>()
 
     public func createSocketStreamInstance() -> BaseOutboundStreamLinkage {
         let instance = SocketStreamProtocol(context: context)
@@ -3450,7 +3450,7 @@ open class BaseNetworkProtocolStorage {
     }
     #endif
 
-    internal var bridgeStreamInstances = NetworkGappyArray<BridgeStreamProtocol.BridgeInstance>()
+    internal var bridgeStreamInstances = NetworkSlotMap<BridgeStreamProtocol.BridgeInstance>()
 
     public func createBridgeStreamInstance() -> BaseOutboundStreamLinkage {
         let instance = BridgeStreamProtocol.BridgeInstance(context: context)
@@ -3463,7 +3463,7 @@ open class BaseNetworkProtocolStorage {
         )
     }
 
-    internal var customLinkInstances = NetworkGappyArray<CustomLinkProtocol.CustomLinkInstance>()
+    internal var customLinkInstances = NetworkSlotMap<CustomLinkProtocol.CustomLinkInstance>()
 
     public func createCustomLinkInstance() -> BaseOutboundStreamLinkage {
         let instance = CustomLinkProtocol.CustomLinkInstance(context: context)
@@ -3511,7 +3511,7 @@ open class BaseNetworkProtocolStorage {
     }
 
     #if !NETWORK_NO_SWIFT_QUIC
-    internal var quicInstances = NetworkGappyArray<QUICConnection>()
+    internal var quicInstances = NetworkSlotMap<QUICConnection>()
 
     public func createQUICInstance() -> (
         BaseStreamListenerLinkage, BaseDatagramListenerLinkage, BaseDatagramMultipathLinkage
