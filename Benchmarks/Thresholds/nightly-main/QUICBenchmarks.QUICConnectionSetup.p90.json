@@ -1,5 +1,5 @@
 {
-  "mallocCountTotal" : 646,
+  "mallocCountTotal" : 672,
   "objectAllocCount" : 460,
   "releaseCount" : 2675,
   "retainCount" : 1216,

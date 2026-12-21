@@ -107,6 +107,9 @@ struct StandaloneLinkState: ~Copyable {
         /// The link is a flow of a many-to-many protocol, named by an ID made from its slot. A
         /// one-to-one protocol's only flow, and links that are not flows, have none.
         static let hasFlowID = Flags(rawValue: 1 << 5)
+        /// A lower link the protocol detached from on its own, which closed it without retiring its event
+        /// state: `free` retires it, outside the protocol's call.
+        static let detachedByProtocol = Flags(rawValue: 1 << 6)
     }
 
     // The fields come in the order they are read: the flags and the identity first, which is all
@@ -128,6 +131,11 @@ struct StandaloneLinkState: ~Copyable {
     @inline(always) var closed: Bool {
         get { flags.contains(.closed) }
         set { flags.set(.closed, to: newValue) }
+    }
+
+    var detachedByProtocol: Bool {
+        get { flags.contains(.detachedByProtocol) }
+        set { flags.set(.detachedByProtocol, to: newValue) }
     }
 
     @inline(always) var reportsConnectionEvents: Bool {
@@ -856,6 +864,13 @@ struct StandaloneLowerLink: Hashable {
         eventContext.standalone.links[slot].datagramUpper = .init()
         eventContext.standalone.links[slot].streamUpper = .init()
         eventContext.standalone.links[slot].finalizePendingFrames()
+        // The protocol detached from a path of its own accord, rather than because the owner tore the link
+        // down: the protocol no longer calls the link, so the owner can free it. Tell the owner.
+        if !eventContext.standalone.links[slot].closed, let pathID = eventContext.standalone.links[slot].pathID {
+            eventContext.standalone.links[slot].closed = true
+            eventContext.standalone.links[slot].detachedByProtocol = true
+            eventContext.standalone.events.append(.pathRemoved(pathID))
+        }
     }
 
     func teardown(in eventContext: inout NetworkContext.EventContext) {
@@ -1004,6 +1019,22 @@ struct StandaloneLowerLink: Hashable {
         return context.eventContext.standalone.links[slot].pendingOutbound.drainArrayKeepingCapacity()
     }
 
+    /// Tells the protocol the network below the path is gone. The protocol marks the path unavailable and,
+    /// unless it is the path the connection runs on, takes it down.
+    func deliverDisconnected(error: NetworkError?, context: NetworkContext) {
+        identifier.fromExternal(in: &context.eventContext) { eventContext in
+            guard !eventContext.standalone.links[slot].closed else { return }
+            switch eventContext.standalone.links[slot].kind {
+            case .stream:
+                let upper = eventContext.standalone.links[slot].streamUpper
+                upper.deliverDisconnectedEvent(error: error, from: identifier, in: &eventContext)
+            case .datagram:
+                let upper = eventContext.standalone.links[slot].datagramUpper
+                upper.deliverDisconnectedEvent(error: error, from: identifier, in: &eventContext)
+            }
+        }
+    }
+
     /// Tells the protocol about something that happened to the network, such as viability.
     func deliverNetworkProtocolEvent(_ event: NetworkProtocolEvent, context: NetworkContext) {
         identifier.fromExternal(in: &context.eventContext) { eventContext in
@@ -1031,8 +1062,11 @@ struct StandaloneLowerLink: Hashable {
 
     /// Frees the link's state once the protocol has torn it down, or at close.
     func free(in eventContext: inout NetworkContext.EventContext) {
-        if !eventContext.standalone.links[slot].closed {
+        // A link the protocol detached from is closed but still holds its event state, which is retired
+        // here rather than inside the protocol's call to `detach`.
+        if !eventContext.standalone.links[slot].closed || eventContext.standalone.links[slot].detachedByProtocol {
             eventContext.standalone.links[slot].closed = true
+            eventContext.standalone.links[slot].detachedByProtocol = false
             identifier.retireWithoutOwner(in: &eventContext)
         }
         eventContext.standalone.links[slot].finalizePendingFrames()
