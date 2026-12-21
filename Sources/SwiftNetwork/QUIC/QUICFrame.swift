@@ -785,7 +785,7 @@ struct FramePadding: ~Copyable, QUICFrameProtocol {
             var orResult: UInt8 = 0
             // This loop is auto-vectorized.
             for idx in 0..<vectorSize {
-                orResult |= bytes.unsafeLoad(fromUncheckedByteOffset: offset &+ idx, as: UInt8.self)
+                unsafe orResult |= bytes.unsafeLoad(fromUncheckedByteOffset: offset &+ idx, as: UInt8.self)
             }
             if orResult == 0 {
                 offset &+= vectorSize
@@ -796,7 +796,7 @@ struct FramePadding: ~Copyable, QUICFrameProtocol {
 
         // 2. Read the rest of the bytes in chunks of words.
         while offset &+ wordSize <= count {
-            let word = bytes.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt64.self)
+            let word = unsafe bytes.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt64.self)
 
             if word == 0 {
                 offset &+= wordSize

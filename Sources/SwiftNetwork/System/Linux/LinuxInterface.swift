@@ -54,15 +54,15 @@ internal enum SystemInterface {
         _ index: CUnsignedInt,
         _ name: UnsafeMutablePointer<CChar>?
     ) throws -> UnsafeMutablePointer<CChar>? {
-        try System.syscallOptional {
-            Android.if_indextoname(index, name!)
+        unsafe try System.syscallOptional {
+            unsafe Android.if_indextoname(index, name!)
         }
     }
 
     @inline(never)
     internal static func if_nametoindex(_ name: UnsafePointer<CChar>?) throws -> CUnsignedInt {
         try System.syscall(blocking: false) {
-            Android.if_nametoindex(name!)
+            unsafe Android.if_nametoindex(name!)
         }.result
     }
     #else
@@ -71,15 +71,15 @@ internal enum SystemInterface {
         _ index: CInt,
         _ name: UnsafeMutablePointer<CChar>?
     ) throws -> UnsafeMutablePointer<CChar>? {
-        try System.syscallOptional {
-            sysIfIndexToName(index, name!)
+        unsafe try System.syscallOptional {
+            unsafe sysIfIndexToName(index, name!)
         }
     }
 
     @inline(never)
     internal static func if_nametoindex(_ name: UnsafePointer<CChar>?) throws -> CUnsignedInt {
         try System.syscall(blocking: false) {
-            sysIfNameToIndex(name!)
+            unsafe sysIfNameToIndex(name!)
         }.result
     }
     #endif
@@ -91,14 +91,14 @@ internal enum SystemInterface {
         if name.isEmpty {
             return 65535
         }
-        var ifr = ifreq()
+        var ifr = unsafe ifreq()
         return try name.withCString { ptr in
-            let bytes = UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
-            withUnsafeMutableBytes(of: &ifr.ifr_ifrn.ifrn_name) { dstPtr in
-                dstPtr.copyMemory(from: bytes)
+            let bytes = unsafe UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
+            unsafe withUnsafeMutableBytes(of: &ifr.ifr_ifrn.ifrn_name) { dstPtr in
+                unsafe dstPtr.copyMemory(from: bytes)
             }
-            try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFMTU), ptr: &ifr)
-            return Int(ifr.ifr_ifru.ifru_mtu)
+            unsafe try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFMTU), ptr: &ifr)
+            return unsafe Int(ifr.ifr_ifru.ifru_mtu)
         }
     }
 
@@ -117,14 +117,14 @@ internal enum SystemInterface {
         } else {
             return false
         }
-        var ifr = ifreq()
+        var ifr = unsafe ifreq()
         return try name.withCString { ptr in
-            let bytes = UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
-            withUnsafeMutableBytes(of: &ifr.ifr_ifrn.ifrn_name) { dstPtr in
-                dstPtr.copyMemory(from: bytes)
+            let bytes = unsafe UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
+            unsafe withUnsafeMutableBytes(of: &ifr.ifr_ifrn.ifrn_name) { dstPtr in
+                unsafe dstPtr.copyMemory(from: bytes)
             }
-            try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFFLAGS), ptr: &ifr)
-            if (UInt32(ifr.ifr_ifru.ifru_flags) & UInt32(comparisonFlag)) != 0 {
+            unsafe try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFFLAGS), ptr: &ifr)
+            if unsafe (UInt32(ifr.ifr_ifru.ifru_flags) & UInt32(comparisonFlag)) != 0 {
                 return true
             }
             return false
@@ -136,14 +136,14 @@ internal enum SystemInterface {
         if name.isEmpty {
             return false
         }
-        var ifr = ifreq()
+        var ifr = unsafe ifreq()
         return try name.withCString { ptr in
-            let bytes = UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
-            withUnsafeMutableBytes(of: &ifr.ifr_ifrn.ifrn_name) { dstPtr in
-                dstPtr.copyMemory(from: bytes)
+            let bytes = unsafe UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
+            unsafe withUnsafeMutableBytes(of: &ifr.ifr_ifrn.ifrn_name) { dstPtr in
+                unsafe dstPtr.copyMemory(from: bytes)
             }
-            try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFFLAGS), ptr: &ifr)
-            if (UInt32(ifr.ifr_ifru.ifru_flags) & UInt32(Constants.IFF_LOOPBACK)) != 0 {
+            unsafe try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFFLAGS), ptr: &ifr)
+            if unsafe (UInt32(ifr.ifr_ifru.ifru_flags) & UInt32(Constants.IFF_LOOPBACK)) != 0 {
                 return true
             }
             return false
@@ -156,14 +156,14 @@ internal enum SystemInterface {
             return false
         }
         // struct iwreq pwrq; Could be iwreq used here instead of ifreq
-        var ifr = ifreq()
+        var ifr = unsafe ifreq()
         return try name.withCString { ptr in
-            let bytes = UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
-            withUnsafeMutableBytes(of: &ifr.ifr_ifrn.ifrn_name) { dstPtr in
-                dstPtr.copyMemory(from: bytes)
+            let bytes = unsafe UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
+            unsafe withUnsafeMutableBytes(of: &ifr.ifr_ifrn.ifrn_name) { dstPtr in
+                unsafe dstPtr.copyMemory(from: bytes)
             }
-            try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFHWADDR), ptr: &ifr)
-            if ifr.ifr_ifru.ifru_hwaddr.sa_family == CUnsignedLong(Constants.ARPHRD_IEEE80211) {
+            unsafe try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFHWADDR), ptr: &ifr)
+            if unsafe ifr.ifr_ifru.ifru_hwaddr.sa_family == CUnsignedLong(Constants.ARPHRD_IEEE80211) {
                 return true
             }
             return false
@@ -175,14 +175,14 @@ internal enum SystemInterface {
         if name.isEmpty {
             return false
         }
-        var ifr = ifreq()
+        var ifr = unsafe ifreq()
         return try name.withCString { ptr in
-            let bytes = UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
-            withUnsafeMutableBytes(of: &ifr.ifr_ifrn.ifrn_name) { dstPtr in
-                dstPtr.copyMemory(from: bytes)
+            let bytes = unsafe UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
+            unsafe withUnsafeMutableBytes(of: &ifr.ifr_ifrn.ifrn_name) { dstPtr in
+                unsafe dstPtr.copyMemory(from: bytes)
             }
-            try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFHWADDR), ptr: &ifr)
-            if ifr.ifr_ifru.ifru_hwaddr.sa_family == CUnsignedLong(Constants.ARPHRD_ETHER) {
+            unsafe try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFHWADDR), ptr: &ifr)
+            if unsafe ifr.ifr_ifru.ifru_hwaddr.sa_family == CUnsignedLong(Constants.ARPHRD_ETHER) {
                 return true
             }
             return false
@@ -194,14 +194,14 @@ internal enum SystemInterface {
         if name.isEmpty {
             return 0
         }
-        var ifr = ifreq()
+        var ifr = unsafe ifreq()
         return try name.withCString { ptr in
-            let bytes = UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
-            withUnsafeMutableBytes(of: &ifr.ifr_ifrn.ifrn_name) { dstPtr in
-                dstPtr.copyMemory(from: bytes)
+            let bytes = unsafe UnsafeRawBufferPointer(start: ptr, count: name.count + 1)
+            unsafe withUnsafeMutableBytes(of: &ifr.ifr_ifrn.ifrn_name) { dstPtr in
+                unsafe dstPtr.copyMemory(from: bytes)
             }
-            try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFFLAGS), ptr: &ifr)
-            return UInt32(ifr.ifr_ifru.ifru_flags)
+            unsafe try System.ioctl(fd: socket, request: CUnsignedLong(Constants.SIOCGIFFLAGS), ptr: &ifr)
+            return unsafe UInt32(ifr.ifr_ifru.ifru_flags)
         }
     }
 
@@ -242,19 +242,19 @@ internal enum SystemInterface {
                 throw NetworkError.posix(error)
             }
             #if canImport(Android)
-            guard let nameBuffer = try SystemInterface.if_indextoname(index, bufferAddress) else {
+            guard let nameBuffer = unsafe try SystemInterface.if_indextoname(index, bufferAddress) else {
                 let error = errno
                 Logger.system.error("Android if_indextoname failed for interface index \(index): \(error)")
                 throw NetworkError.posix(error)
             }
             #else
-            guard let nameBuffer = try SystemInterface.if_indextoname(CInt(index), bufferAddress) else {
+            guard let nameBuffer = unsafe try SystemInterface.if_indextoname(CInt(index), bufferAddress) else {
                 let error = errno
                 Logger.system.error("if_indextoname failed for interface index \(index): \(error)")
                 throw NetworkError.posix(error)
             }
             #endif
-            return String(cString: nameBuffer)
+            return unsafe String(cString: nameBuffer)
         }
     }
 }

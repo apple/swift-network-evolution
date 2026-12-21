@@ -128,17 +128,17 @@ final class SwiftNetworkAddressTests: NetTestCase {
 
         var sinAddr4 = sockaddr_in()
         let _ = "10.0.0.1".withCString { p in
-            inet_pton(Int32(AddressFamily.ipv4.rawValue), p, &sinAddr4.sin_addr)
+            unsafe inet_pton(Int32(AddressFamily.ipv4.rawValue), p, &sinAddr4.sin_addr)
         }
 
         let v4Address = IPv4Address(sinAddr4.sin_addr.s_addr)
-        let _ = try v4Address.withSockAddr { (ptr, size) in
-            XCTAssertTrue(ptr.pointee.sa_family == AddressFamily.ipv4.rawValue)
+        let _ = unsafe try v4Address.withSockAddr { (ptr, size) in
+            unsafe XCTAssertTrue(ptr.pointee.sa_family == AddressFamily.ipv4.rawValue)
         }
 
         let v6Address = IPv6Address.loopback
-        let _ = try v6Address.withSockAddr { (ptr, size) in
-            XCTAssertTrue(ptr.pointee.sa_family == AddressFamily.ipv6.rawValue)
+        let _ = unsafe try v6Address.withSockAddr { (ptr, size) in
+            unsafe XCTAssertTrue(ptr.pointee.sa_family == AddressFamily.ipv6.rawValue)
         }
     }
 

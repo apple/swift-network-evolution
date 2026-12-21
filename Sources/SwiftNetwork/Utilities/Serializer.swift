@@ -91,27 +91,27 @@ public enum Serializable {
     func serialize(into buffer: inout [UInt8]) {
         switch self {
         case .uint8(let value):
-            withUnsafeBytes(of: value) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: value) { unsafe buffer.append(contentsOf: $0) }
         case .uint16(let value):
-            withUnsafeBytes(of: value) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: value) { unsafe buffer.append(contentsOf: $0) }
         case .int16(let value):
-            withUnsafeBytes(of: value) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: value) { unsafe buffer.append(contentsOf: $0) }
         case .uint32(let value):
-            withUnsafeBytes(of: value) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: value) { unsafe buffer.append(contentsOf: $0) }
         case .int32(let value):
-            withUnsafeBytes(of: value) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: value) { unsafe buffer.append(contentsOf: $0) }
         case .uint64(let value):
-            withUnsafeBytes(of: value) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: value) { unsafe buffer.append(contentsOf: $0) }
         case .uint16NetworkByteOrder(let value):
-            withUnsafeBytes(of: value.bigEndian) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: value.bigEndian) { unsafe buffer.append(contentsOf: $0) }
         case .uint32NetworkByteOrder(let value):
-            withUnsafeBytes(of: value.bigEndian) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: value.bigEndian) { unsafe buffer.append(contentsOf: $0) }
         case .uint64NetworkByteOrder(let value):
-            withUnsafeBytes(of: value.bigEndian) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: value.bigEndian) { unsafe buffer.append(contentsOf: $0) }
         case .vle(let value):
             value.variableLengthEncodeInto(&buffer)
         case .uuid(let value):
-            withUnsafeBytes(of: value) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: value) { unsafe buffer.append(contentsOf: $0) }
         case .fixedLengthUTF8(let value, let byteCount):
             let utf8 = value.utf8
             let utf8Length = utf8.count
@@ -128,7 +128,7 @@ public enum Serializable {
             buffer.append(contentsOf: value)
         case .string(let value):
             let utf8 = value.utf8
-            withUnsafeBytes(of: UInt16(utf8.count).littleEndian) { buffer.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt16(utf8.count).littleEndian) { unsafe buffer.append(contentsOf: $0) }
             buffer.append(contentsOf: utf8)
         #if !NETWORK_EMBEDDED && !NETWORK_DRIVERKIT
         case .data(let value):
@@ -484,7 +484,7 @@ public struct InPlaceSerializer<Factory: SerializerSpanFactory & ~Copyable & ~Es
             return
         }
 
-        currentSpan.storeBytes(of: value, toByteOffset: cursor, as: T.self)
+        unsafe currentSpan.storeBytes(of: value, toByteOffset: cursor, as: T.self)
         moveCursorUnchecked(length)
     }
 
@@ -501,7 +501,7 @@ public struct InPlaceSerializer<Factory: SerializerSpanFactory & ~Copyable & ~Es
         // Copy value bytes into scratch space
         withUnsafeBytes(of: value) { src in
             for i in 0..<length {
-                scratchSpace![i] = src[i]
+                scratchSpace![i] = unsafe src[i]
             }
         }
         // Write from scratch space across spans
@@ -654,15 +654,15 @@ public struct InPlaceSerializer<Factory: SerializerSpanFactory & ~Copyable & ~Es
             if available > 0 {
                 source.withUnsafeBytes { srcBuffer in
                     currentSpan.withUnsafeMutableBytes { dstBuffer in
-                        let dst = UnsafeMutableRawBufferPointer(
+                        let dst = unsafe UnsafeMutableRawBufferPointer(
                             start: dstBuffer.baseAddress! + cursor,
                             count: available
                         )
-                        let src = UnsafeRawBufferPointer(
+                        let src = unsafe UnsafeRawBufferPointer(
                             start: srcBuffer.baseAddress! + written,
                             count: available
                         )
-                        dst.copyMemory(from: src)
+                        unsafe dst.copyMemory(from: src)
                     }
                 }
                 try moveCursor(available)
@@ -690,10 +690,10 @@ public struct InPlaceSerializer<Factory: SerializerSpanFactory & ~Copyable & ~Es
             return
         }
         // Fast path, only a single span
-        var sourceSpan = currentSpan._mutatingExtracting(unchecked: cursor..<(cursor &+ length))
+        var sourceSpan = unsafe currentSpan._mutatingExtracting(unchecked: cursor..<(cursor &+ length))
         source.withUnsafeBytes { srcBuffer in
             sourceSpan.withUnsafeMutableBytes { dstBuffer in
-                dstBuffer.copyMemory(from: srcBuffer)
+                unsafe dstBuffer.copyMemory(from: srcBuffer)
             }
         }
         moveCursorUnchecked(length)
@@ -766,7 +766,7 @@ public struct FrameSerializer: ~Copyable {
             var mutableSpan = outputSpan.mutableSpan
             var mutableBytes = mutableSpan.mutableBytes
             mutableBytes.withUnsafeMutableBytes { buffer in
-                var outputRawSpan = OutputRawSpan(buffer: buffer, initializedCount: 0)
+                var outputRawSpan = unsafe OutputRawSpan(buffer: buffer, initializedCount: 0)
                 body(&outputRawSpan)
                 cursor = outputRawSpan.byteCount
             }
@@ -787,7 +787,7 @@ public struct FrameSerializer: ~Copyable {
     /// Writes a fixed-size value into an output span.
     private mutating func writeFixedSize<T: BitwiseCopyable>(_ value: T) {
         withOutputSpan(length: MemoryLayout<T>.size) { outputSpan in
-            outputSpan.append(value, as: T.self)
+            unsafe outputSpan.append(value, as: T.self)
         }
     }
 
@@ -877,9 +877,9 @@ public struct FrameSerializer: ~Copyable {
         let extraBytes = byteCount - utf8Bytes.byteCount
 
         withOutputSpan(length: byteCount) { outputSpan in
-            outputSpan.withUnsafeMutableBytes { mutableBuffer, _ in
+            unsafe outputSpan.withUnsafeMutableBytes { mutableBuffer, _ in
                 utf8Bytes.withUnsafeBytes { utf8Buffer in
-                    mutableBuffer.copyMemory(from: utf8Buffer)
+                    unsafe mutableBuffer.copyMemory(from: utf8Buffer)
                 }
             }
             if extraBytes > 0 {
@@ -897,9 +897,9 @@ public struct FrameSerializer: ~Copyable {
 
     public mutating func span(_ value: RawSpan) {
         withOutputSpan(length: value.byteCount) { outputSpan in
-            outputSpan.withUnsafeMutableBytes { toBuffer, _ in
+            unsafe outputSpan.withUnsafeMutableBytes { toBuffer, _ in
                 value.withUnsafeBytes { fromBuffer in
-                    toBuffer.copyMemory(from: fromBuffer)
+                    unsafe toBuffer.copyMemory(from: fromBuffer)
                 }
             }
         }

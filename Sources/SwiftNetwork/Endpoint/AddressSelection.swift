@@ -74,7 +74,7 @@ extension IPv6Address {
     var isTeredo: Bool {
         var firstChunk = self.addressValue.0
         return withUnsafeBytes(of: &firstChunk) {
-            $0[0] == 0x20 && $0[1] == 0x01 && $0[2] == 0x00 && $0[3] == 0x00
+            unsafe $0[0] == 0x20 && $0[1] == 0x01 && $0[2] == 0x00 && $0[3] == 0x00
         }
     }
 
@@ -88,7 +88,7 @@ extension IPv6Address {
     /// Whether this is a 6bone address (`3ffe::/16`).
     var is6bone: Bool {
         var firstChunk = self.addressValue.0
-        return withUnsafeBytes(of: &firstChunk) { $0[0] == 0x3f && $0[1] == 0xfe }
+        return withUnsafeBytes(of: &firstChunk) { unsafe $0[0] == 0x3f && $0[1] == 0xfe }
     }
 
     /// The RFC 6724 precedence of this address.
@@ -116,7 +116,7 @@ extension IPv6Address {
         if isSiteLocal { return .siteLocal }
         guard isMulticast else { return .global }
         // A multicast address carries its scope in the low nibble of the second byte.
-        return withUnsafeBytes(of: address) { RFC6724Scope(rawValue: Int($0[1] & 0x0f)) ?? .global }
+        return withUnsafeBytes(of: address) { unsafe RFC6724Scope(rawValue: Int($0[1] & 0x0f)) ?? .global }
     }
 }
 

@@ -263,7 +263,9 @@ struct PathParameters: Hashable, CustomStringConvertible {
             /// mutating the default every other value reads; it is also why `nonisolated(unsafe)` is
             /// sound, since nothing ever mutates it. A computed property would allocate one per value,
             /// defeating the point.
-            nonisolated(unsafe) static let empty = InterfacePreferenceValuesBacking()
+            // SAFETY: Nothing mutates `empty`. This `static let` keeps it shared, so
+            // `ensureUniquelyReferencedBacking()` copies it before any write.
+            @safe nonisolated(unsafe) static let empty = InterfacePreferenceValuesBacking()
         }
         private var backing: InterfacePreferenceValuesBacking = .empty
 
@@ -415,7 +417,9 @@ struct PathParameters: Hashable, CustomStringConvertible {
             /// mutating the default every other value reads; it is also why `nonisolated(unsafe)` is
             /// sound, since nothing ever mutates it. A computed property would allocate one per value,
             /// defeating the point.
-            nonisolated(unsafe) static let empty = ProtocolValuesBacking()
+            // SAFETY: Nothing mutates `empty`. This `static let` keeps it shared, so
+            // `ensureUniquelyReferencedBacking()` copies it before any write.
+            @safe nonisolated(unsafe) static let empty = ProtocolValuesBacking()
         }
         private var backing: ProtocolValuesBacking = .empty
 

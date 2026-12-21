@@ -290,7 +290,7 @@ final class ProtectorTests: XCTestCase {
 
         try protector.seal(&clientPacket, frame: &frame)
         if let buffer = frame.span {
-            let data = buffer.withUnsafeBytes { Data($0) }
+            let data = buffer.withUnsafeBytes { unsafe Data($0) }
             XCTAssertEqual(data, Data(expectedClientPacket))
         } else {
             XCTFail()
@@ -351,7 +351,7 @@ final class ProtectorTests: XCTestCase {
         )
         try protector.seal(&serverPacket, frame: &serverFrame)
         if let buffer = serverFrame.span {
-            let data = buffer.withUnsafeBytes { Data($0) }
+            let data = buffer.withUnsafeBytes { unsafe Data($0) }
             XCTAssertEqual(data, Data(expectedServerPacket))
         } else {
             XCTFail()
@@ -601,7 +601,7 @@ final class ProtectorTests: XCTestCase {
         packet.identifier = PacketIdentifier(space: .initial, number: pnTwo)
         try protector.open(&packet, frame: &frame)
         if let buffer = frame.span {
-            let data = buffer.withUnsafeBytes { Data($0) }
+            let data = buffer.withUnsafeBytes { unsafe Data($0) }
             XCTAssertEqual(data, Data(expectedClientPacket))
         } else {
             XCTFail()
@@ -814,7 +814,7 @@ final class ProtectorTests: XCTestCase {
 
         try protector.seal(&packet, frame: &frame)
         if let buffer = frame.span {
-            let data = buffer.withUnsafeBytes { Data($0) }
+            let data = buffer.withUnsafeBytes { unsafe Data($0) }
             XCTAssertEqual(data, Data(expectedServerPacket))
         } else {
             XCTFail()
@@ -908,7 +908,7 @@ final class ProtectorTests: XCTestCase {
         packet.identifier = PacketIdentifier(space: .handshake, number: pnOne)
         try protector.open(&packet, frame: &frame)
         if let buffer = frame.span {
-            let data = buffer.withUnsafeBytes { Data($0) }
+            let data = buffer.withUnsafeBytes { unsafe Data($0) }
             XCTAssertEqual(data, Data(expectedClientPacket))
         } else {
             XCTFail()
@@ -1002,7 +1002,7 @@ final class ProtectorTests: XCTestCase {
         packet.identifier = PacketIdentifier(space: .handshake, number: pnOne)
         XCTAssertThrowsError(try protector.open(&packet, frame: &frame))
         if let buffer = frame.span {
-            let data = buffer.withUnsafeBytes { Data($0) }
+            let data = buffer.withUnsafeBytes { unsafe Data($0) }
             XCTAssertNotEqual(data, Data(expectedClientPacket))
         } else {
             XCTFail()
@@ -1098,7 +1098,7 @@ final class ProtectorTests: XCTestCase {
         packet.identifier = PacketIdentifier(space: .handshake, number: pnOne)
         XCTAssertThrowsError(try protector.open(&packet, frame: &frame))
         if let buffer = frame.span {
-            let data = buffer.withUnsafeBytes { Data($0) }
+            let data = buffer.withUnsafeBytes { unsafe Data($0) }
             XCTAssertNotEqual(data, Data(expectedClientPacket))
         } else {
             XCTFail()
@@ -1278,7 +1278,7 @@ final class ProtectorTests: XCTestCase {
 
         try protector.seal(&packet, frame: &frame)
         if let buffer = frame.span {
-            let data = buffer.withUnsafeBytes { Data($0) }
+            let data = buffer.withUnsafeBytes { unsafe Data($0) }
             XCTAssertEqual(data, Data(expectedServerPacket))
         } else {
             XCTFail()
@@ -1369,7 +1369,7 @@ final class ProtectorTests: XCTestCase {
         packet.identifier = PacketIdentifier(space: .handshake, number: pnOne)
         try protector.open(&packet, frame: &frame)
         if let buffer = frame.span {
-            let data = buffer.withUnsafeBytes { Data($0) }
+            let data = buffer.withUnsafeBytes { unsafe Data($0) }
             XCTAssertEqual(data, Data(expectedClientPacket))
         } else {
             XCTFail()
@@ -1460,7 +1460,7 @@ final class ProtectorTests: XCTestCase {
         packet.identifier = PacketIdentifier(space: .handshake, number: pnOne)
         XCTAssertThrowsError(try protector.open(&packet, frame: &frame))
         if let buffer = frame.span {
-            let data = buffer.withUnsafeBytes { Data($0) }
+            let data = buffer.withUnsafeBytes { unsafe Data($0) }
             XCTAssertNotEqual(data, Data(expectedClientPacket))
         } else {
             XCTFail()
@@ -1551,7 +1551,7 @@ final class ProtectorTests: XCTestCase {
         packet.identifier = PacketIdentifier(space: .handshake, number: pnOne)
         XCTAssertThrowsError(try protector.open(&packet, frame: &frame))
         if let buffer = frame.span {
-            let data = buffer.withUnsafeBytes { Data($0) }
+            let data = buffer.withUnsafeBytes { unsafe Data($0) }
             XCTAssertNotEqual(data, Data(expectedClientPacket))
         } else {
             XCTFail()
@@ -1591,7 +1591,7 @@ final class ProtectorTests: XCTestCase {
         guard let span = frame.span else {
             throw XCTSkip("Frame has no bytes")
         }
-        return span.withUnsafeBytes { Data($0) }
+        return span.withUnsafeBytes { unsafe Data($0) }
     }
 
     private func makeServerInitialProtector() -> Protector {

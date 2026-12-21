@@ -592,15 +592,18 @@ final class SwiftNetworkConnectionTests: NetTestCase {
         )
     }
 
+    // SAFETY: `init` allocates `buffer` and `deinit` deallocates it. `buffer` is a `var`, but no test reassigns
+    // it, so the memory lives as long as the object.
+    @safe
     class TestWrappedBuffer {
         var buffer: UnsafeMutableRawBufferPointer
         init(capacity: Int) {
-            buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 1)
-            buffer.initializeMemory(as: UInt8.self, repeating: UInt8(0))
+            unsafe buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 1)
+            unsafe buffer.initializeMemory(as: UInt8.self, repeating: UInt8(0))
         }
 
         deinit {
-            buffer.deallocate()
+            unsafe buffer.deallocate()
         }
     }
 
@@ -672,7 +675,7 @@ final class SwiftNetworkConnectionTests: NetTestCase {
             switch result {
             case .success(let stream):
                 group.enter()
-                stream.send(wrappedBuffer.buffer, owner: wrappedBuffer, isComplete: true) { sendResult in
+                unsafe stream.send(wrappedBuffer.buffer, owner: wrappedBuffer, isComplete: true) { sendResult in
                     switch sendResult {
                     case .success:
                         break
@@ -711,25 +714,29 @@ final class SwiftNetworkConnectionTests: NetTestCase {
 
     func testCInterop() throws {
         func toCRetained(_ connection: NetworkChannelBase) -> UnsafeMutableRawPointer {
-            Unmanaged.passRetained(connection).toOpaque()
+            unsafe Unmanaged.passRetained(connection).toOpaque()
         }
 
         func fromC(_ connection: UnsafeRawPointer) {
-            switch Unmanaged<NetworkChannelBase>.fromOpaque(connection).takeUnretainedValue().kind {
+            switch unsafe Unmanaged<NetworkChannelBase>.fromOpaque(connection).takeUnretainedValue().kind {
             case .tcp:
-                let tcpConnection = Unmanaged<NetworkConnection<TCP>>.fromOpaque(connection).takeUnretainedValue()
+                let tcpConnection = unsafe Unmanaged<NetworkConnection<TCP>>.fromOpaque(connection)
+                    .takeUnretainedValue()
                 XCTAssertNotNil(tcpConnection)
             case .udp:
-                let udpConnection = Unmanaged<NetworkConnection<UDP>>.fromOpaque(connection).takeUnretainedValue()
+                let udpConnection = unsafe Unmanaged<NetworkConnection<UDP>>.fromOpaque(connection)
+                    .takeUnretainedValue()
                 XCTAssertNotNil(udpConnection)
             case .quic:
-                let quicConnection = Unmanaged<NetworkConnection<QUIC>>.fromOpaque(connection).takeUnretainedValue()
+                let quicConnection = unsafe Unmanaged<NetworkConnection<QUIC>>.fromOpaque(connection)
+                    .takeUnretainedValue()
                 XCTAssertNotNil(quicConnection)
             case .tls:
-                let tlsConnection = Unmanaged<NetworkConnection<TLS>>.fromOpaque(connection).takeUnretainedValue()
+                let tlsConnection = unsafe Unmanaged<NetworkConnection<TLS>>.fromOpaque(connection)
+                    .takeUnretainedValue()
                 XCTAssertNotNil(tlsConnection)
             case .noTransport:
-                let noTransportConnection = Unmanaged<NetworkConnection<NoTransport>>.fromOpaque(connection)
+                let noTransportConnection = unsafe Unmanaged<NetworkConnection<NoTransport>>.fromOpaque(connection)
                     .takeUnretainedValue()
                 XCTAssertNotNil(noTransportConnection)
             }
@@ -739,17 +746,17 @@ final class SwiftNetworkConnectionTests: NetTestCase {
             UDP()
         }
         XCTAssertNotNil(c1)
-        let toC1 = toCRetained(c1)
-        XCTAssertNotNil(toC1)
-        fromC(toC1)
+        let toC1 = unsafe toCRetained(c1)
+        unsafe XCTAssertNotNil(toC1)
+        unsafe fromC(toC1)
 
         let c2 = NetworkConnection(to: Endpoint(address: IPv4Address.loopback, port: 7777)) {
             QUIC(alpn: ["QUICTest"])
         }
         XCTAssertNotNil(c2)
-        let toC2 = toCRetained(c2)
-        XCTAssertNotNil(toC2)
-        fromC(toC2)
+        let toC2 = unsafe toCRetained(c2)
+        unsafe XCTAssertNotNil(toC2)
+        unsafe fromC(toC2)
     }
 
     func testUDPInvalidParameters() {
@@ -1243,7 +1250,7 @@ final class SwiftNetworkConnectionTests: NetTestCase {
                             XCTAssertEqual(span[2], 3)
                         }
                         .rx { handler in
-                            injection = handler
+                            unsafe injection = handler
                         }
                 }
             }.localEndpoint(Endpoint(address: IPv4Address.loopback, port: 7777))
@@ -1275,7 +1282,7 @@ final class SwiftNetworkConnectionTests: NetTestCase {
 
         }
 
-        if let injection {
+        if let injection = unsafe injection {
             NetworkContext.implicitContext.async {
                 injection([4, 5, 6].span)
             }

@@ -655,7 +655,7 @@ extension InPlaceSerializer where Factory: ~Escapable, Factory: ~Copyable {
             moveCursorUnchecked(length)
             return
         }
-        try self.span(value.connectionIDStorage.span.bytes.extracting(unchecked: 0..<length))
+        unsafe try self.span(value.connectionIDStorage.span.bytes.extracting(unchecked: 0..<length))
     }
 
     @_optimize(speed)
