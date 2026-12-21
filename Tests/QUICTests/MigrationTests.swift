@@ -31,169 +31,15 @@ import XCTest
 #endif
 
 @available(Network 0.1.0, *)
-let migrationTestsLogPrefixer: LogPrefixer = LogPrefixer("[MigrationTests]")
-
-@available(Network 0.1.0, *)
-final class MigrationTests: XCTestCase {
-    var connection: QUICConnection!
-    // The base linkages are storage-backed, so lower harnesses have to come from storage
-    // rather than being wrapped in a bare linkage.
-    let storage = TestNetworkProtocolStorage(context: .implicitContext)
-
-    static let oldCID = QUICConnectionID([0xA1, 0xA2, 0xA3, 0xA4])!
-    static let newCID = QUICConnectionID([0xB1, 0xB2, 0xB3, 0xB4])!
-    static let otherCID = QUICConnectionID([0xC1, 0xC2, 0xC3, 0xC4])!
-
-    override func setUp() {
-        connection = NetworkContext.implicitContext.onQueue {
-            QUICConnection(context: .implicitContext)
-        }
-
-        let expectation = XCTestExpectation()
-        connection.context.async {
-            self.setUpConnection(parameters: nil)
-            expectation.fulfill()
-        }
-        wait(for: [expectation], timeout: 5.0)
-    }
-
-    // These connections never run a handshake, so most tests confirm it straight away: the
-    // migration strategy does not run before then.
-    private func setUpConnection(parameters: Parameters?, handshakeConfirmed: Bool = true) {
-        try? self.connection.setup(remote: nil, local: nil, parameters: parameters, path: nil)
-        self.connection.recovery = Recovery(logPrefixer: migrationTestsLogPrefixer)
-        self.connection.recovery.connection = self.connection
-        if handshakeConfirmed {
-            confirmHandshake()
-        }
-    }
-
-    // Confirms the handshake the way a real one does, minus the handshake itself, which
-    // `confirmHandshake` otherwise waits for.
-    private func confirmHandshake() {
-        connection.state = .connected
-        connection.fromExternal { eventContext in
-            self.connection.confirmHandshake(in: &eventContext)
-        }
-    }
-
-    // Replaces the connection `setUp` made with a fresh one. The old connection holds itself through
-    // its metadata handlers and its recovery, and only closing it breaks those cycles, so it is torn
-    // down here. `tearDown` does the same for whichever connection the test ends with.
-    private func replaceConnection(parameters: Parameters?, handshakeConfirmed: Bool) {
-        connection.destroyFromExternalTest()
-        connection = QUICConnection(context: .implicitContext)
-        setUpConnection(parameters: parameters, handshakeConfirmed: handshakeConfirmed)
-    }
-
-    // Replaces the client connection `setUp` made with a server one. Must be called before any
-    // path is made.
-    private func becomeServer(handshakeConfirmed: Bool = true) {
-        var parameters = Parameters(context: .implicitContext)
-        parameters.isServer = true
-        replaceConnection(parameters: parameters, handshakeConfirmed: handshakeConfirmed)
-    }
-
-    override func tearDown() {
-        self.connection.currentPathID = nil
-        // The paths built by `makePath` outlive the test body, and migration only destroys the
-        // one it migrated away from. Destroying the connection releases whatever is left.
-        self.connection.context.onQueue {
-            self.connection.destroyFromExternalTest()
-        }
-    }
-
-    // Builds a path that is open for sending, backed by a lower harness, with its DCID
-    // registered in `remoteCIDs` so it can be retired. `validated` drives it to the
-    // validated state so `migrate(to:)` will accept it. Without `assignCID` the path stays in
-    // `routeEstablished` and its CID is left in `remoteCIDs` for the connection to hand out, unless
-    // `registerCID` is false, in which case the peer never issued it. Paths are injected unless
-    // `injected` is false, in which case they stand for paths that come from the system.
-    private func makePath(
-        dcid: QUICConnectionID,
-        sequenceNumber: UInt64,
-        validated: Bool,
-        assignCID: Bool = true,
-        registerCID: Bool = true,
-        injected: Bool = true
-    ) -> MultiplexingPathIdentifier {
-        makePathWithLower(
-            dcid: dcid,
-            sequenceNumber: sequenceNumber,
-            validated: validated,
-            assignCID: assignCID,
-            registerCID: registerCID,
-            injected: injected
-        ).path
-    }
-
-    private func makePathWithLower(
-        dcid: QUICConnectionID,
-        sequenceNumber: UInt64,
-        validated: Bool,
-        assignCID: Bool = true,
-        registerCID: Bool = true,
-        injected: Bool = true
-    ) -> (path: MultiplexingPathIdentifier, lower: DatagramLowerHarness<TestDatagramLinkageFamily>) {
-        let (lower, lowerLinkage) = storage.createDatagramLowerHarness(
-            identifier: "\(sequenceNumber)",
-            context: .implicitContext
-        )
-        lower.fromExternal { eventContext in
-            lower.connect(in: &eventContext)
-        }
-        // Every caller builds its paths from inside `context.async`, so this runs on the context.
-        var path = QUICPath.makeFromExternalTest(parent: self.connection)
-        path.set(interface: nil, priority: 0, isInitial: true)  // -> .routeEstablished
-        // A client tears down only injected paths once they become unusable.
-        path.pathIsInjected = injected
-        if assignCID {
-            connection.fromExternal { eventContext in
-                path.assignDCID(dcid, in: &eventContext)  // -> .cidAssigned (open for sending)
-            }
-        }
-        if validated {
-            path.state = .probing
-            path.state = .validated
-        }
-        // The path is a framework protocol, so it is bound through the base form of the
-        // harness's linkage.
-        _ = try? path.attachLowerProtocol(lowerLinkage.base)
-        // The path is reached through the connection's paths, so it is in the entries before its lower
-        // protocol is given the linkage that leads back to it. The linkage names the path by the identifier
-        // it gets when it is inserted.
-        let pathID = connection.addTestPath(path)
-        let upperLinkage = storage.completingQUICTestPathLinkage(
-            connection.testPath(pathID) { (path: inout QUICPath) in path.asUpperLinkage() },
-            connection: connection
-        )
-        try? lowerLinkage.base.invokeAttachUpperProtocol(
-            upperLinkage,
-            remote: nil,
-            local: nil,
-            parameters: nil,
-            path: nil
-        )
-        guard registerCID else {
-            return (pathID, lower)
-        }
-        try? connection.remoteCIDs.insert(
-            sequenceNumber: sequenceNumber,
-            connectionID: dcid,
-            token: QUICStatelessResetToken(Array(repeating: UInt8(sequenceNumber & 0xff), count: 16))!
-        )
-        if assignCID, let managedCID = connection.remoteCIDs.first(where: { $0.connectionID == dcid }) {
-            connection.remoteCIDs.markUsed(managedCID)
-        }
-        return (pathID, lower)
-    }
-
+final class MigrationTests: MigrationTestCase {
     // A path whose lower protocol disconnects (e.g. its netif was destroyed) is marked unavailable, but
-    // stays the current path until a migration replaces it, as in libquic.
+    // stays the current path until a migration replaces it. Another path could still take over, so the error does
+    // not fail the connection.
     func testDisconnectedCurrentPathIsKeptAndMarkedUnavailable() {
         let expectation = XCTestExpectation()
         connection.context.async {
             let (path, lower) = self.makePathWithLower(dcid: Self.oldCID, sequenceNumber: 1, validated: true)
+            _ = self.makePath(dcid: Self.newCID, sequenceNumber: 2, validated: false)
             self.connection.currentPathID = path
 
             lower.deliverDisconnectedEvent(error: .posix(ENOTCONN))
@@ -205,16 +51,35 @@ final class MigrationTests: XCTestCase {
             )
             XCTAssertEqual(self.connection.currentPathID, path, "Current path changed")
             XCTAssertTrue(self.connection.hasPath(path), "Current path removed")
+            XCTAssertEqual(self.connection.state, .connected, "The error failed the connection")
             expectation.fulfill()
         }
         wait(for: [expectation], timeout: 5.0)
     }
 
-    // The same holds for a client that cannot migrate, which used to ignore the event.
+    // With no other path, and none that can still be injected, the error fails the connection.
+    func testDisconnectedOnlyPathFailsTheConnection() {
+        let expectation = XCTestExpectation()
+        connection.context.async {
+            let (path, lower) = self.makePathWithLower(dcid: Self.oldCID, sequenceNumber: 1, validated: true)
+            self.connection.currentPathID = path
+
+            lower.deliverDisconnectedEvent(error: .posix(ENOTCONN))
+
+            XCTAssertTrue(self.connection.state.isTerminal, "The error did not fail the connection")
+            XCTAssertEqual(self.connection.errorToReport, .posix(ENOTCONN))
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5.0)
+    }
+
+    // The same holds for a client that cannot migrate, which used to ignore the event. It has no path to wait for,
+    // unless one can be injected.
     func testDisconnectedPathIsMarkedUnavailableWhenMigrationDisabled() {
         let expectation = XCTestExpectation()
         connection.context.async {
             self.connection.disableActiveMigrationFromExternalTest()
+            self.connection.ignorePathErrors = true
             let (path, lower) = self.makePathWithLower(dcid: Self.oldCID, sequenceNumber: 1, validated: true)
             self.connection.currentPathID = path
 
@@ -229,14 +94,6 @@ final class MigrationTests: XCTestCase {
             expectation.fulfill()
         }
         wait(for: [expectation], timeout: 5.0)
-    }
-
-    // Makes `oldPath` current and `newPath` another path, then migrates to `newPath`.
-    private func migrate(from oldPath: MultiplexingPathIdentifier, to newPath: MultiplexingPathIdentifier) {
-        connection.currentPathID = oldPath
-        connection.fromExternal { eventContext in
-            self.connection.migration.migrate(to: newPath, connection: self.connection, in: &eventContext)
-        }
     }
 
     // A server follows the peer, so once it is on a validated path the peer is using every other
@@ -280,12 +137,6 @@ final class MigrationTests: XCTestCase {
             expectation.fulfill()
         }
         wait(for: [expectation], timeout: 5.0)
-    }
-
-    private func peerSentPacket(number: PacketNumber, isNonProbing: Bool = true, on path: MultiplexingPathIdentifier) {
-        connection.fromExternal { eventContext in
-            self.connection.peerSentPacket(number: number, isNonProbing: isNonProbing, on: path, in: &eventContext)
-        }
     }
 
     // A peer that chose a zero-length CID has no others to issue, so a server follows it onto a new
@@ -978,19 +829,6 @@ final class MigrationTests: XCTestCase {
         wait(for: [expectation], timeout: 5.0)
     }
 
-    // Reports `event` on `path` the way the path itself does.
-    private func sendPathEvent(_ event: MultiplexingPathEvent, on path: MultiplexingPathIdentifier) {
-        let properties = connection.testPath(path) { $0.pathProperties }
-        connection.fromExternal { eventContext in
-            self.connection.handlePathChanged(
-                path: path,
-                event: event,
-                pathProperties: properties,
-                in: &eventContext
-            )
-        }
-    }
-
     // The peer sends a non-probing packet on a path that already failed validation. The path is
     // unusable and gets torn down, but not until the datagrams received on it have been handled,
     // since handling them still uses the path and its receive queue.
@@ -1353,24 +1191,16 @@ final class MigrationTests: XCTestCase {
 
     // MARK: - Path recovery
 
-    private func queueApplicationData() {
-        connection.applicationPendingItems.prependDatagramFlowToService(MultiplexedFlowIdentifier(testValue: 1))
-    }
-
-    private func firePathRecoveryTimer(after timeout: NetworkDuration) {
-        connection.fromExternal { eventContext in
-            self.connection.timer.timerFired(at: self.connection.now.advanced(by: timeout), in: &eventContext)
-        }
-    }
-
+    // A client that lost its path and has nothing to try starts the timer, at the system's timeout when it set none
+    // of its own. Moving to a path stops it, so it does not close the connection later.
     func testPathRecoveryTimerIsCancelledWhenAPathComesBack() {
         let expectation = XCTestExpectation()
         connection.context.async {
+            self.connection.setIdleTimeoutsFromExternalTest(local: .seconds(30), remote: .seconds(30))
             let lostPath = self.makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true)
             // Not validated yet: a client moves at once to a path it has validated, so this one has to be probed first
             let newPath = self.makePath(dcid: Self.newCID, sequenceNumber: 2, validated: false)
             self.connection.currentPathID = lostPath
-            self.queueApplicationData()
 
             self.sendPathEvent(.unavailable, on: lostPath)
             XCTAssertTrue(self.connection.isPathRecoveryTimerArmed, "Path recovery timer not armed")
@@ -1381,7 +1211,7 @@ final class MigrationTests: XCTestCase {
             XCTAssertEqual(self.connection.currentPathID, newPath, "Did not migrate to the new path")
             XCTAssertFalse(self.connection.isPathRecoveryTimerArmed, "Path recovery timer not cancelled")
 
-            self.firePathRecoveryTimer(after: Constants.defaultPathRecoveryTimeout)
+            self.firePathRecoveryTimer(after: self.connection.pathRecoveryDuration)
             XCTAssertEqual(self.connection.state, .connected, "Connection closed by a cancelled timer")
 
             expectation.fulfill()
@@ -1389,37 +1219,37 @@ final class MigrationTests: XCTestCase {
         wait(for: [expectation], timeout: 5.0)
     }
 
-    func testPathRecoveryTimerWaitsForQueuedData() {
+    // Without an idle timeout, a connection that left the timeout to the system waits for a path for as long as it
+    // takes: nothing else would ever end the wait.
+    func testPathRecoveryTimerIsNotArmedWithoutAnIdleTimeout() {
         let expectation = XCTestExpectation()
         connection.context.async {
             let path = self.makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true)
             self.connection.currentPathID = path
 
             self.sendPathEvent(.unavailable, on: path)
-            XCTAssertFalse(self.connection.isPathRecoveryTimerArmed, "Armed with nothing queued")
-
-            self.queueApplicationData()
-            self.connection.fromExternal { eventContext in
-                self.connection.migration.evaluatePathRecoveryTimer(connection: self.connection, in: &eventContext)
-            }
-            XCTAssertTrue(self.connection.isPathRecoveryTimerArmed, "Not armed once data was queued")
+            XCTAssertTrue(self.connection.migration.notifiedLostPath)
+            XCTAssertFalse(self.connection.isPathRecoveryTimerArmed, "Armed with no idle timeout")
 
             expectation.fulfill()
         }
         wait(for: [expectation], timeout: 5.0)
     }
 
+    // A path can still be injected, so a client that set a timeout waits it out before closing.
     func testPathRecoveryTimerUsesTheConfiguredTimeout() {
         let expectation = XCTestExpectation()
         connection.context.async {
-            self.connection.pathRecoveryTimeout = .seconds(5)
+            self.connection.pathRecoveryTimeout = .timeout(.seconds(5))
+            self.connection.ignorePathErrors = true
             let path = self.makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true)
             self.connection.currentPathID = path
-            self.queueApplicationData()
 
             self.sendPathEvent(.unavailable, on: path)
             XCTAssertTrue(self.connection.isPathRecoveryTimerArmed, "Path recovery timer not armed")
 
+            self.firePathRecoveryTimer(after: .seconds(4))
+            XCTAssertEqual(self.connection.state, .connected, "Connection closed before the configured timeout")
             self.firePathRecoveryTimer(after: .seconds(5))
             XCTAssertEqual(self.connection.state, .closing, "Connection not closed at the configured timeout")
             XCTAssertEqual(self.connection.errorToReport, .posix(ETIMEDOUT))
@@ -1432,10 +1262,10 @@ final class MigrationTests: XCTestCase {
     func testDisabledPathRecoveryTimerIsNeverArmed() {
         let expectation = XCTestExpectation()
         connection.context.async {
-            self.connection.pathRecoveryTimeout = .zero
+            self.connection.pathRecoveryTimeout = .disabled
+            self.connection.setIdleTimeoutsFromExternalTest(local: .seconds(30), remote: .seconds(30))
             let path = self.makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true)
             self.connection.currentPathID = path
-            self.queueApplicationData()
 
             self.sendPathEvent(.unavailable, on: path)
             XCTAssertFalse(self.connection.isPathRecoveryTimerArmed, "Disabled path recovery timer armed")
@@ -1446,36 +1276,6 @@ final class MigrationTests: XCTestCase {
     }
 
     // MARK: - Connection IDs
-
-    static func cid(_ value: UInt8) -> QUICConnectionID {
-        QUICConnectionID([value, value, value, value])!
-    }
-
-    private var queuedRetirements: [UInt64] {
-        connection.queuedRetireConnectionIDSequences
-    }
-
-    private func newConnectionID(sequence: UInt64, retirePriorTo: UInt64 = 0) -> Bool {
-        let frame = FrameNewConnectionID(
-            sequence: sequence,
-            retirePriorToSequence: retirePriorTo,
-            connectionID: Self.cid(UInt8(sequence)),
-            statelessResetToken: QUICStatelessResetToken(Array(repeating: UInt8(sequence), count: 16))!
-        )
-        var result = false
-        connection.fromExternal { eventContext in
-            result = self.connection.processNewConnectionIDFrame(frame, in: &eventContext)
-        }
-        return result
-    }
-
-    private func validate(_ path: MultiplexingPathIdentifier) {
-        let challenge = PendingChallenge(sentTime: connection.now)
-        connection.testPath(path) { $0.pendingOutboundChallenges.append(challenge) }
-        connection.fromExternal { eventContext in
-            self.connection.handlePathChallengeResponse(path: path, data: challenge.data, in: &eventContext)
-        }
-    }
 
     // Leaving any of the states that hold a CID retires it, once; moving between them does not.
     func testLeavingAStateThatHoldsACIDRetiresIt() {
@@ -1623,7 +1423,12 @@ final class MigrationTests: XCTestCase {
                     in: &eventContext
                 )
             }
-            XCTAssertEqual(self.queuedRetirements, [1], "Lost path did not give up its CID")
+            // The client does not wait for the primary path with its own gone: it moves to the validated one
+            XCTAssertEqual(self.connection.currentPathID, cell, "Did not fail over to the validated path")
+            XCTAssertFalse(
+                self.connection.remoteCIDs.contains(where: { $0.connectionID == Self.cid(1) }),
+                "Lost path did not give up its CID"
+            )
             XCTAssertEqual(self.connection.testPath(newWifi) { $0.state }, .routeEstablished)
 
             // The peer replaces the retired CID.
@@ -1726,32 +1531,6 @@ final class MigrationTests: XCTestCase {
     }
 
     // MARK: - Priority, loss and fallback
-
-    private func makeInterface(_ index: Int) throws -> Interface {
-        try Interface(index: index, name: "en\(index)")
-    }
-
-    // Two validated paths: the first is current and the second is held in reserve.
-    private func makeCurrentAndStandbyPaths() -> (
-        current: MultiplexingPathIdentifier, standby: MultiplexingPathIdentifier
-    ) {
-        let current = makePath(dcid: Self.oldCID, sequenceNumber: 1, validated: true, injected: false)
-        let standby = makePath(dcid: Self.newCID, sequenceNumber: 2, validated: true, injected: false)
-        connection.currentPathID = current
-        return (current, standby)
-    }
-
-    // The probe timeout count of a path went up, as it does in the middle of Recovery, where the path is borrowed.
-    // The strategy hears of it once the work is done.
-    private func simulateProbeTimeoutCount(_ count: Int, on path: MultiplexingPathIdentifier) {
-        connection.testPath(path) { (path: inout QUICPath) in
-            path.recoveryState.PTOCount = count
-            self.connection.noteProbeTimeoutCountChanged(on: &path)
-        }
-        connection.fromExternal { eventContext in
-            self.connection.runQueuedMigrationEvents(in: &eventContext)
-        }
-    }
 
     // A path's announcement carries the interface and priority it was added with, and priorities then decide
     // between paths in place of the system's idea of which is primary.

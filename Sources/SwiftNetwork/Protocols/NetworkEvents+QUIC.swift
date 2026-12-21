@@ -42,6 +42,11 @@ public enum QUICEvent: DomainSpecificNetworkProtocolEvent {
     case pathUnreachable(_ info: QUICPathInfo)
     case pathCIDAssigned(_ info: QUICPathInfo)
     case pathCurrent(_ info: QUICPathInfo)
+    /// The server asked the client to move to this address (RFC 9000 9.6). The owner of the connection's paths adds
+    /// a path to it, over the interface the client is using.
+    case preferredAddressAvailable(_ address: AddressEndpoint)
+    /// The client moved to the server's preferred address, so new paths should lead to these addresses.
+    case preferredAddressesInstalled(ipv4: AddressEndpoint?, ipv6: AddressEndpoint?)
 
     public var description: String {
         switch self {
@@ -84,6 +89,11 @@ public enum QUICEvent: DomainSpecificNetworkProtocolEvent {
         case .pathCurrent(let pathInfo):
             return
                 "QUIC: Path became current, local: \(pathInfo.local.description) remote: \(pathInfo.remote.description)"
+        case .preferredAddressAvailable(let address):
+            return "QUIC: Preferred address available: \(address.description)"
+        case .preferredAddressesInstalled(let ipv4, let ipv6):
+            return
+                "QUIC: Preferred addresses installed, IPv4: \(ipv4?.description ?? "none") IPv6: \(ipv6?.description ?? "none")"
         }
     }
 }

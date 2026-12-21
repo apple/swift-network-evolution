@@ -1176,7 +1176,7 @@ public struct QUIC: MultiplexProtocol, @unchecked Sendable {
     private var rawPrivateKey: [UInt8]?
     private var idleTimeout: NetworkDuration?
     private var maxPTODuration: NetworkDuration?
-    private var pathRecoveryTimeout: NetworkDuration?
+    private var pathRecoveryTimeout: QUICConnectionProtocol.Options.PathRecoveryTimeout?
     private var maxUDPPayloadSize: Int?
     private var initialMaxData: Int?
     private var initialMaxStreamDataBidirectionalRemote: Int?
@@ -1203,7 +1203,9 @@ public struct QUIC: MultiplexProtocol, @unchecked Sendable {
         if let rawPrivateKey { tlsOptions.rawPrivateKey = rawPrivateKey }
         if let idleTimeout { connectionOptions.idleTimeout = idleTimeout }
         if let maxPTODuration { connectionOptions.maxPTODuration = maxPTODuration }
-        if let pathRecoveryTimeout { connectionOptions.pathRecoveryTimeout = pathRecoveryTimeout }
+        if let pathRecoveryTimeout {
+            connectionOptions.pathRecoveryTimeout = pathRecoveryTimeout
+        }
         if let maxUDPPayloadSize { connectionOptions.maxUDPPayloadSize = UInt16(maxUDPPayloadSize) }
         if let initialMaxData { connectionOptions.initialMaxData = UInt64(initialMaxData) }
         if let initialMaxStreamDataBidirectionalRemote {
@@ -1286,12 +1288,18 @@ public struct QUIC: MultiplexProtocol, @unchecked Sendable {
         return mutableSelf
     }
 
-    /// Set how long a QUIC client may wait for a usable path while it has data to send.
+    /// Set how long the connection will run without a path it can use after
+    /// it loses the path it was using.
     ///
-    /// If no usable path comes back within this time, the QUIC connection will be closed with `ETIMEDOUT`.
+    /// Set this when you know an alternate path is unlikely to work, so that
+    /// a search which cannot succeed does not delay the failure being
+    /// reported.
     ///
-    /// - Parameter timeout: The path recovery timeout, or `.zero` to disable it.
-    public func pathRecoveryTimeout(_ timeout: NetworkDuration) -> Self {
+    /// - Parameter timeout: `.timeout(_:)`, or `.disabled` to keep
+    ///   looking for as long as it takes, or `.systemDefault`.
+    public func pathRecoveryTimeout(
+        _ timeout: QUICConnectionProtocol.Options.PathRecoveryTimeout
+    ) -> Self {
         var mutableSelf = self
         mutableSelf.pathRecoveryTimeout = timeout
         return mutableSelf

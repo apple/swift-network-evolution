@@ -361,12 +361,21 @@ public struct MultiplexingPathProperties: Equatable, Sendable {
     // Higher is preferred; 0 means the path has no priority.
     public let priority: Int
     public let interface: Interface?
+    // The path leads to the address the server prefers.
+    public let isPreferredAddress: Bool
 
-    public init(isPrimary: Bool, isInjected: Bool, priority: Int = 0, interface: Interface? = nil) {
+    public init(
+        isPrimary: Bool,
+        isInjected: Bool,
+        priority: Int = 0,
+        interface: Interface? = nil,
+        isPreferredAddress: Bool = false
+    ) {
         self.isPrimary = isPrimary
         self.isInjected = isInjected
         self.priority = priority
         self.interface = interface
+        self.isPreferredAddress = isPreferredAddress
     }
 }
 
@@ -380,12 +389,21 @@ public struct MultiplexingPathAttributes: Equatable, Sendable {
     public var priority: Int
     public var isPrimary: Bool
     public var isInjected: Bool
+    // The path was added for the address the server prefers.
+    public var isPreferredAddress: Bool
 
-    public init(interface: Interface? = nil, priority: Int = 0, isPrimary: Bool = false, isInjected: Bool = false) {
+    public init(
+        interface: Interface? = nil,
+        priority: Int = 0,
+        isPrimary: Bool = false,
+        isInjected: Bool = false,
+        isPreferredAddress: Bool = false
+    ) {
         self.interface = interface
         self.priority = priority
         self.isPrimary = isPrimary
         self.isInjected = isInjected
+        self.isPreferredAddress = isPreferredAddress
     }
 }
 
@@ -630,7 +648,8 @@ extension ManyToManyProtocolHandler {
             isPrimary: newPath.pathIsPrimary,
             isInjected: newPath.pathIsInjected,
             priority: attributes.priority,
-            interface: attributes.interface
+            interface: attributes.interface,
+            isPreferredAddress: attributes.isPreferredAddress
         )
         // The path gets its identifier when it is inserted, so its linkage, which names it, is made after.
         let newPathID = try insertPath(newPath)
@@ -1568,6 +1587,29 @@ extension HeterogeneousManyToManyProtocolHandler {
             }
         }
         return parameters.quicOptions(for: identifier)
+    }
+
+    /// Whether the QUIC options this protocol takes sit above the transport, as they do for QUIC carried inside
+    /// another protocol.
+    public func quicIsApplicationProtocol(in parameters: Parameters) -> Bool {
+        var instances = [identifier]
+        if let someFlow = someFlowInstanceIdentifier {
+            instances.append(someFlow)
+        }
+        if let someFlow = someSecondaryFlowInstanceIdentifier {
+            instances.append(someFlow)
+        }
+        for instance in instances {
+            if let applicationProtocol = parameters.applicationOptions(for: instance),
+                case .quic = applicationProtocol
+            {
+                return true
+            }
+            if parameters.quicOptions(for: instance) != nil {
+                return false
+            }
+        }
+        return false
     }
     #endif
 
