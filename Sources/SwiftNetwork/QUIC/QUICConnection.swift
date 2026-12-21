@@ -4336,6 +4336,10 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     /// and the packet-building path does not carry one, so the notification waits here until the
     /// send completes.
     private var streamsWithReopenedOutboundRoom = [MultiplexedFlowIdentifier]()
+    /// Delivery state for `deliverQueuedOutboundRoomAvailableEvents`; closing resets it mid-delivery.
+    private var isDeliveringReopenedOutboundRoom = false
+    private var reopenedPendingCount = 0
+    private var reopenedDeliveredCount = 0
 
     func queueOutboundRoomAvailableEvent(for stream: inout QUICStreamInstance) {
         if stream.listMembership.contains(.reopenedOutboundRoom) {
@@ -4370,6 +4374,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
         }
         self.streamsWithReopenedOutboundRoom.removeAll()
+        self.reopenedPendingCount = 0
+        self.reopenedDeliveredCount = 0
     }
 
     /// Moves each stream that has room again from the awaiting list to the reopened list.
@@ -4404,14 +4410,26 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             reopenStreamsAwaitingOutboundRoom()
         }
         guard !streamsWithReopenedOutboundRoom.isEmpty else { return }
-        let streams = streamsWithReopenedOutboundRoom
-        streamsWithReopenedOutboundRoom.removeAll(keepingCapacity: true)
-        for flowID in streams {
+        // A nested call would redeliver. The next call picks up what is skipped.
+        guard !isDeliveringReopenedOutboundRoom else { return }
+        isDeliveringReopenedOutboundRoom = true
+        defer { isDeliveringReopenedOutboundRoom = false }
+        // Deliver in place so the array keeps its buffer. Streams queued during delivery wait for the
+        // next call. Closing resets the counters, which stops the loop.
+        reopenedPendingCount = streamsWithReopenedOutboundRoom.count
+        reopenedDeliveredCount = 0
+        while reopenedDeliveredCount < reopenedPendingCount {
+            let flowID = streamsWithReopenedOutboundRoom[reopenedDeliveredCount]
+            reopenedDeliveredCount &+= 1
             withFlow(flowID) { (stream: inout QUICStreamInstance) in
                 stream.listMembership.remove(.reopenedOutboundRoom)
                 stream.upper.deliverOutboundRoomAvailableEvent(from: stream.identifier, in: &eventContext)
             }
         }
+        // Drop the delivered streams in place.
+        streamsWithReopenedOutboundRoom.removeSubrange(0..<reopenedDeliveredCount)
+        reopenedPendingCount = 0
+        reopenedDeliveredCount = 0
     }
 
     public func handleOutboundRoomAvailableEvent(
