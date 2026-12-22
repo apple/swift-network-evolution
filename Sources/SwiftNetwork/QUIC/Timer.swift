@@ -102,7 +102,13 @@ final class Timer: PrefixedLoggable {
     }
     private var wakeup: WakeupState = .idle
 
-    private var wakeupCompletion: ((inout NetworkContext.EventContext) -> Void)? = nil
+    /// Whether the armed wakeup was left in place although the earliest deadline has since moved later.
+    /// That wakeup will fire before anything is due, which is expected, not a spurious timer.
+    private var isEarliestDeadlineAfterWakeup = false
+
+    /// The block handed to the scheduler, built once and reused for every re-arm so re-arming allocates
+    /// nothing. It captures the timer, so the timer holds itself until `stop(final: true)` drops it.
+    private var wakeupBlock: WakeupBlock? = nil
 
     private enum WakeupState {
         case idle
@@ -175,7 +181,7 @@ final class Timer: PrefixedLoggable {
             log.debug("Stopping timer")
             timerCancelled = true
             wakeup = .idle
-            wakeupCompletion = nil
+            isEarliestDeadlineAfterWakeup = false
             if let identifier {
                 identifier.unscheduleWakeup(
                     timerReference: timerReference,
@@ -184,6 +190,9 @@ final class Timer: PrefixedLoggable {
             }
         }
         if final {
+            // Only a final stop drops the block. A stop for "no more timers" is followed by re-arming, and
+            // dropping the block there would allocate a new one.
+            wakeupBlock = nil
             entries.removeAll()
             identifier = nil
         }
@@ -234,18 +243,30 @@ final class Timer: PrefixedLoggable {
             delta = .zero
         }
 
-        // If the timer is over one millisecond in the future,
-        // check if it is redundant with the existing deadline (nextDeadline).
-        // This optimisation is only valid if there's a pending wakeup, otherwise
-        // the timer may never fire.
-        if case .armed(let nextDeadline) = wakeup, delta > Timer.timerThreshold {
-            let deadlineDifference = earliestDeadline.duration(to: nextDeadline)
-            if deadlineDifference < Timer.timerThreshold && deadlineDifference > (Timer.timerThreshold * -1) {
-                // Timer is already set to within a millisecond of where it needs to be, don't schedule it
-                log.datapath("Timer already scheduled")
+        if case .armed(let nextDeadline) = wakeup {
+            if earliestDeadline >= nextDeadline {
+                // The pending wakeup is at or before the deadline, so it cannot be late. Loss recovery moves
+                // its deadline later on nearly every ACK and send; re-arming each time would cancel and
+                // schedule a scheduler entry (and an OS timer) for nothing. Leave the wakeup: when it fires
+                // with nothing due, `timerFired` re-arms for the deadline as it is by then.
+                isEarliestDeadlineAfterWakeup = earliestDeadline > nextDeadline
+                log.datapath("Timer already scheduled earlier")
                 return
             }
+            // If the timer is over one millisecond in the future,
+            // check if it is redundant with the existing deadline (nextDeadline).
+            // This optimisation is only valid if there's a pending wakeup, otherwise
+            // the timer may never fire.
+            if delta > Timer.timerThreshold {
+                let deadlineDifference = earliestDeadline.duration(to: nextDeadline)
+                if deadlineDifference < Timer.timerThreshold && deadlineDifference > (Timer.timerThreshold * -1) {
+                    // Timer is already set to within a millisecond of where it needs to be, don't schedule it
+                    log.datapath("Timer already scheduled")
+                    return
+                }
+            }
         }
+        isEarliestDeadlineAfterWakeup = false
 
         timerCancelled = false
         let oldDeadline = nextDeadline
@@ -254,21 +275,30 @@ final class Timer: PrefixedLoggable {
             "Arming timer for the next \(delta) (now \(now)), new deadline \(nextDeadline) old deadline \(oldDeadline)"
         )
         if let identifier, let context {
-            // The wakeup block is built once and reused for every re-arm, so re-arming costs no
-            // allocation. It captures the timer, so the timer holds itself until `stop(final:)`
-            // drops the block on teardown.
-            if wakeupCompletion == nil {
-                wakeupCompletion = { timerState in
+            // The scheduler's block is built once and reused for every re-arm, so re-arming costs no
+            // allocation. Building it needs the instance's event state, so it can be `nil` until then.
+            if wakeupBlock == nil {
+                wakeupBlock = identifier.makeWakeupBlock(context: context) { timerState in
                     self.timerFired(at: context.now, in: &timerState)
                 }
             }
-            identifier.scheduleWakeup(
-                context: context,
-                after: delta,
-                timerReference: timerReference,
-                in: &eventContext,
-                wakeupCompletion!
-            )
+            let scheduled =
+                if let wakeupBlock {
+                    identifier.scheduleWakeup(
+                        after: delta,
+                        timerReference: timerReference,
+                        in: &eventContext,
+                        block: wakeupBlock
+                    )
+                } else {
+                    false
+                }
+            if !scheduled {
+                // Nothing is pending, so the timer must not claim a wakeup. Otherwise a later, later-deadline
+                // `recalculate` would see "already scheduled" and the timer would never fire.
+                wakeup = .idle
+                log.debug("Timer wakeup could not be scheduled, no event state")
+            }
         }
     }
 
@@ -300,6 +330,11 @@ final class Timer: PrefixedLoggable {
             }
             entries[index].disable()
         } else {
+            let newDeadline = timerNow.advanced(by: fromNow)
+            guard entries[index].deadline != newDeadline else {
+                // Nothing moved, so there is nothing to recalculate.
+                return
+            }
             entries[index].schedule(fromNow: fromNow, timerNow: timerNow)
         }
         if !avoidRecalculate {
@@ -350,7 +385,10 @@ final class Timer: PrefixedLoggable {
             index += 1
         }
 
-        if _slowPath(!ranOne) {
+        // A wakeup left in place for a deadline that moved later is expected to find nothing due.
+        let isDeadlineAfterFiredWakeup = isEarliestDeadlineAfterWakeup
+        isEarliestDeadlineAfterWakeup = false
+        if _slowPath(!ranOne && !isDeadlineAfterFiredWakeup) {
             let entryCount = entries.count
             for i in 0..<entryCount {
                 log.error(

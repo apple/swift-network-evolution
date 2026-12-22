@@ -915,6 +915,31 @@ extension NetworkContext.EventContext {
         }
     }
 
+    /// Builds the block the scheduler runs when a wakeup fires. It is built once by a caller that re-arms
+    /// often, and reused with `scheduleWakeup(index:timerReference:after:block:)`, instead of allocating a
+    /// new block for every re-arm.
+    fileprivate static func makeWakeupBlock(
+        context: NetworkContext,
+        index: NetworkStateIndex,
+        _ wakeup: @escaping (inout NetworkContext.EventContext) -> Void
+    ) -> WakeupBlock {
+        WakeupBlock(index: index) {
+            context.eventContext.runTimerWakeup(index: index, wakeup)
+        }
+    }
+
+    /// Schedules an already-built wakeup block; see `makeWakeupBlock`. Allocates nothing itself.
+    fileprivate mutating func scheduleWakeup(
+        index: NetworkStateIndex,
+        timerReference: TimerReference,
+        after delay: NetworkDuration,
+        block: WakeupBlock
+    ) {
+        softAssert()
+        protocolEventStates[index].addScheduledTimer()
+        resetTimer(for: timerReference, to: .after(delay, block.run))
+    }
+
     fileprivate mutating func scheduleWakeup(
         context: NetworkContext,
         index: NetworkStateIndex,
@@ -1000,6 +1025,22 @@ extension ProtocolInstance where Self: ~Copyable {
     @inline(always)
     public func isConnected(in eventContext: inout NetworkContext.EventContext) -> Bool {
         identifier.isConnected(in: &eventContext)
+    }
+}
+
+/// A timer wakeup built by `InstanceIdentifier.makeWakeupBlock(context:_:)`, to be kept and scheduled again
+/// with `InstanceIdentifier.scheduleWakeup(after:timerReference:in:block:)` on the same instance.
+///
+/// It remembers the event state it was built for, because running it releases the hold that scheduling takes.
+@_spi(Essentials)
+@available(Network 0.1.0, *)
+public struct WakeupBlock {
+    fileprivate let index: NetworkStateIndex
+    fileprivate let run: () -> Void
+
+    fileprivate init(index: NetworkStateIndex, run: @escaping () -> Void) {
+        self.index = index
+        self.run = run
     }
 }
 
@@ -1192,6 +1233,45 @@ extension InstanceIdentifier {
             after: delay,
             wakeup
         )
+    }
+
+    /// Builds the block that runs `wakeup` when a timer fires, for `scheduleWakeup(after:timerReference:in:block:)`.
+    ///
+    /// A timer that re-arms often should build this once and keep it: `scheduleWakeup(context:...)` builds
+    /// a new block, and so allocates, on every call. Returns `nil` until the instance has an event state.
+    public func makeWakeupBlock(
+        context: NetworkContext,
+        _ wakeup: @escaping (inout NetworkContext.EventContext) -> Void
+    ) -> WakeupBlock? {
+        guard !protocolEventStateIndex.isNone else { return nil }
+        return NetworkContext.EventContext.makeWakeupBlock(
+            context: context,
+            index: protocolEventStateIndex,
+            wakeup
+        )
+    }
+
+    /// Schedules a block made by `makeWakeupBlock(context:_:)` on this same instance. Re-arming with a kept
+    /// block allocates nothing. Returns whether the wakeup was scheduled; it is not when the instance has
+    /// no event state.
+    @discardableResult
+    public func scheduleWakeup(
+        after delay: NetworkDuration,
+        timerReference: TimerReference,
+        in eventContext: inout NetworkContext.EventContext,
+        block: WakeupBlock
+    ) -> Bool {
+        guard !protocolEventStateIndex.isNone else { return false }
+        // The block releases its hold on the event state it was built for, so it has to be scheduled on that
+        // one. A different index means the instance was registered again, or the block came from another instance.
+        precondition(block.index == protocolEventStateIndex, "Wakeup block scheduled on a different instance")
+        eventContext.scheduleWakeup(
+            index: protocolEventStateIndex,
+            timerReference: timerReference,
+            after: delay,
+            block: block
+        )
+        return true
     }
 
     public func unscheduleWakeup(timerReference: TimerReference, in eventContext: inout NetworkContext.EventContext) {

@@ -1241,6 +1241,128 @@ final class RecoveryTests: XCTestCase {
         XCTAssertGreaterThan(connection.testPath(pathID) { $0.recoveryState.PTOPeriod }, .milliseconds(7900))
     }
 
+    // MARK: - PTO through the connection timer
+
+    /// The probe timeout count of the test path.
+    private var ptoCount: Int {
+        Int(connection.testPath(pathID) { $0.recoveryState.PTOCount })
+    }
+
+    /// Registers the connection's Recovery entry with its timer, as `setup` does, so that Recovery arms a
+    /// wakeup. `RecoveryTests` builds the connection without `setup`, which leaves Recovery with no timer.
+    private func registerRecoveryTimer() {
+        connection.context.onQueue {
+            connection.fromExternal { eventContext in
+                connection.recovery.timerID = connection.timer.insert(
+                    description: "Recovery",
+                    timerNow: connection.now,
+                    in: &eventContext
+                ) { [connection] firedAt, timerState in
+                    connection?.fireRecoveryTimer(at: firedAt, in: &timerState)
+                }
+            }
+        }
+    }
+
+    /// Delivers an Initial space ACK frame with no ACK delay for packet `number` on the test path at `time`.
+    private func receiveInitialAck(_ number: Int64, at time: NetworkClock.Instant) {
+        connection.context.onQueue {
+            connection.pinnedClock = .init(continuous: time, absolute: time)
+            connection.recovery.receivedAck(
+                ack: FrameAck(
+                    packetNumberSpace: .initial,
+                    largest: PacketNumber(number),
+                    delay: 0,
+                    ranges: [FrameAckRange(gap: 0, range: 0)]
+                ),
+                ackedPath: pathID,
+                connection: connection,
+                in: &connection.context.eventContext
+            )
+        }
+    }
+
+    /// Fires the connection's timer at `time`, as the scheduler does when its wakeup runs, so the
+    /// Recovery entry only runs if its own deadline is due.
+    private func fireConnectionTimer(at time: NetworkClock.Instant) {
+        connection.context.onQueue {
+            connection.pinnedClock = .init(continuous: time, absolute: time)
+            connection.fromExternal { eventContext in
+                connection.timer.timerFired(at: time, in: &eventContext)
+            }
+        }
+    }
+
+    // An ACK that carries a large round trip time sample moves the PTO later. The armed wakeup stays where
+    // it is, and when it fires early it must not count as a probe timeout; it re-arms for the PTO as it
+    // is by then, and that one does count.
+    func testAckThatMovesPTOLaterDoesNotProbeWhenTheEarlierWakeupFires() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+        registerRecoveryTimer()
+        sendPackets(0...1, on: pathID, space: .initial, at: start)
+        let armedWakeup = connection.timer.nextDeadline
+        XCTAssertGreaterThan(armedWakeup, start)
+
+        let ackTime = start + .seconds(2)
+        receiveInitialAck(0, at: ackTime)
+        let movedPTO = ackTime.advanced(by: connection.recovery.computedTimeout)
+        XCTAssertGreaterThan(movedPTO, armedWakeup, "The ACK did not move the PTO later")
+        XCTAssertEqual(connection.timer.nextDeadline, armedWakeup, "A later deadline must keep the armed wakeup")
+
+        // The wakeup fires with no PTO due. Nothing is probed, and the timer re-arms for the moved PTO.
+        fireConnectionTimer(at: armedWakeup)
+        XCTAssertEqual(ptoCount, 0, "An early wakeup counted as a probe timeout")
+        XCTAssertEqual(connection.timer.nextDeadline, movedPTO)
+
+        fireConnectionTimer(at: movedPTO)
+        XCTAssertEqual(ptoCount, 1)
+    }
+
+    // Sending a later ack-eliciting packet moves the PTO later, since the PTO runs from the last
+    // send. As with an ACK, the armed wakeup stays and fires early without a probe.
+    func testSendThatMovesPTOLaterDoesNotProbeWhenTheEarlierWakeupFires() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+        registerRecoveryTimer()
+        sendPackets(0...0, on: pathID, space: .initial, at: start)
+        let armedWakeup = connection.timer.nextDeadline
+        XCTAssertGreaterThan(armedWakeup, start)
+
+        let sendTime = start + .milliseconds(300)
+        sendPackets(1...1, on: pathID, space: .initial, at: sendTime)
+        let movedPTO = sendTime.advanced(by: connection.recovery.computedTimeout)
+        XCTAssertGreaterThan(movedPTO, armedWakeup, "The send did not move the PTO later")
+        XCTAssertEqual(connection.timer.nextDeadline, armedWakeup, "A later deadline must keep the armed wakeup")
+
+        fireConnectionTimer(at: armedWakeup)
+        XCTAssertEqual(ptoCount, 0, "An early wakeup counted as a probe timeout")
+        XCTAssertEqual(connection.timer.nextDeadline, movedPTO)
+
+        fireConnectionTimer(at: movedPTO)
+        XCTAssertEqual(ptoCount, 1)
+    }
+
+    // An ACK with a small round trip time sample moves the PTO earlier. The armed wakeup has to be
+    // replaced, or the probe would be sent late.
+    func testAckThatMovesPTOEarlierRearmsTheWakeup() {
+        let start = NetworkClock.Instant.testBase
+        defer { connection.pinnedClock = nil }
+        registerRecoveryTimer()
+        sendPackets(0...1, on: pathID, space: .initial, at: start)
+        let armedWakeup = connection.timer.nextDeadline
+        XCTAssertGreaterThan(armedWakeup, start)
+
+        let ackTime = start + .milliseconds(10)
+        receiveInitialAck(0, at: ackTime)
+        let movedPTO = ackTime.advanced(by: connection.recovery.computedTimeout)
+        XCTAssertLessThan(movedPTO, armedWakeup, "The ACK did not move the PTO earlier")
+        XCTAssertEqual(connection.timer.nextDeadline, movedPTO, "An earlier deadline must replace the armed wakeup")
+
+        fireConnectionTimer(at: movedPTO)
+        XCTAssertEqual(ptoCount, 1)
+    }
+
     // Once the connection has been in PTO recovery for the default limit, the next PTO sends no probe and
     // flags the connection to be closed.
     func testPTOLimitReached() {
