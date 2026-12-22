@@ -243,10 +243,6 @@ final class Timer: PrefixedLoggable {
             delta = .zero
         }
 
-        // If the timer is over one millisecond in the future,
-        // check if it is redundant with the existing deadline (nextDeadline).
-        // This optimisation is only valid if there's a pending wakeup, otherwise
-        // the timer may never fire.
         if case .armed(let nextDeadline) = wakeup {
             if earliestDeadline >= nextDeadline {
                 // The pending wakeup is at or before the deadline, so it cannot be late. Loss recovery moves
@@ -257,6 +253,10 @@ final class Timer: PrefixedLoggable {
                 log.datapath("Timer already scheduled earlier")
                 return
             }
+            // If the timer is over one millisecond in the future,
+            // check if it is redundant with the existing deadline (nextDeadline).
+            // This optimisation is only valid if there's a pending wakeup, otherwise
+            // the timer may never fire.
             if delta > Timer.timerThreshold {
                 let deadlineDifference = earliestDeadline.duration(to: nextDeadline)
                 if deadlineDifference < Timer.timerThreshold && deadlineDifference > (Timer.timerThreshold * -1) {
