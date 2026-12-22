@@ -104,7 +104,7 @@ final class Timer: PrefixedLoggable {
 
     /// Whether the armed wakeup was left in place although the earliest deadline has since moved later.
     /// That wakeup will fire before anything is due, which is expected, not a spurious timer.
-    private var wakeupFiresEarly = false
+    private var isEarliestDeadlineAfterWakeup = false
 
     /// The block handed to the scheduler, built once and reused for every re-arm so re-arming allocates
     /// nothing. It captures the timer, so the timer holds itself until `stop(final: true)` drops it.
@@ -181,7 +181,7 @@ final class Timer: PrefixedLoggable {
             log.debug("Stopping timer")
             timerCancelled = true
             wakeup = .idle
-            wakeupFiresEarly = false
+            isEarliestDeadlineAfterWakeup = false
             if let identifier {
                 identifier.unscheduleWakeup(
                     timerReference: timerReference,
@@ -249,7 +249,7 @@ final class Timer: PrefixedLoggable {
                 // its deadline later on nearly every ACK and send; re-arming each time would cancel and
                 // schedule a scheduler entry (and an OS timer) for nothing. Leave the wakeup: when it fires
                 // with nothing due, `timerFired` re-arms for the deadline as it is by then.
-                wakeupFiresEarly = earliestDeadline > nextDeadline
+                isEarliestDeadlineAfterWakeup = earliestDeadline > nextDeadline
                 log.datapath("Timer already scheduled earlier")
                 return
             }
@@ -266,7 +266,7 @@ final class Timer: PrefixedLoggable {
                 }
             }
         }
-        wakeupFiresEarly = false
+        isEarliestDeadlineAfterWakeup = false
 
         timerCancelled = false
         let oldDeadline = nextDeadline
@@ -386,9 +386,9 @@ final class Timer: PrefixedLoggable {
         }
 
         // A wakeup left in place for a deadline that moved later is expected to find nothing due.
-        let expectedEarly = wakeupFiresEarly
-        wakeupFiresEarly = false
-        if _slowPath(!ranOne && !expectedEarly) {
+        let isDeadlineAfterFiredWakeup = isEarliestDeadlineAfterWakeup
+        isEarliestDeadlineAfterWakeup = false
+        if _slowPath(!ranOne && !isDeadlineAfterFiredWakeup) {
             let entryCount = entries.count
             for i in 0..<entryCount {
                 log.error(
