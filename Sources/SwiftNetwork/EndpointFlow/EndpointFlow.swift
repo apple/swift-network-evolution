@@ -722,9 +722,8 @@ struct EndpointFlow: ~Copyable {
         var room = startingRoom
         while room > 0 {
             // Batching only pays when there are several requests and the first leaves room for more.
-            if writeRequests.count == 1 || writeRequests[0].frame.unclaimedLength >= room,
-                let writeRequest = writeRequests.popFirst()
-            {
+            if writeRequests.count == 1 || writeRequests[0].frame.unclaimedLength >= room {
+                let writeRequest = writeRequests.removeFirst()
                 writeSingleFrame(writeRequest, to: flow, in: &eventContext)
             } else {
                 writeFrameBatch(to: flow, room: room, in: &eventContext)
@@ -747,13 +746,10 @@ struct EndpointFlow: ~Copyable {
     ) {
         let requestCount = writeRequests.leadingRequestCount(fillingRoom: room)
         var frames = FrameArray(capacity: requestCount)
-        var completions: [BatchedWriteCompletion] = []
-        completions.reserveCapacity(requestCount)
+        var completions = BatchedWriteCompletions()
 
         for _ in 0..<requestCount {
-            guard let writeRequest = writeRequests.popFirst() else {
-                break
-            }
+            let writeRequest = writeRequests.removeFirst()
             if let completion = writeRequest.completion {
                 completions.append(BatchedWriteCompletion(run: completion))
             }
@@ -765,10 +761,9 @@ struct EndpointFlow: ~Copyable {
         if completions.isEmpty {
             return
         }
+        let batchCompletions = completions
         deliverToApplication(in: &eventContext) {
-            for completion in completions {
-                WriteRequest.runCompletion(completion.run, error: success ? nil : .posix(ENOBUFS))
-            }
+            batchCompletions.run(error: success ? nil : .posix(ENOBUFS))
         }
     }
 
@@ -1338,6 +1333,40 @@ struct EndpointFlow: ~Copyable {
 @available(Network 0.1.0, *)
 private struct BatchedWriteCompletion {
     let run: @Sendable (Result<Void, NetworkError>) -> Void
+}
+
+/// The completions of one batch of write requests. The first few are stored inline, so a batch with few
+/// completions does not need to allocate.  Needs to be copyable though so it can be passed through a closure and delivered to the application.
+@available(Network 0.1.0, *)
+private struct BatchedWriteCompletions {
+    private static let inlineCapacity = 4
+
+    private var inlineCompletions = InlineArray<4, BatchedWriteCompletion?>(repeating: nil)
+    private var inlineCount = 0
+    private var overflowCompletions: [BatchedWriteCompletion] = []
+
+    var isEmpty: Bool { inlineCount == 0 }
+
+    mutating func append(_ completion: BatchedWriteCompletion) {
+        if inlineCount < Self.inlineCapacity {
+            inlineCompletions[inlineCount] = completion
+            inlineCount += 1
+        } else {
+            overflowCompletions.append(completion)
+        }
+    }
+
+    /// Runs every completion in the order it was appended.
+    func run(error: NetworkError?) {
+        for index in 0..<inlineCount {
+            if let completion = inlineCompletions[index] {
+                WriteRequest.runCompletion(completion.run, error: error)
+            }
+        }
+        for completion in overflowCompletions {
+            WriteRequest.runCompletion(completion.run, error: error)
+        }
+    }
 }
 
 /// A flow protocol that takes the frames of write requests one at a time.
