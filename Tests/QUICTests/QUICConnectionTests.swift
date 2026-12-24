@@ -623,6 +623,7 @@ final class QUICConnectionTests: XCTestCase {
                 frame.finalize(success: true)
             }
             self.connection.fromExternal { eventContext in
+                var skippedPacket = false
                 let parsedPacket = self.connection.withPacketParsingState { ack, stats, protector in
                     parser.parse(
                         frame: &frame,
@@ -630,6 +631,7 @@ final class QUICConnectionTests: XCTestCase {
                         ack: &ack,
                         protector: &protector,
                         stats: &stats,
+                        skippedPacket: &skippedPacket,
                         in: &eventContext
                     )
                 }
@@ -688,6 +690,7 @@ final class QUICConnectionTests: XCTestCase {
                     frame.finalize(success: true)
                 }
                 self.connection.fromExternal { eventContext in
+                    var skippedPacket = false
                     let parsedPacket = self.connection.withPacketParsingState { ack, stats, protector in
                         parser.parse(
                             frame: &frame,
@@ -695,6 +698,7 @@ final class QUICConnectionTests: XCTestCase {
                             ack: &ack,
                             protector: &protector,
                             stats: &stats,
+                            skippedPacket: &skippedPacket,
                             in: &eventContext
                         )
                     }
