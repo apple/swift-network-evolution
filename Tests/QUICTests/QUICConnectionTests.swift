@@ -431,6 +431,25 @@ final class QUICConnectionTests: XCTestCase {
         }
     }
 
+    func testPeerCloseBeforeIdleTimerStartsReleasesConnection() throws {
+        let context = NetworkContext.implicitContext
+        weak var closedConnection: QUICConnection?
+        try context.onQueue {
+            let connection = QUICConnection(context: context)
+            defer { connection.destroyFromExternalTest() }
+            closedConnection = connection
+            try connection.setup(remote: nil, local: nil, parameters: nil, path: nil)
+            connection.installCurrentPath(QUICPath.makeFromExternalTest(parent: connection))
+
+            connection.fromExternal { eventContext in
+                let errorCode = UInt64(QUICTransportError.QUICTransportErrorCode.internalError.rawValue)
+                let close = FrameConnectionClose(errorCode: errorCode, frameType: .crypto)
+                _ = connection.processConnectionCloseFrame(close, in: &eventContext)
+            }
+        }
+        XCTAssertNil(closedConnection)
+    }
+
     /// The PTO limit comes from the connection options a connection sets up with, whichever side it is;
     /// without one the connection keeps the default.
     func testMaxPTODurationComesFromConnectionOptions() {
